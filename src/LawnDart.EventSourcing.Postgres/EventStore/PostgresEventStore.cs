@@ -60,7 +60,7 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
         if (string.IsNullOrWhiteSpace(_options.ConnectionString))
             _options.ConnectionString = connectionString;
         _options.EnsureValid();
-        _prepareReadCommands = !PostgresPoolerHost.LooksLikeTransactionPooler(_options.ConnectionString!);
+        _prepareReadCommands = PostgresPoolerHost.ShouldPrepareReadCommands(_options);
         _names = new PostgresNames(_options);
         _session = session ?? new EventSession(serializer ?? new JsonEventSerializer(), new WriteThroughEventTypeCatalog());
         _adapter = new EventStoreAdapter(this, _session, this, _options.SubscriptionChannelCapacity, publishedEvents);

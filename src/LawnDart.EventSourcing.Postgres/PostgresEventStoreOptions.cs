@@ -28,6 +28,19 @@ public class PostgresEventStoreOptions : EventSourcingOptions
     public string? ConnectionString { get; set; }
 
     /// <summary>
+    /// Whether stream reads and tag reads use a prepared statement.
+    /// When null (the default), the store decides from the app connection
+    /// string: it prepares on a direct connection, and it does not prepare
+    /// when the host contains <c>pooler</c> or <c>pgbouncer</c>, or the port
+    /// is 6543.
+    /// Set false when the app connection goes through a pooler that shares a
+    /// connection between transactions, including one the detection misses.
+    /// Set true when the app connection is direct, or a session pooler that
+    /// keeps the connection, and the detection would skip the prepared statement.
+    /// </summary>
+    public bool? PrepareReadCommands { get; set; }
+
+    /// <summary>
     /// Optional direct connection for the wake-up listener.
     /// When null, the listener uses <see cref="ConnectionString"/>.
     /// A transaction pooler cannot keep this session. Point this at Postgres

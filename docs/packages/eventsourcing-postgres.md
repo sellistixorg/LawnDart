@@ -74,7 +74,12 @@ login has the grants in [Postgres partitions and tenants](../POSTGRES_PARTITIONS
 range, so many small ranges cost more per read. On a direct or session-pooled
 app connection, the store prepares the stream read and tag read commands so
 Postgres can reuse the plan. It does not prepare them when the app connection
-looks like a transaction pooler. The tenant key and the range
+looks like a transaction pooler. Leave `PrepareReadCommands` unset to keep
+that detection. Set it to `false` when the app connection goes through a
+pooler that shares a connection between transactions, including one the
+detection misses. Set it to `true` when the connection is direct, or a
+session pooler that keeps the connection, and the detection would skip the
+prepared statement. The tenant key and the range
 layout are in [Postgres partitions and tenants](../POSTGRES_PARTITIONS.md).
 These ranges are only a storage layout. They are not the projection work split
 by partition hash (`PartitionFilter`, `QueryItem.ForPartition`,

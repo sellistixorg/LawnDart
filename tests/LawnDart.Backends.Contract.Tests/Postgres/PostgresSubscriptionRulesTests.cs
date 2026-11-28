@@ -40,6 +40,37 @@ public sealed class PostgresSubscriptionRulesTests
     }
 
     [Fact]
+    public void PrepareReadCommands_NullUsesTheConnectionString()
+    {
+        Assert.True(Prepares(prepare: null, "Host=localhost;Port=5432;Username=u;Password=p;Database=lawndart"));
+        Assert.False(Prepares(prepare: null, "Host=db-pooler.example;Port=5432;Username=u;Password=p;Database=lawndart"));
+        Assert.False(Prepares(prepare: null, "Host=pgbouncer;Port=5432;Username=u;Password=p;Database=lawndart"));
+        Assert.False(Prepares(prepare: null, "Host=127.0.0.1;Port=6543;Username=u;Password=p;Database=lawndart"));
+    }
+
+    [Fact]
+    public void PrepareReadCommands_TruePreparesEvenWhenTheHostLooksLikeAPooler()
+    {
+        Assert.True(Prepares(prepare: true, "Host=db-pooler.example;Port=5432;Username=u;Password=p;Database=lawndart"));
+        Assert.True(Prepares(prepare: true, "Host=127.0.0.1;Port=6543;Username=u;Password=p;Database=lawndart"));
+        Assert.True(Prepares(prepare: true, "Host=localhost;Port=5432;Username=u;Password=p;Database=lawndart"));
+    }
+
+    [Fact]
+    public void PrepareReadCommands_FalseSkipsEvenOnADirectHost()
+    {
+        Assert.False(Prepares(prepare: false, "Host=localhost;Port=5432;Username=u;Password=p;Database=lawndart"));
+        Assert.False(Prepares(prepare: false, "Host=db-pooler.example;Port=5432;Username=u;Password=p;Database=lawndart"));
+    }
+
+    private static bool Prepares(bool? prepare, string connectionString)
+        => PostgresPoolerHost.ShouldPrepareReadCommands(new PostgresEventStoreOptions
+        {
+            ConnectionString = connectionString,
+            PrepareReadCommands = prepare
+        });
+
+    [Fact]
     public void Backoff_GrowsAndThenStaysCapped()
     {
         Assert.Equal(TimeSpan.FromMilliseconds(200), PostgresNotificationListener.BackoffDelay(0));

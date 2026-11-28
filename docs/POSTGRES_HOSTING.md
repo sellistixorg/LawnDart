@@ -76,7 +76,12 @@ pooler. Appends, reads, and inbox claims use it. An inbox claim is one
 statement. Stream reads and tag reads are prepared on a direct connection
 or a session-mode pooler. They are not prepared when the app connection
 looks like a transaction pooler, because a transaction pooler cannot keep
-a prepared statement.
+a prepared statement. Leave `PrepareReadCommands` unset to keep that
+detection. Set it to `false` when the app connection goes through a pooler
+that shares a connection between transactions, including one the detection
+misses, such as a different host name or port. Set it to `true` when the
+connection is direct, or a session pooler that keeps the connection, and
+the detection would skip the prepared statement.
 
 Put the listener on Postgres, or on a session-mode pooler. Set
 `ListenConnectionString` to that connection. The projection lock uses the

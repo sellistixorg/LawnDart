@@ -526,8 +526,9 @@ public sealed partial class PostgresEventStore
 
     /// <summary>
     /// Prepares a stream or tag read so later calls on a pooled connection
-    /// reuse the plan. Skipped when the app connection looks like a
-    /// transaction pooler, which cannot keep a prepared statement.
+    /// reuse the plan. Skipped when <c>_prepareReadCommands</c> is false:
+    /// the app connection looks like a transaction pooler, or
+    /// <see cref="PostgresEventStoreOptions.PrepareReadCommands"/> is false.
     /// </summary>
     private async Task PrepareReadCommandAsync(NpgsqlCommand command, CancellationToken cancellationToken)
     {
