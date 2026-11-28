@@ -10,10 +10,10 @@ internal static class PostgresAppendSql
     internal const string BodyMarkerPrefix = "LawnDart:append_to_stream:";
 
     /// <summary>Marker version written into <c>append_to_stream</c>. A later number is a different body.</summary>
-    internal const int BodyMarkerVersion = 4;
+    internal const int BodyMarkerVersion = 5;
 
     /// <summary>Text written into <c>append_to_stream</c> so a later read can tell this body from an older one.</summary>
-    internal const string BodyMarker = BodyMarkerPrefix + "4";
+    internal const string BodyMarker = BodyMarkerPrefix + "5";
 
     internal static string ExpectedProsrc(PostgresNames names, PostgresEventStoreOptions options)
         => PostgresSchemaProbe.DollarBody(CreateFunction(names, options), "$fn$");
@@ -25,6 +25,7 @@ internal static class PostgresAppendSql
             CREATE OR REPLACE FUNCTION {names.Append}(
                 p_stream_id text,
                 p_tenant_id text,
+                p_tenant_key int,
                 p_expected bigint,
                 p_is_dcb boolean,
                 p_aggregate_type text,
@@ -59,7 +60,7 @@ internal static class PostgresAppendSql
                 p_items_with_types int[],
                 p_items_with_tags int[],
                 p_partition_limit bigint
-            ) RETURNS TABLE (global_position bigint, version bigint)
+            ) RETURNS TABLE (global_position bigint, version bigint, assigned_tenant_key int)
             LANGUAGE plpgsql
             SET search_path = pg_catalog
             AS $fn$
@@ -74,6 +75,9 @@ internal static class PostgresAppendSql
                 v_baseline bigint;
                 v_types int[];
                 v_tags text[];
+                v_tenant_key int;
+                v_stream_key bigint;
+                v_condition_key int;
             BEGIN
                 -- {BodyMarker}
                 -- Assign a transaction id before any position is taken.
@@ -101,18 +105,49 @@ internal static class PostgresAppendSql
                     END LOOP;
                 END IF;
 
+                -- Resolve the tenant key after the locks, so a tenant another
+                -- writer just committed is visible. The reserved key 0 is
+                -- inserted at schema setup and is never drawn from the identity.
+                IF p_tenant_key IS NOT NULL THEN
+                    v_tenant_key := p_tenant_key;
+                ELSE
+                    SELECT t.tenant_key INTO v_tenant_key
+                    FROM {names.Tenants} AS t
+                    WHERE t.tenant_id = p_tenant_id;
+                    IF NOT FOUND THEN
+                        INSERT INTO {names.Tenants} (tenant_id)
+                        VALUES (p_tenant_id)
+                        ON CONFLICT (tenant_id) DO NOTHING;
+                        SELECT t.tenant_key INTO v_tenant_key
+                        FROM {names.Tenants} AS t
+                        WHERE t.tenant_id = p_tenant_id;
+                    END IF;
+                END IF;
+
+                IF p_condition_tenant IS NOT NULL THEN
+                    IF p_condition_tenant = p_tenant_id THEN
+                        v_condition_key := v_tenant_key;
+                    ELSE
+                        SELECT t.tenant_key INTO v_condition_key
+                        FROM {names.Tenants} AS t
+                        WHERE t.tenant_id = p_condition_tenant;
+                    END IF;
+                END IF;
+
                 -- The condition runs in its own statement, so it sees every
                 -- writer that committed before these locks were acquired.
                 -- A tag item starts from the tag index and reads the event name
                 -- stored beside each tag, so it never scans events. A name-only
                 -- item uses the name and position index. Positions start at 1,
                 -- so a missing After is the same as After 0.
+                -- A condition tenant that has no key yet has no events, so the
+                -- check passes.
                 IF p_check_condition THEN
                     IF p_condition_all THEN
                         IF p_condition_tenant IS NOT NULL THEN
-                            IF EXISTS (
+                            IF v_condition_key IS NOT NULL AND EXISTS (
                                 SELECT 1 FROM {names.Events} e
-                                WHERE e.tenant_id = p_condition_tenant
+                                WHERE e.tenant_key = v_condition_key
                                   AND e.global_position > coalesce(p_condition_after, 0)
                             ) THEN
                                 RAISE EXCEPTION 'condition' USING ERRCODE = 'P0001', HINT = 'concurrency', DETAIL = coalesce(p_condition_after::text, '');
@@ -142,7 +177,7 @@ internal static class PostgresAppendSql
                                     SELECT 1 FROM {names.Tags} t0
                                     WHERE t0.tag = v_tags[1]
                                       AND t0.global_position > coalesce(p_condition_after, 0)
-                                      AND (p_condition_tenant IS NULL OR t0.tenant_id = p_condition_tenant)
+                                      AND (v_condition_key IS NULL AND p_condition_tenant IS NULL OR t0.tenant_key = v_condition_key)
                                       AND (v_types IS NULL OR t0.event_type_id = ANY(v_types))
                                       AND NOT EXISTS (
                                           SELECT 1
@@ -151,7 +186,7 @@ internal static class PostgresAppendSql
                                               SELECT 1 FROM {names.Tags} et
                                               WHERE et.tag = tg.tag
                                                 AND et.global_position = t0.global_position
-                                                AND et.tenant_id = t0.tenant_id))
+                                                AND et.tenant_key = t0.tenant_key))
                                 ) THEN
                                     RAISE EXCEPTION 'condition' USING ERRCODE = 'P0001', HINT = 'concurrency', DETAIL = coalesce(p_condition_after::text, '');
                                 END IF;
@@ -160,14 +195,14 @@ internal static class PostgresAppendSql
                                     SELECT 1 FROM {names.Events} e
                                     WHERE e.event_type_id = ANY(v_types)
                                       AND e.global_position > coalesce(p_condition_after, 0)
-                                      AND (p_condition_tenant IS NULL OR e.tenant_id = p_condition_tenant)
+                                      AND (v_condition_key IS NULL AND p_condition_tenant IS NULL OR e.tenant_key = v_condition_key)
                                 ) THEN
                                     RAISE EXCEPTION 'condition' USING ERRCODE = 'P0001', HINT = 'concurrency', DETAIL = coalesce(p_condition_after::text, '');
                                 END IF;
                             ELSIF p_condition_tenant IS NOT NULL THEN
-                                IF EXISTS (
+                                IF v_condition_key IS NOT NULL AND EXISTS (
                                     SELECT 1 FROM {names.Events} e
-                                    WHERE e.tenant_id = p_condition_tenant
+                                    WHERE e.tenant_key = v_condition_key
                                       AND e.global_position > coalesce(p_condition_after, 0)
                                 ) THEN
                                     RAISE EXCEPTION 'condition' USING ERRCODE = 'P0001', HINT = 'concurrency', DETAIL = coalesce(p_condition_after::text, '');
@@ -184,42 +219,63 @@ internal static class PostgresAppendSql
                     END IF;
                 END IF;
 
-                -- A dynamic consistency boundary append writes to the tenant's fixed
-                -- stream and never touches the streams table, so concurrent appends do
+                -- A dynamic consistency boundary append writes stream key 0 and
+                -- never touches the streams table, so concurrent appends do
                 -- not queue on one row. Each event's version is its global position.
                 IF NOT p_is_dcb THEN
-                    -- Baseline is the caller's expected version, or the version visible
-                    -- before this upsert. A second writer that saw the same baseline
-                    -- waits on the row, then fails here, before any sequence number is taken.
+                    -- Baseline is the caller's expected version, or the version
+                    -- visible before this write. A second writer that saw the
+                    -- same baseline waits on the row, then fails here, before
+                    -- any sequence number is taken. The insert runs only when
+                    -- the stream is new, so an identity value is drawn once.
                     IF p_expected IS NULL THEN
-                        SELECT current_version INTO v_baseline
-                        FROM {names.Streams}
-                        WHERE tenant_id = p_tenant_id AND stream_id = p_stream_id;
+                        SELECT s.stream_key, s.current_version, s.event_count
+                        INTO v_stream_key, v_baseline, v_count
+                        FROM {names.Streams} AS s
+                        WHERE s.tenant_key = v_tenant_key AND s.stream_id = p_stream_id;
                         IF NOT FOUND THEN
                             v_baseline := -1;
+                            v_stream_key := NULL;
+                            v_count := 0;
                         END IF;
                     ELSE
                         v_baseline := p_expected;
+                        SELECT s.stream_key, s.event_count
+                        INTO v_stream_key, v_count
+                        FROM {names.Streams} AS s
+                        WHERE s.tenant_key = v_tenant_key AND s.stream_id = p_stream_id;
+                        IF NOT FOUND THEN
+                            v_stream_key := NULL;
+                            v_count := 0;
+                        END IF;
                     END IF;
 
-                    INSERT INTO {names.Streams} AS s (
-                        tenant_id, stream_id, aggregate_type, aggregate_id,
-                        current_version, last_global_position, created_at, last_event_at,
-                        event_count, tags, status)
-                    VALUES (
-                        p_tenant_id, p_stream_id, p_aggregate_type, p_aggregate_id,
-                        -1, 0, p_recorded_at, p_recorded_at,
-                        0, ARRAY[]::text[], 'Active')
-                    ON CONFLICT (tenant_id, stream_id) DO UPDATE
+                    IF v_stream_key IS NOT NULL THEN
+                        UPDATE {names.Streams} AS s
                         SET current_version = s.current_version
-                        WHERE s.current_version = v_baseline
-                    RETURNING s.current_version, s.event_count
-                    INTO v_current, v_count;
+                        WHERE s.stream_key = v_stream_key AND s.current_version = v_baseline
+                        RETURNING s.stream_key, s.current_version, s.event_count
+                        INTO v_stream_key, v_current, v_count;
+                    ELSE
+                        INSERT INTO {names.Streams} AS s (
+                            tenant_key, stream_id, aggregate_type, aggregate_id,
+                            current_version, last_global_position, created_at, last_event_at,
+                            event_count, status)
+                        VALUES (
+                            v_tenant_key, p_stream_id, p_aggregate_type, p_aggregate_id,
+                            -1, 0, p_recorded_at, p_recorded_at,
+                            0, 'Active')
+                        ON CONFLICT (tenant_key, stream_id) DO UPDATE
+                            SET current_version = s.current_version
+                            WHERE s.current_version = v_baseline
+                        RETURNING s.stream_key, s.current_version, s.event_count
+                        INTO v_stream_key, v_current, v_count;
+                    END IF;
 
                     IF NOT FOUND THEN
-                        SELECT current_version INTO v_actual
-                        FROM {names.Streams}
-                        WHERE tenant_id = p_tenant_id AND stream_id = p_stream_id;
+                        SELECT s.current_version INTO v_actual
+                        FROM {names.Streams} AS s
+                        WHERE s.tenant_key = v_tenant_key AND s.stream_id = p_stream_id;
                         IF NOT FOUND THEN
                             v_actual := -1;
                         END IF;
@@ -233,6 +289,8 @@ internal static class PostgresAppendSql
                             USING ERRCODE = 'P0001', HINT = 'concurrency',
                                   DETAIL = p_expected::text || ':-1';
                     END IF;
+                ELSE
+                    v_stream_key := {PostgresSchema.DcbStreamKey.ToString(System.Globalization.CultureInfo.InvariantCulture)};
                 END IF;
 
                 v_n := coalesce(array_length(p_event_ids, 1), 0);
@@ -266,11 +324,12 @@ internal static class PostgresAppendSql
                 -- No event id is unique, so these inserts cannot fail on a key.
                 -- The streams row above is the version check for a stream.
                 INSERT INTO {names.Events} (
-                    global_position, version, recorded_at, event_type_id, schema_version,
-                    partition_hash, codec_id, event_id, tenant_id, stream_id,
+                    global_position, stream_key, version, recorded_at, event_type_id, schema_version,
+                    partition_hash, codec_id, event_id, tenant_key,
                     data, bdata, metadata, tags)
                 SELECT
                     v_positions[u.ord],
+                    v_stream_key,
                     CASE WHEN p_is_dcb THEN v_positions[u.ord] ELSE v_start + u.ord - 1 END,
                     p_recorded_at,
                     u.type_id,
@@ -278,8 +337,7 @@ internal static class PostgresAppendSql
                     p_partition_hash,
                     u.codec_id,
                     u.event_id,
-                    p_tenant_id,
-                    p_stream_id,
+                    v_tenant_key,
                     u.data,
                     u.bdata,
                     u.metadata,
@@ -295,23 +353,27 @@ internal static class PostgresAppendSql
                 -- An append without tags skips the tag insert, so it does not set up
                 -- an insert into the range tables for no rows.
                 IF coalesce(array_length(p_tag_values, 1), 0) > 0 THEN
-                    INSERT INTO {names.Tags} (global_position, event_type_id, tag, tenant_id)
-                    SELECT v_positions[tv.ord], p_type_ids[tv.ord], tv.tag, p_tenant_id
+                    INSERT INTO {names.Tags} (global_position, event_type_id, tag, tenant_key)
+                    SELECT v_positions[tv.ord], p_type_ids[tv.ord], tv.tag, v_tenant_key
                     FROM unnest(p_tag_ords, p_tag_values) AS tv(ord, tag)
                     WHERE tv.tag IS NOT NULL AND length(tv.tag) > 0;
                 END IF;
 
                 IF NOT p_is_dcb THEN
+                    IF coalesce(array_length(p_stream_tags, 1), 0) > 0 THEN
+                        INSERT INTO {names.StreamTags} (tenant_key, tag, stream_key)
+                        SELECT v_tenant_key, u.tag, v_stream_key
+                        FROM unnest(p_stream_tags) AS u(tag)
+                        WHERE u.tag IS NOT NULL AND length(u.tag) > 0
+                        ON CONFLICT DO NOTHING;
+                    END IF;
+
                     UPDATE {names.Streams} AS s
                     SET current_version = v_start + v_n - 1,
                         last_global_position = v_positions[v_n],
                         last_event_at = p_recorded_at,
-                        event_count = s.event_count + v_n,
-                        tags = (
-                            SELECT CASE WHEN count(*) = 0 THEN NULL ELSE array_agg(DISTINCT t) END
-                            FROM unnest(coalesce(s.tags, ARRAY[]::text[]) || coalesce(p_stream_tags, ARRAY[]::text[])) AS t
-                        )
-                    WHERE s.tenant_id = p_tenant_id AND s.stream_id = p_stream_id;
+                        event_count = s.event_count + v_n
+                    WHERE s.stream_key = v_stream_key;
                 END IF;
 
                 IF p_notify THEN
@@ -319,7 +381,7 @@ internal static class PostgresAppendSql
                 END IF;
 
                 RETURN QUERY
-                SELECT v_positions[g], CASE WHEN p_is_dcb THEN v_positions[g] ELSE (v_start + g - 1)::bigint END
+                SELECT v_positions[g], CASE WHEN p_is_dcb THEN v_positions[g] ELSE (v_start + g - 1)::bigint END, v_tenant_key
                 FROM generate_series(1, v_n) AS g;
             END;
             $fn$;

@@ -27,6 +27,7 @@ internal sealed class PostgresNames
         StreamTags = PgIdentifier.Qualify(Schema, _streamTagsTable);
         Tags = PgIdentifier.Qualify(Schema, _tagsTable);
         Types = PgIdentifier.Qualify(Schema, options.EventTypesTableName);
+        Tenants = PgIdentifier.Qualify(Schema, TenantsTableName);
         SchemaInfo = PgIdentifier.Qualify(Schema, options.SchemaInfoTableName);
         Outbox = PgIdentifier.Qualify(Schema, options.OutboxTableName);
         Sequence = PgIdentifier.Qualify(Schema, "event_position");
@@ -79,8 +80,11 @@ internal sealed class PostgresNames
 
     public string Streams { get; }
 
-    /// <summary>One row per stream tag. The primary key is (tenant_id, tag, stream_id).</summary>
+    /// <summary>One row per stream tag. The primary key is (tenant_key, tag, stream_key).</summary>
     public string StreamTags { get; }
+
+    /// <summary>Tenant text to whole-number key. Key 0 is the reserved <c>default</c> tenant.</summary>
+    public string Tenants { get; }
 
     /// <summary>Unqualified stream tag table name.</summary>
     internal string StreamTagsTable { get; }
@@ -103,6 +107,9 @@ internal sealed class PostgresNames
 
     /// <summary>Unqualified name of the range function.</summary>
     internal const string EnsurePartitionsFunction = "ensure_event_partitions";
+
+    /// <summary>Unqualified tenants table name. Key 0 is the reserved default tenant.</summary>
+    internal const string TenantsTableName = "tenants";
 
     /// <summary>Unquoted events table name. Range tables are this name plus <c>_p</c> and the range number.</summary>
     internal string EventsTable => _eventsTable;

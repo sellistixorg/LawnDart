@@ -100,7 +100,6 @@ public sealed class PostgresContractBackend : IFullContractBackend
             SingleTenantId = options.SingleTenantId,
             ValidateNames = options.ValidateNames,
             EnableOutbox = options.EnableOutbox,
-            EnableStreamRegistry = options.EnableRegistry,
             BackupPollInterval = options.SubscriptionPollInterval
                 ?? (_pollOnly ? TimeSpan.FromMilliseconds(50) : TimeSpan.FromSeconds(30)),
             PollOnlyInterval = options.SubscriptionPollInterval ?? TimeSpan.FromMilliseconds(50),

@@ -63,11 +63,6 @@ public class PostgresEventStoreOptions : EventSourcingOptions
     public string DcbSnapshotsTableName { get; set; } = "dcb_snapshots";
 
     /// <summary>
-    /// Keep the stream registry up to date on append. Default true.
-    /// </summary>
-    public bool EnableStreamRegistry { get; set; } = true;
-
-    /// <summary>
     /// Controls how tenants share the store. Defaults to <see cref="LawnDart.Tenancy.Shared"/>.
     /// </summary>
     /// <remarks>

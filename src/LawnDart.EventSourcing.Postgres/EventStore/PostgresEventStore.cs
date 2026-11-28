@@ -38,12 +38,12 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
     private readonly PostgresNames _names;
     private readonly ILogger<PostgresEventStore>? _logger;
     private readonly EventTypeIdCache _eventTypes = new();
+    private readonly TenantKeyCache _tenants = new();
     private readonly SemaphoreSlim _typeCacheRefresh = new(1, 1);
     private readonly PostgresReadHorizon _horizon;
     private readonly NewEventsSignal _newEvents = new();
     private readonly ConcurrentDictionary<PostgresSubscriptionHandle, byte> _subscriptions = new();
     private readonly PostgresNotificationListener _listener;
-    private readonly bool _enableRegistry;
     private long _signaledPosition = -1;
 
     /// <summary>Creates a store. Call <see cref="InitializeSchemaAsync"/> from a deploy or admin step before the first append.</summary>
@@ -69,7 +69,6 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
         _logger = logger;
         _horizon = new PostgresReadHorizon(_names, _options, logger);
         _listener = new PostgresNotificationListener(this, _options, _names.NotifyChannel, _dataSource, logger);
-        _enableRegistry = _options.EnableStreamRegistry;
         ContextName = string.IsNullOrWhiteSpace(_options.ContextName) ? "default" : _options.ContextName;
     }
 
@@ -234,12 +233,12 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
             throw new IncompatibleEventStoreSchemaException(_names.Schema, null, CurrentSchemaFormat);
         }
 
+        if (eventsExist)
+            await RefuseEarlierFormat7LayoutAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+
         foreach (var statement in PostgresSchema.CreateStatements(_names, _options))
             await ExecuteAsync(connection, transaction, statement, cancellationToken).ConfigureAwait(false);
         await ExecuteAsync(connection, transaction, PostgresSchema.StreamIndexes(_names), cancellationToken).ConfigureAwait(false);
-        await ExecuteAsync(connection, transaction, PostgresSchema.EnsureAggregateIndex(_names), cancellationToken).ConfigureAwait(false);
-        await ExecuteAsync(connection, transaction, PostgresSchema.StreamTagTriggerFunction(_names), cancellationToken).ConfigureAwait(false);
-        await ExecuteAsync(connection, transaction, PostgresSchema.EnsureStreamTagTrigger(_names), cancellationToken).ConfigureAwait(false);
         await Snapshots.PostgresSnapshotSchema.EnsureAsync(
             connection, transaction, _options, cancellationToken).ConfigureAwait(false);
         await PostgresOutboxSchema.EnsureAsync(
@@ -251,69 +250,9 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
         await GrantAppRoleAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
         await RecordRegisteredEventNamesAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        await FillStreamTagsIfNeededAsync(connection, cancellationToken).ConfigureAwait(false);
         await ReloadEventTypeCacheAsync(cancellationToken).ConfigureAwait(false);
+        await ReloadTenantCacheAsync(cancellationToken).ConfigureAwait(false);
         await EnsureRangesAsync(_migration, position: null, cancellationToken).ConfigureAwait(false);
-    }
-
-    /// <summary>
-    /// Copies tags from existing stream rows once. Later starts see the marker and leave the table alone.
-    /// </summary>
-    private async Task FillStreamTagsIfNeededAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
-    {
-        if (await StreamTagsMarkerExistsAsync(connection, cancellationToken).ConfigureAwait(false))
-            return;
-
-        var acquire = new NpgsqlCommand(
-            "SELECT pg_advisory_lock(hashtextextended(@key, 0))", connection);
-        await using (acquire.ConfigureAwait(false))
-        {
-            acquire.Parameters.AddWithValue("key", _names.Schema + ":stream_tags");
-            await acquire.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        }
-
-        try
-        {
-            if (await StreamTagsMarkerExistsAsync(connection, cancellationToken).ConfigureAwait(false))
-                return;
-
-            var tenant = "";
-            var streamId = "";
-            while (true)
-            {
-                var batch = new NpgsqlCommand(PostgresSchema.BackfillStreamTagsBatch(_names), connection);
-                await using var batchDisposal = batch.ConfigureAwait(false);
-                batch.Parameters.Add(new NpgsqlParameter("tenant", NpgsqlDbType.Text) { Value = tenant });
-                batch.Parameters.Add(new NpgsqlParameter("stream", NpgsqlDbType.Text) { Value = streamId });
-                var reader = await batch.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-                await using var readerDisposal = reader.ConfigureAwait(false);
-                if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-                    break;
-                tenant = reader.GetString(0);
-                streamId = reader.GetString(1);
-            }
-
-            var marker = new NpgsqlCommand(
-                PostgresSchema.InsertStreamTagsMarker(_names, _options), connection);
-            await using var markerDisposal = marker.ConfigureAwait(false);
-            await marker.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            var release = new NpgsqlCommand(
-                "SELECT pg_advisory_unlock(hashtextextended(@key, 0))", connection);
-            await using var releaseDisposal = release.ConfigureAwait(false);
-            release.Parameters.AddWithValue("key", _names.Schema + ":stream_tags");
-            await release.ExecuteNonQueryAsync(CancellationToken.None).ConfigureAwait(false);
-        }
-    }
-
-    private async Task<bool> StreamTagsMarkerExistsAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
-    {
-        var command = new NpgsqlCommand(PostgresSchema.StreamTagsMarkerExists(_names), connection);
-        await using var commandDisposal = command.ConfigureAwait(false);
-        var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return result is not null and not DBNull;
     }
 
     /// <inheritdoc />
@@ -623,7 +562,59 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
             "Read the stream before sending it again.",
             inner);
 
+    /// <summary>
+    /// Format 7 from step 6 still uses text stream and tenant columns, a tags
+    /// column on streams, and no tenants table. This process cannot open that
+    /// layout. Recreate the database.
+    /// </summary>
+    private async Task RefuseEarlierFormat7LayoutAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        CancellationToken cancellationToken)
+    {
+        if (await HasCurrentFormat7LayoutAsync(connection, transaction, cancellationToken).ConfigureAwait(false))
+            return;
+
+        throw new InvalidOperationException(
+            $"Postgres event store schema '{_names.Schema}' is format {CurrentSchemaFormat} with the earlier table layout. " +
+            "Recreate the database.");
+    }
+
+    internal static string EarlierLayoutMessage(string schema)
+        => $"Postgres event store schema '{schema}' is format {CurrentSchemaFormat} with the earlier table layout. Recreate the database.";
+
+    private async Task<bool> HasCurrentFormat7LayoutAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction? transaction,
+        CancellationToken cancellationToken)
+    {
+        var sql = """
+            SELECT
+                to_regclass(@tenants) IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = @events::regclass AND attname = 'stream_key' AND NOT attisdropped)
+                AND NOT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = @events::regclass AND attname = 'stream_id' AND NOT attisdropped)
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = @streams::regclass AND attname = 'stream_key' AND NOT attisdropped)
+                AND NOT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = @streams::regclass AND attname = 'tags' AND NOT attisdropped)
+            """;
+        var command = new NpgsqlCommand(sql, connection, transaction);
+        await using var commandDisposal = command.ConfigureAwait(false);
+        command.Parameters.AddWithValue("tenants", _names.Tenants);
+        command.Parameters.AddWithValue("events", _names.Events);
+        command.Parameters.AddWithValue("streams", _names.Streams);
+        var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        return result is true;
+    }
+
     private Task GrantAppRoleAsync(
+
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         CancellationToken cancellationToken)

@@ -353,7 +353,14 @@ public sealed class PostgresAppendClosureTests
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
         await using var command = new NpgsqlCommand(
-            $"SELECT count(*) FROM {Quote(schema)}.events WHERE stream_id = @id",
+            $"""
+            SELECT count(*)
+            FROM {Quote(schema)}.events e
+            LEFT JOIN {Quote(schema)}.streams s ON s.stream_key = e.stream_key
+            WHERE s.stream_id = @id
+               OR (e.stream_key = 0 AND (
+                    @id = 'dcb' OR @id LIKE '%:dcb'))
+            """,
             connection);
         command.Parameters.AddWithValue("id", streamId.ToString());
         return Convert.ToInt32(await command.ExecuteScalarAsync());

@@ -3,7 +3,7 @@
 The events table and the event tags table are split into ranges of global
 position. The layout is chosen when the schema is created. Streams, stream
 tags, snapshots, the outbox, the inbox, projection views, checkpoints, and
-the runner lease table are plain tables. Every row still stores `tenant_id`.
+the runner lease table, and the tenants table, are plain tables. Event, stream, tag, and snapshot rows store a whole-number `tenant_key`. The `tenants` table holds the tenant text. Key 0 is the reserved `default` tenant.
 
 These tables run on Postgres 15 or newer. The `C` collation compares raw bytes, so stream ids
 and tags match exactly, including case. See
@@ -16,7 +16,7 @@ One rule on every write and every read:
 - A stream id with three or more colon-separated parts stores the first
   part as the tenant key, when that part is not empty.
 - Any other stream id stores the tenant key `default`.
-- An empty tenant id is rejected. The table check rejects an empty
+- An empty tenant id is rejected. The `tenants` table check rejects an empty
   `tenant_id` as well.
 - `default` in any casing is a reserved tenant id when `ValidateNames` is
   true (the default). Set `ValidateNames` to false to keep an existing
@@ -118,16 +118,18 @@ GRANT EXECUTE ON FUNCTION lawndart.append_to_stream TO app;
 - The primary key on `events` is `global_position`. One sequence,
   `event_position`, numbers every event in the schema. A losing version
   check does not take a number.
-- Stream reads use a non-unique index on `(tenant_id, stream_id, version)`.
+- Stream reads use a non-unique index on `(stream_key, version)`.
   Each range has its own copy of that index. A stream read cannot narrow by
   position, so it looks in every range, including the empty ones ahead. The
   cost of a stream read grows with the number of ranges. The `streams` row
   holds the stream version and is what rejects a second write of the same
-  version.
+  version. Events do not store stream id text; a read joins `streams` when
+  it needs the public stream id, except for the reserved dynamic consistency
+  boundary stream, which uses stream key 0 and has no streams row.
 - Event type reads use `(event_type_id, global_position)`.
-- With `Tenancy.Shared`, reads for one tenant use `(tenant_id, global_position)`.
+- With `Tenancy.Shared`, reads for one tenant use `(tenant_key, global_position)`.
 - A small block range index on `recorded_at` serves time limits.
-- The primary key on `event_tags` is `(tag, global_position, tenant_id)` and
+- The primary key on `event_tags` is `(tag, global_position, tenant_key)` and
   also carries the event type, so a tag and type read does not need to visit
   `events`.
 - Tag tables are created with `parallel_workers = 0`. A tag read returns one

@@ -146,12 +146,7 @@ public sealed class PostgresPhase1Tests
         var opened = await OpenAsync();
         await using var connection = await ConnectAsync();
         var sql = $"""
-            INSERT INTO {Quote(opened.SchemaName)}.event_types (token) VALUES ('empty-tenant-probe') ON CONFLICT DO NOTHING;
-            INSERT INTO {Quote(opened.SchemaName)}.events (
-                tenant_id, stream_id, version, global_position, event_id, event_type_id,
-                schema_version, codec_id, data, partition_hash, recorded_at)
-            SELECT '', 'x', 1, 1, gen_random_uuid(), id, 1, 1, to_jsonb(1), 1, now()
-            FROM {Quote(opened.SchemaName)}.event_types WHERE token = 'empty-tenant-probe'
+            INSERT INTO {Quote(opened.SchemaName)}.tenants (tenant_id) VALUES ('');
             """;
         var ex = await Assert.ThrowsAsync<PostgresException>(async () =>
         {
@@ -179,8 +174,10 @@ public sealed class PostgresPhase1Tests
             await off.ExecuteNonQueryAsync();
         var explain = $"""
             EXPLAIN (FORMAT TEXT)
-            SELECT version FROM {Quote(opened.SchemaName)}.events
-            WHERE tenant_id = 'aa' AND stream_id = @stream AND version >= 0
+            SELECT e.version FROM {Quote(opened.SchemaName)}.events e
+            JOIN {Quote(opened.SchemaName)}.streams s ON s.stream_key = e.stream_key
+            WHERE s.tenant_key = (SELECT tenant_key FROM {Quote(opened.SchemaName)}.tenants WHERE tenant_id = 'aa')
+              AND s.stream_id = @stream AND e.version >= 0
             """;
         await using var command = new NpgsqlCommand(explain, connection);
         command.Parameters.AddWithValue("stream", streams[0]);
@@ -280,16 +277,22 @@ public sealed class PostgresPhase1Tests
         await using var connection2 = await ConnectAsync();
         await using (var insert = new NpgsqlCommand(
             $"""
+            INSERT INTO {Quote(opened.SchemaName)}.streams (
+                tenant_key, stream_id, aggregate_type, current_version, last_global_position,
+                created_at, last_event_at, event_count, status)
+            VALUES (0, 'late', 'test', 1, 10, now(), now(), 1, 'Active');
             INSERT INTO {Quote(opened.SchemaName)}.events (
-                tenant_id, stream_id, version, global_position, event_id, event_type_id,
-                schema_version, codec_id, bdata, partition_hash, recorded_at)
-            SELECT 'default', 'late', 1, 10, gen_random_uuid(), id, 1, 2, E'\\x01'::bytea, 1, now()
-            FROM {Quote(opened.SchemaName)}.event_types
+                stream_key, version, global_position, event_id, event_type_id,
+                schema_version, codec_id, bdata, partition_hash, recorded_at, tenant_key)
+            SELECT s.stream_key, 1, 10, gen_random_uuid(), typ.id, 1, 2, E'\\x01'::bytea, 1, now(), 0
+            FROM {Quote(opened.SchemaName)}.streams s
+            CROSS JOIN {Quote(opened.SchemaName)}.event_types typ
+            WHERE s.stream_id = 'late'
             LIMIT 1
             """,
             connection2))
         {
-            Assert.Equal(1, await insert.ExecuteNonQueryAsync());
+            Assert.True(await insert.ExecuteNonQueryAsync() >= 1);
         }
 
         await opened.Store.GetCurrentSequenceAsync();
@@ -1040,7 +1043,17 @@ public sealed class PostgresPhase1Tests
     {
         await using var connection = await ConnectAsync();
         await using var command = new NpgsqlCommand(
-            $"SELECT tenant_id FROM {Quote(schema)}.events WHERE stream_id = @id",
+            $"""
+            SELECT t.tenant_id
+            FROM {Quote(schema)}.events e
+            JOIN {Quote(schema)}.tenants t ON t.tenant_key = e.tenant_key
+            LEFT JOIN {Quote(schema)}.streams s ON s.stream_key = e.stream_key
+            WHERE s.stream_id = @id
+               OR (e.stream_key = {PostgresSchema.DcbStreamKey} AND (
+                    @id = 'dcb' OR t.tenant_id || ':dcb' = @id))
+            ORDER BY e.global_position
+            LIMIT 1
+            """,
             connection);
         command.Parameters.AddWithValue("id", streamId.ToString());
         return (string)(await command.ExecuteScalarAsync())!;

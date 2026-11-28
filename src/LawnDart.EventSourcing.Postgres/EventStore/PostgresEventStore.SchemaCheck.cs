@@ -45,17 +45,24 @@ public sealed partial class PostgresEventStore
                     PostgresNames.EnsurePartitionsFunction,
                     PostgresSchema.EnsureMarkerPrefix,
                     PostgresSchema.EnsureMarkerVersion,
-                    PostgresSchema.ExpectedEnsureProsrc(_names, _options)),
-                new("sync_stream_tags", null, 0, null)
+                    PostgresSchema.ExpectedEnsureProsrc(_names, _options))
             ],
-            [new("streams_sync_tags", _names.Streams)],
+            triggers: [],
             cancellationToken).ConfigureAwait(false);
 
+        var extra = new List<string>();
+        if (string.Equals(result.FoundFormat, expected, StringComparison.Ordinal)
+            && !await HasCurrentFormat7LayoutAsync(connection, transaction: null, cancellationToken).ConfigureAwait(false))
+        {
+            extra.Add("format " + expected + " earlier table layout (recreate the database)");
+        }
+
         var ranges = await CheckRangesAsync(connection, cancellationToken).ConfigureAwait(false);
-        if (ranges.Count == 0)
+        extra.AddRange(ranges);
+        if (extra.Count == 0)
             return result;
 
-        return new SchemaCheckResult(false, result.ExpectedFormat, result.FoundFormat, [.. result.Missing, .. ranges]);
+        return new SchemaCheckResult(false, result.ExpectedFormat, result.FoundFormat, [.. result.Missing, .. extra]);
     }
 
     /// <summary>
@@ -183,6 +190,7 @@ public sealed partial class PostgresEventStore
         var relations = new List<PostgresSchemaProbe.Relation>
         {
             new(_options.SchemaInfoTableName, _names.SchemaInfo),
+            new(PostgresNames.TenantsTableName, _names.Tenants),
             new(_options.EventTypesTableName, _names.Types),
             new(_options.EventsTableName, _names.Events),
             new(_options.StreamsTableName, _names.Streams),

@@ -24,7 +24,6 @@ internal static class StoreFactory
         Tenancy = Tenancy.Shared,
         ValidateNames = true,
         EnableOutbox = false,
-        EnableStreamRegistry = true,
         ReadHorizonGracePeriod = TimeSpan.FromMinutes(5)
     };
 
@@ -36,7 +35,6 @@ internal static class StoreFactory
         Tenancy = Tenancy.Shared,
         ValidateNames = true,
         EnableOutbox = false,
-        EnableStreamRegistry = true,
         NotifyOnAppend = true,
         PartitionSize = PgPartitionSize(),
         ReadHorizonGracePeriod = TimeSpan.FromMinutes(5)
@@ -90,18 +88,19 @@ internal static class Loader
         await ExecAsync(connection, "SELECT setval('lawndart.event_position', " + plan.Size.ToString(CultureInfo.InvariantCulture) + ", true)", cancellationToken).ConfigureAwait(false);
         await created.EnsurePartitionsAsync(cancellationToken).ConfigureAwait(false);
         var types = await InsertPgTypesAsync(connection, cancellationToken).ConfigureAwait(false);
-        await ExecAsync(connection, "ALTER TABLE lawndart.streams DISABLE TRIGGER USER", cancellationToken).ConfigureAwait(false);
+        var tenantKeys = await LoadTenantKeysAsync(connection, cancellationToken).ConfigureAwait(false);
+        var streamKeys = new Dictionary<string, long>(StringComparer.Ordinal);
         var generator = new EventGenerator(plan);
         long loaded = 0;
         foreach (var batch in generator.Batches(4000))
         {
-            await CopyPostgresAsync(connection, batch, types, cancellationToken).ConfigureAwait(false);
+            await CopyPostgresAsync(connection, batch, types, tenantKeys, streamKeys, cancellationToken).ConfigureAwait(false);
             loaded += batch.Events.Count;
             if (plan.Size > DatasetPlan.OneMillion && (loaded % 1_000_000 == 0 || loaded == plan.Size))
                 Console.WriteLine("postgres loaded " + loaded.ToString(CultureInfo.InvariantCulture) + " of " + plan.Size.ToString(CultureInfo.InvariantCulture));
         }
-        await ExecAsync(connection, "ALTER TABLE lawndart.streams ENABLE TRIGGER USER", cancellationToken).ConfigureAwait(false);
         await ExecAsync(connection, """
+            ANALYZE lawndart.tenants;
             ANALYZE lawndart.events;
             ANALYZE lawndart.event_tags;
             ANALYZE lawndart.streams;
@@ -115,6 +114,246 @@ internal static class Loader
         var store = await StoreFactory.OpenPgAsync(endpoint.DatabaseConnectionString, cancellationToken).ConfigureAwait(false);
         var snapshots = new PostgresSnapshotStore(StoreFactory.PgOptions(endpoint.DatabaseConnectionString));
         await ShapeProof.AssertAsync(store, snapshots, generator.Catalog(), cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<Dictionary<string, int>> LoadTenantKeysAsync(
+        NpgsqlConnection connection,
+        CancellationToken cancellationToken)
+    {
+        var keys = new Dictionary<string, int>(StringComparer.Ordinal);
+        var command = new NpgsqlCommand("SELECT tenant_key, tenant_id FROM lawndart.tenants", connection);
+        await using var commandDisposal = command.ConfigureAwait(false);
+        var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await using var readerDisposal = reader.ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            keys[reader.GetString(1)] = reader.GetInt32(0);
+        return keys;
+    }
+
+    private static async Task EnsurePgTenantsAsync(
+        NpgsqlConnection connection,
+        IEnumerable<string> tenants,
+        Dictionary<string, int> tenantKeys,
+        CancellationToken cancellationToken)
+    {
+        var missing = tenants.Where(tenant => !tenantKeys.ContainsKey(tenant)).Distinct(StringComparer.Ordinal).ToList();
+        if (missing.Count == 0)
+            return;
+
+        var insert = new NpgsqlCommand(
+            """
+            INSERT INTO lawndart.tenants (tenant_id)
+            SELECT t FROM unnest(@ids) AS t
+            ON CONFLICT (tenant_id) DO NOTHING
+            """,
+            connection);
+        await using (insert.ConfigureAwait(false))
+        {
+            insert.Parameters.Add(new NpgsqlParameter("ids", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Text) { Value = missing.ToArray() });
+            await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        var select = new NpgsqlCommand(
+            "SELECT tenant_key, tenant_id FROM lawndart.tenants WHERE tenant_id = ANY(@ids)",
+            connection);
+        await using var selectDisposal = select.ConfigureAwait(false);
+        select.Parameters.Add(new NpgsqlParameter("ids", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Text) { Value = missing.ToArray() });
+        var reader = await select.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await using var readerDisposal = reader.ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            tenantKeys[reader.GetString(1)] = reader.GetInt32(0);
+    }
+
+    private static async Task EnsurePgStreamsAsync(
+        NpgsqlConnection connection,
+        List<EventRow> fresh,
+        Dictionary<string, int> tenantKeys,
+        Dictionary<string, long> streamKeys,
+        CancellationToken cancellationToken)
+    {
+        if (fresh.Count == 0)
+            return;
+
+        await CopyTextAsync(connection, """
+            COPY lawndart.streams (
+                tenant_key, stream_id, aggregate_type, aggregate_id, current_version, last_global_position,
+                created_at, last_event_at, event_count, status)
+            FROM STDIN
+            """, fresh, (row, _, line) =>
+        {
+            line.Append(tenantKeys[row.Tenant].ToString(CultureInfo.InvariantCulture)).Append('\t');
+            line.Append(TextEscape.Copy(row.StreamId)).Append('\t');
+            line.Append(TextEscape.Copy(row.AggregateType)).Append('\t');
+            line.Append(row.AggregateId.ToString("D")).Append('\t');
+            line.Append("0\t0\t");
+            line.Append(row.StreamOpenedAt.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)).Append("+00\t");
+            line.Append(row.StreamOpenedAt.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)).Append("+00\t");
+            line.Append("0\tActive");
+        }, new Dictionary<string, int>(), cancellationToken).ConfigureAwait(false);
+
+        var ids = fresh.Select(row => row.StreamId).ToArray();
+        var select = new NpgsqlCommand(
+            "SELECT stream_key, stream_id FROM lawndart.streams WHERE stream_id = ANY(@ids)",
+            connection);
+        await using var selectDisposal = select.ConfigureAwait(false);
+        select.Parameters.Add(new NpgsqlParameter("ids", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Text) { Value = ids });
+        var reader = await select.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await using var readerDisposal = reader.ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            streamKeys[reader.GetString(1)] = reader.GetInt64(0);
+    }
+
+    private static async Task CopyPostgresAsync(
+        NpgsqlConnection connection,
+        LoadBatch batch,
+        Dictionary<string, int> types,
+        Dictionary<string, int> tenantKeys,
+        Dictionary<string, long> streamKeys,
+        CancellationToken cancellationToken)
+    {
+        await EnsurePgTenantsAsync(connection, batch.Events.Select(row => row.Tenant), tenantKeys, cancellationToken).ConfigureAwait(false);
+
+        var fresh = new List<EventRow>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var row in batch.Events)
+        {
+            if (row.IsDcb || streamKeys.ContainsKey(row.StreamId) || !seen.Add(row.StreamId))
+                continue;
+            fresh.Add(row);
+        }
+        await EnsurePgStreamsAsync(connection, fresh, tenantKeys, streamKeys, cancellationToken).ConfigureAwait(false);
+
+        await CopyTextAsync(connection, """
+            COPY lawndart.events (
+                stream_key, version, global_position, recorded_at, event_type_id, schema_version,
+                partition_hash, codec_id, event_id, tenant_key, data, bdata, metadata, tags)
+            FROM STDIN
+            """, batch.Events, (row, types, line) =>
+        {
+            var streamKey = row.IsDcb ? 0L : streamKeys[row.StreamId];
+            line.Append(streamKey.ToString(CultureInfo.InvariantCulture)).Append('\t');
+            line.Append(row.Version.ToString(CultureInfo.InvariantCulture)).Append('\t');
+            line.Append(row.Position.ToString(CultureInfo.InvariantCulture)).Append('\t');
+            line.Append(row.Timestamp.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)).Append("+00\t");
+            line.Append(types[row.EventType].ToString(CultureInfo.InvariantCulture)).Append('\t');
+            line.Append(row.SchemaVersion.ToString(CultureInfo.InvariantCulture)).Append('\t');
+            line.Append(row.PartitionHash.ToString(CultureInfo.InvariantCulture)).Append('\t');
+            line.Append(row.CodecId.ToString(CultureInfo.InvariantCulture)).Append('\t');
+            line.Append(row.EventId.ToString("D")).Append('\t');
+            line.Append(tenantKeys[row.Tenant].ToString(CultureInfo.InvariantCulture)).Append('\t');
+            line.Append(TextEscape.Copy(Encoding.UTF8.GetString(row.Payload))).Append('\t');
+            line.Append("\\N\t");
+            line.Append(TextEscape.Copy(row.MetadataJson)).Append('\t');
+            AppendPgArray(line, row.Tags);
+        }, types, cancellationToken).ConfigureAwait(false);
+
+        var tagged = new List<EventRow>();
+        foreach (var row in batch.Events)
+        {
+            if (row.Tags.Length > 0)
+                tagged.Add(row);
+        }
+
+        if (tagged.Count > 0)
+        {
+            await CopyTextAsync(connection, "COPY lawndart.event_tags (tag, global_position, tenant_key, event_type_id) FROM STDIN", tagged, (row, types, line) =>
+            {
+                for (var i = 0; i < row.Tags.Length; i++)
+                {
+                    if (i > 0)
+                        line.Append('\n');
+                    line.Append(TextEscape.Copy(row.Tags[i])).Append('\t');
+                    line.Append(row.Position.ToString(CultureInfo.InvariantCulture)).Append('\t');
+                    line.Append(tenantKeys[row.Tenant].ToString(CultureInfo.InvariantCulture)).Append('\t');
+                    line.Append(types[row.EventType].ToString(CultureInfo.InvariantCulture));
+                }
+            }, types, cancellationToken).ConfigureAwait(false);
+        }
+
+        var closed = new List<EventRow>();
+        foreach (var row in batch.Events)
+        {
+            if (row.ClosesStream)
+                closed.Add(row);
+        }
+
+        if (closed.Count > 0)
+        {
+            var update = new NpgsqlCommand(
+                """
+                UPDATE lawndart.streams AS s
+                SET current_version = u.version,
+                    last_global_position = u.position,
+                    last_event_at = u.closed_at,
+                    event_count = u.event_count
+                FROM unnest(@keys, @versions, @positions, @counts, @closed_at)
+                    AS u(stream_key, version, position, event_count, closed_at)
+                WHERE s.stream_key = u.stream_key
+                """,
+                connection);
+            await using (update.ConfigureAwait(false))
+            {
+                update.Parameters.Add(new NpgsqlParameter("keys", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Bigint)
+                {
+                    Value = closed.Select(row => streamKeys[row.StreamId]).ToArray()
+                });
+                update.Parameters.Add(new NpgsqlParameter("versions", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Bigint)
+                {
+                    Value = closed.Select(row => row.StreamVersion).ToArray()
+                });
+                update.Parameters.Add(new NpgsqlParameter("positions", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Bigint)
+                {
+                    Value = closed.Select(row => row.Position).ToArray()
+                });
+                update.Parameters.Add(new NpgsqlParameter("counts", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.Bigint)
+                {
+                    Value = closed.Select(row => row.StreamEventCount).ToArray()
+                });
+                update.Parameters.Add(new NpgsqlParameter("closed_at", NpgsqlTypes.NpgsqlDbType.Array | NpgsqlTypes.NpgsqlDbType.TimestampTz)
+                {
+                    Value = closed.Select(row => DateTime.SpecifyKind(row.Timestamp, DateTimeKind.Utc)).ToArray()
+                });
+                await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await CopyTextAsync(connection, "COPY lawndart.stream_tags (tenant_key, tag, stream_key) FROM STDIN", closed, (row, _, line) =>
+            {
+                for (var i = 0; i < row.StreamTags.Length; i++)
+                {
+                    if (i > 0)
+                        line.Append('\n');
+                    line.Append(tenantKeys[row.Tenant].ToString(CultureInfo.InvariantCulture)).Append('\t');
+                    line.Append(TextEscape.Copy(row.StreamTags[i])).Append('\t');
+                    line.Append(streamKeys[row.StreamId].ToString(CultureInfo.InvariantCulture));
+                }
+            }, types, cancellationToken).ConfigureAwait(false);
+        }
+
+        var snaps = new List<EventRow>();
+        foreach (var row in batch.Events)
+        {
+            if (row.WritesSnapshot)
+                snaps.Add(row);
+        }
+
+        if (snaps.Count > 0)
+        {
+            await CopyTextAsync(connection, """
+                COPY lawndart.event_snapshots (
+                    stream_key, version, global_position, taken_at, state_type, state_data, checksum)
+                FROM STDIN
+                """, snaps, (row, _, line) =>
+            {
+                var state = SnapshotText.For(row.SnapshotVersion);
+                line.Append(streamKeys[row.StreamId].ToString(CultureInfo.InvariantCulture)).Append('\t');
+                line.Append(row.SnapshotVersion.ToString(CultureInfo.InvariantCulture)).Append('\t');
+                line.Append(row.Position.ToString(CultureInfo.InvariantCulture)).Append('\t');
+                line.Append(row.Timestamp.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)).Append("+00\t");
+                line.Append(TextEscape.Copy(typeof(BenchState).FullName ?? "BenchState")).Append('\t');
+                line.Append("\\\\x").Append(Convert.ToHexString(state.Bytes).ToLowerInvariant()).Append('\t');
+                line.Append(state.Checksum);
+            }, types, cancellationToken).ConfigureAwait(false);
+        }
     }
 
     private static async Task LoadSqlServerAsync(EngineEndpoint endpoint, DatasetPlan plan, CancellationToken cancellationToken)
@@ -157,129 +396,6 @@ internal static class Loader
         var store = await StoreFactory.OpenSqlAsync(endpoint.DatabaseConnectionString, cancellationToken).ConfigureAwait(false);
         var snapshots = new SqlServerSnapshotStore(StoreFactory.SqlOptions(endpoint.DatabaseConnectionString));
         await ShapeProof.AssertAsync(store, snapshots, generator.Catalog(), cancellationToken).ConfigureAwait(false);
-    }
-
-    private static async Task CopyPostgresAsync(
-        NpgsqlConnection connection,
-        LoadBatch batch,
-        Dictionary<string, int> types,
-        CancellationToken cancellationToken)
-    {
-        await CopyTextAsync(connection, """
-            COPY lawndart.events (
-                tenant_id, stream_id, version, global_position, event_id, event_type_id,
-                schema_version, codec_id, data, bdata, metadata, tags, partition_hash, recorded_at)
-            FROM STDIN
-            """, batch.Events, static (row, types, line) =>
-        {
-            line.Append(TextEscape.Copy(row.Tenant)).Append('\t');
-            line.Append(TextEscape.Copy(row.StreamId)).Append('\t');
-            line.Append(row.Version.ToString(CultureInfo.InvariantCulture)).Append('\t');
-            line.Append(row.Position.ToString(CultureInfo.InvariantCulture)).Append('\t');
-            line.Append(row.EventId.ToString("D")).Append('\t');
-            line.Append(types[row.EventType].ToString(CultureInfo.InvariantCulture)).Append('\t');
-            line.Append(row.SchemaVersion.ToString(CultureInfo.InvariantCulture)).Append('\t');
-            line.Append(row.CodecId.ToString(CultureInfo.InvariantCulture)).Append('\t');
-            line.Append(TextEscape.Copy(Encoding.UTF8.GetString(row.Payload))).Append('\t');
-            line.Append("\\N\t");
-            line.Append(TextEscape.Copy(row.MetadataJson)).Append('\t');
-            AppendPgArray(line, row.Tags);
-            line.Append('\t');
-            line.Append(row.PartitionHash.ToString(CultureInfo.InvariantCulture)).Append('\t');
-            line.Append(row.Timestamp.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)).Append("+00");
-        }, types, cancellationToken).ConfigureAwait(false);
-
-        var tagged = new List<EventRow>();
-        foreach (var row in batch.Events)
-        {
-            if (row.Tags.Length > 0)
-                tagged.Add(row);
-        }
-
-        if (tagged.Count > 0)
-        {
-            await CopyTextAsync(connection, "COPY lawndart.event_tags (tag, global_position, tenant_id, event_type_id) FROM STDIN", tagged, static (row, types, line) =>
-            {
-                for (var i = 0; i < row.Tags.Length; i++)
-                {
-                    if (i > 0)
-                        line.Append('\n');
-                    line.Append(TextEscape.Copy(row.Tags[i])).Append('\t');
-                    line.Append(row.Position.ToString(CultureInfo.InvariantCulture)).Append('\t');
-                    line.Append(TextEscape.Copy(row.Tenant)).Append('\t');
-                    line.Append(types[row.EventType].ToString(CultureInfo.InvariantCulture));
-                }
-            }, types, cancellationToken).ConfigureAwait(false);
-        }
-
-        var closed = new List<EventRow>();
-        foreach (var row in batch.Events)
-        {
-            if (row.ClosesStream)
-                closed.Add(row);
-        }
-
-        if (closed.Count > 0)
-        {
-            await CopyTextAsync(connection, """
-                COPY lawndart.streams (
-                    tenant_id, stream_id, aggregate_type, aggregate_id, current_version, last_global_position,
-                    created_at, last_event_at, event_count, tags, status)
-                FROM STDIN
-                """, closed, static (row, _, line) =>
-            {
-                line.Append(TextEscape.Copy(row.Tenant)).Append('\t');
-                line.Append(TextEscape.Copy(row.StreamId)).Append('\t');
-                line.Append(TextEscape.Copy(row.AggregateType)).Append('\t');
-                line.Append(row.AggregateId.ToString("D")).Append('\t');
-                line.Append(row.StreamVersion.ToString(CultureInfo.InvariantCulture)).Append('\t');
-                line.Append(row.Position.ToString(CultureInfo.InvariantCulture)).Append('\t');
-                line.Append(row.StreamOpenedAt.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)).Append("+00\t");
-                line.Append(row.Timestamp.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)).Append("+00\t");
-                line.Append(row.StreamEventCount.ToString(CultureInfo.InvariantCulture)).Append('\t');
-                AppendPgArray(line, row.StreamTags);
-                line.Append("\tActive");
-            }, types, cancellationToken).ConfigureAwait(false);
-
-            await CopyTextAsync(connection, "COPY lawndart.stream_tags (tenant_id, tag, stream_id) FROM STDIN", closed, static (row, _, line) =>
-            {
-                for (var i = 0; i < row.StreamTags.Length; i++)
-                {
-                    if (i > 0)
-                        line.Append('\n');
-                    line.Append(TextEscape.Copy(row.Tenant)).Append('\t');
-                    line.Append(TextEscape.Copy(row.StreamTags[i])).Append('\t');
-                    line.Append(TextEscape.Copy(row.StreamId));
-                }
-            }, types, cancellationToken).ConfigureAwait(false);
-        }
-
-        var snaps = new List<EventRow>();
-        foreach (var row in batch.Events)
-        {
-            if (row.WritesSnapshot)
-                snaps.Add(row);
-        }
-
-        if (snaps.Count > 0)
-        {
-            await CopyTextAsync(connection, """
-                COPY lawndart.event_snapshots (
-                    tenant_id, stream_id, version, global_position, taken_at, state_type, state_data, checksum)
-                FROM STDIN
-                """, snaps, static (row, _, line) =>
-            {
-                var state = SnapshotText.For(row.SnapshotVersion);
-                line.Append(TextEscape.Copy(row.Tenant)).Append('\t');
-                line.Append(TextEscape.Copy(row.StreamId)).Append('\t');
-                line.Append(row.SnapshotVersion.ToString(CultureInfo.InvariantCulture)).Append('\t');
-                line.Append(row.Position.ToString(CultureInfo.InvariantCulture)).Append('\t');
-                line.Append(row.Timestamp.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)).Append("+00\t");
-                line.Append(TextEscape.Copy(typeof(BenchState).FullName ?? "BenchState")).Append('\t');
-                line.Append("\\\\x").Append(Convert.ToHexString(state.Bytes).ToLowerInvariant()).Append('\t');
-                line.Append(state.Checksum);
-            }, types, cancellationToken).ConfigureAwait(false);
-        }
     }
 
     private static async Task<long> CopySqlAsync(

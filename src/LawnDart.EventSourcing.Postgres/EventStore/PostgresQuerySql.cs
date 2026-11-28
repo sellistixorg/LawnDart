@@ -13,7 +13,7 @@ namespace LawnDart.EventSourcing.Postgres.EventStore;
 internal static class PostgresQuerySql
 {
     internal const string EventColumns = """
-        e.stream_id,
+        CASE WHEN e.stream_key = 0 THEN NULL ELSE s.stream_id END AS stream_id,
         e.version,
         e.global_position,
         e.event_type_id,
@@ -22,8 +22,12 @@ internal static class PostgresQuerySql
         e.codec_id,
         e.tags::text[],
         CASE WHEN e.metadata IS NULL THEN NULL ELSE convert_to(e.metadata::text, 'UTF8') END AS metadata_bytes,
-        e.recorded_at
+        e.recorded_at,
+        e.tenant_key
         """;
+
+    internal static string EventsJoin(PostgresNames names)
+        => $"{names.Events} e LEFT JOIN {names.Streams} s ON s.stream_key = e.stream_key";
 
     internal enum Mode
     {
@@ -40,7 +44,7 @@ internal static class PostgresQuerySql
         PostgresNames names,
         Query query,
         Func<string, int?> resolveTypeId,
-        string? tenantId,
+        int? tenantKey,
         long? fromSequencePosition,
         long? toSequencePosition,
         DateTime? toTimestamp,
@@ -48,21 +52,21 @@ internal static class PostgresQuerySql
         Mode mode)
     {
         var parameters = new List<NpgsqlParameter>();
-        if (tenantId is not null)
-            parameters.Add(new NpgsqlParameter("tenant_id", NpgsqlDbType.Text) { Value = tenantId });
+        if (tenantKey is not null)
+            parameters.Add(new NpgsqlParameter("tenant_key", NpgsqlDbType.Integer) { Value = tenantKey.Value });
         AddWindow(parameters, fromSequencePosition, toSequencePosition, toTimestamp);
 
         if (query.Items.Count == 0)
         {
             return new Result(
-                Scan(names.Events, tenantId is not null, fromSequencePosition, toSequencePosition, toTimestamp, limit, mode, parameters),
+                Scan(names, tenantKey is not null, fromSequencePosition, toSequencePosition, toTimestamp, limit, mode, parameters),
                 parameters);
         }
 
         var parts = new List<string>();
         for (var i = 0; i < query.Items.Count; i++)
         {
-            var part = Item(names, query.Items[i], i, resolveTypeId, tenantId is not null, fromSequencePosition, toSequencePosition, toTimestamp, parameters);
+            var part = Item(names, query.Items[i], i, resolveTypeId, tenantKey is not null, fromSequencePosition, toSequencePosition, toTimestamp, parameters);
             if (part is not null)
                 parts.Add(part);
         }
@@ -70,7 +74,7 @@ internal static class PostgresQuerySql
         if (parts.Count == 0)
             return Result.Empty;
 
-        var outerTenantWhere = tenantId is not null ? "\nWHERE e.tenant_id = @tenant_id" : "";
+        var outerTenantWhere = tenantKey is not null ? "\nWHERE e.tenant_key = @tenant_key" : "";
         string sql;
         if (mode == Mode.MaxSequence)
         {
@@ -79,7 +83,8 @@ internal static class PostgresQuerySql
                 FROM (
                 {string.Join("\nUNION\n", parts)}
                 ) m
-                INNER JOIN {names.Events} e ON e.global_position = m.global_position AND e.tenant_id = m.tenant_id{outerTenantWhere}
+                INNER JOIN {names.Events} e ON e.global_position = m.global_position
+                LEFT JOIN {names.Streams} s ON s.stream_key = e.stream_key{outerTenantWhere}
                 """;
         }
         else
@@ -89,7 +94,8 @@ internal static class PostgresQuerySql
                 FROM (
                 {string.Join("\nUNION\n", parts)}
                 ) m
-                INNER JOIN {names.Events} e ON e.global_position = m.global_position AND e.tenant_id = m.tenant_id{outerTenantWhere}
+                INNER JOIN {names.Events} e ON e.global_position = m.global_position
+                LEFT JOIN {names.Streams} s ON s.stream_key = e.stream_key{outerTenantWhere}
                 ORDER BY e.global_position
                 """;
             sql = Limit(sql, limit, parameters);
@@ -109,7 +115,7 @@ internal static class PostgresQuerySql
     }
 
     private static string Scan(
-        string events,
+        PostgresNames names,
         bool filterTenant,
         long? from,
         long? to,
@@ -120,9 +126,9 @@ internal static class PostgresQuerySql
     {
         var where = Window("e.global_position", filterTenant, from, to, timestamp, "e.recorded_at");
         if (mode == Mode.MaxSequence)
-            return $"SELECT COALESCE(MAX(e.global_position), 0) FROM {events} e {where}";
+            return $"SELECT COALESCE(MAX(e.global_position), 0) FROM {EventsJoin(names)} {where}";
 
-        return Limit($"SELECT {EventColumns} FROM {events} e {where} ORDER BY e.global_position", limit, parameters);
+        return Limit($"SELECT {EventColumns} FROM {EventsJoin(names)} {where} ORDER BY e.global_position", limit, parameters);
     }
 
     private static string? Item(
@@ -154,7 +160,7 @@ internal static class PostgresQuerySql
 
         var hasTags = item.Tags is { Count: > 0 };
         var builder = new StringBuilder();
-        builder.Append("SELECT t0.global_position, t0.tenant_id FROM ");
+        builder.Append("SELECT t0.global_position FROM ");
 
         if (hasTags)
         {
@@ -164,7 +170,7 @@ internal static class PostgresQuerySql
             parameters.Add(new NpgsqlParameter(tag0, NpgsqlDbType.Text) { Value = tags[0].ToString() });
             builder.Append(" WHERE t0.tag = @").Append(tag0);
             if (filterTenant)
-                builder.Append(" AND t0.tenant_id = @tenant_id");
+                builder.Append(" AND t0.tenant_key = @tenant_key");
             for (var j = 1; j < tags.Count; j++)
             {
                 var alias = "t" + j;
@@ -172,7 +178,7 @@ internal static class PostgresQuerySql
                 parameters.Add(new NpgsqlParameter(name, NpgsqlDbType.Text) { Value = tags[j].ToString() });
                 builder.Append(" AND EXISTS (SELECT 1 FROM ").Append(names.Tags).Append(' ').Append(alias)
                     .Append(" WHERE ").Append(alias).Append(".global_position = t0.global_position AND ")
-                    .Append(alias).Append(".tenant_id = t0.tenant_id AND ")
+                    .Append(alias).Append(".tenant_key = t0.tenant_key AND ")
                     .Append(alias).Append(".tag = @").Append(name).Append(')');
             }
 
@@ -195,9 +201,9 @@ internal static class PostgresQuerySql
         else
         {
             builder.Clear();
-            builder.Append("SELECT e.global_position, e.tenant_id FROM ").Append(names.Events).Append(" e WHERE 1=1");
+            builder.Append("SELECT e.global_position FROM ").Append(names.Events).Append(" e WHERE 1=1");
             if (filterTenant)
-                builder.Append(" AND e.tenant_id = @tenant_id");
+                builder.Append(" AND e.tenant_key = @tenant_key");
             AppendSeq(builder, "e.global_position", from, to);
             if (timestamp.HasValue)
                 builder.Append(" AND e.recorded_at <= @to_ts");
@@ -247,7 +253,7 @@ internal static class PostgresQuerySql
     {
         var builder = new StringBuilder("WHERE 1=1");
         if (filterTenant)
-            builder.Append(" AND e.tenant_id = @tenant_id");
+            builder.Append(" AND e.tenant_key = @tenant_key");
         AppendSeq(builder, column, from, to);
         if (timestamp.HasValue)
             builder.Append(" AND ").Append(timeColumn).Append(" <= @to_ts");
