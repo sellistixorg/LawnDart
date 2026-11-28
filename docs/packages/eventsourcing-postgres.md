@@ -71,7 +71,10 @@ at startup in this release. Both are chosen when the schema is created. The
 store adds new ranges ahead of the newest position by itself, as long as the app
 login has the grants in [Postgres partitions and tenants](../POSTGRES_PARTITIONS.md#grants-for-the-app-role).
 `EnsurePartitionsAsync` does the same on demand. A stream read looks in every
-range, so many small ranges cost more per read. The tenant key and the range
+range, so many small ranges cost more per read. On a direct or session-pooled
+app connection, the store prepares the stream read and tag read commands so
+Postgres can reuse the plan. It does not prepare them when the app connection
+looks like a transaction pooler. The tenant key and the range
 layout are in [Postgres partitions and tenants](../POSTGRES_PARTITIONS.md).
 These ranges are only a storage layout. They are not the projection work split
 by partition hash (`PartitionFilter`, `QueryItem.ForPartition`,

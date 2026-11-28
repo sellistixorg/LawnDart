@@ -44,6 +44,7 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
     private readonly NewEventsSignal _newEvents = new();
     private readonly ConcurrentDictionary<PostgresSubscriptionHandle, byte> _subscriptions = new();
     private readonly PostgresNotificationListener _listener;
+    private readonly bool _prepareReadCommands;
     private long _signaledPosition = -1;
 
     /// <summary>Creates a store. Call <see cref="InitializeSchemaAsync"/> from a deploy or admin step before the first append.</summary>
@@ -59,6 +60,7 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
         if (string.IsNullOrWhiteSpace(_options.ConnectionString))
             _options.ConnectionString = connectionString;
         _options.EnsureValid();
+        _prepareReadCommands = !PostgresPoolerHost.LooksLikeTransactionPooler(_options.ConnectionString!);
         _names = new PostgresNames(_options);
         _session = session ?? new EventSession(serializer ?? new JsonEventSerializer(), new WriteThroughEventTypeCatalog());
         _adapter = new EventStoreAdapter(this, _session, this, _options.SubscriptionChannelCapacity, publishedEvents);

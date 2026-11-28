@@ -73,7 +73,10 @@ Checked against the PgBouncer feature map on 22 October 2026:
 
 Put the app on the transaction-mode pooler. Set `ConnectionString` to that
 pooler. Appends, reads, and inbox claims use it. An inbox claim is one
-statement.
+statement. Stream reads and tag reads are prepared on a direct connection
+or a session-mode pooler. They are not prepared when the app connection
+looks like a transaction pooler, because a transaction pooler cannot keep
+a prepared statement.
 
 Put the listener on Postgres, or on a session-mode pooler. Set
 `ListenConnectionString` to that connection. The projection lock uses the

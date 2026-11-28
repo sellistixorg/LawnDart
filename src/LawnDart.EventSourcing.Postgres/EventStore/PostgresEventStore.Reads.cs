@@ -484,6 +484,7 @@ public sealed partial class PostgresEventStore
             command.Parameters.Add(new NpgsqlParameter("to", toVersion.Value));
         if (toCommitTimestamp.HasValue)
             command.Parameters.Add(new NpgsqlParameter("ts", NpgsqlDbType.TimestampTz) { Value = toCommitTimestamp.Value });
+        await PrepareReadCommandAsync(command, cancellationToken).ConfigureAwait(false);
         var rows = await ReadRowsAsync(command, cancellationToken).ConfigureAwait(false);
         return await MaterializeAsync(rows, cancellationToken).ConfigureAwait(false);
     }
@@ -518,8 +519,21 @@ public sealed partial class PostgresEventStore
         await using var commandDisposal = command.ConfigureAwait(false);
         foreach (var parameter in built.Parameters)
             command.Parameters.Add(parameter);
+        await PrepareReadCommandAsync(command, cancellationToken).ConfigureAwait(false);
         var rows = await ReadRowsAsync(command, cancellationToken).ConfigureAwait(false);
         return new QueryRead(await MaterializeAsync(rows, cancellationToken).ConfigureAwait(false), typesResolved);
+    }
+
+    /// <summary>
+    /// Prepares a stream or tag read so later calls on a pooled connection
+    /// reuse the plan. Skipped when the app connection looks like a
+    /// transaction pooler, which cannot keep a prepared statement.
+    /// </summary>
+    private async Task PrepareReadCommandAsync(NpgsqlCommand command, CancellationToken cancellationToken)
+    {
+        if (!_prepareReadCommands)
+            return;
+        await command.PrepareAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private static long? Cap(long? requested, long head)
