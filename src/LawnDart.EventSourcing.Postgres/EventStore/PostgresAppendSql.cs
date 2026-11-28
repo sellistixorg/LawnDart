@@ -10,10 +10,10 @@ internal static class PostgresAppendSql
     internal const string BodyMarkerPrefix = "LawnDart:append_to_stream:";
 
     /// <summary>Marker version written into <c>append_to_stream</c>. A later number is a different body.</summary>
-    internal const int BodyMarkerVersion = 5;
+    internal const int BodyMarkerVersion = 6;
 
     /// <summary>Text written into <c>append_to_stream</c> so a later read can tell this body from an older one.</summary>
-    internal const string BodyMarker = BodyMarkerPrefix + "5";
+    internal const string BodyMarker = BodyMarkerPrefix + "6";
 
     internal static string ExpectedProsrc(PostgresNames names, PostgresEventStoreOptions options)
         => PostgresSchemaProbe.DollarBody(CreateFunction(names, options), "$fn$");
@@ -224,10 +224,12 @@ internal static class PostgresAppendSql
                 -- not queue on one row. Each event's version is its global position.
                 IF NOT p_is_dcb THEN
                     -- Baseline is the caller's expected version, or the version
-                    -- visible before this write. A second writer that saw the
-                    -- same baseline waits on the row, then fails here, before
-                    -- any sequence number is taken. The insert runs only when
-                    -- the stream is new, so an identity value is drawn once.
+                    -- visible before this write. An existing row is locked with
+                    -- FOR UPDATE. A second writer that saw the same baseline
+                    -- waits on the row, then fails here, before any sequence
+                    -- number is taken. The insert runs only when the stream is
+                    -- new, so an identity value is drawn once. The streams row
+                    -- is written once, at the end of the append.
                     IF p_expected IS NULL THEN
                         SELECT s.stream_key, s.current_version, s.event_count
                         INTO v_stream_key, v_baseline, v_count
@@ -251,11 +253,17 @@ internal static class PostgresAppendSql
                     END IF;
 
                     IF v_stream_key IS NOT NULL THEN
-                        UPDATE {names.Streams} AS s
-                        SET current_version = s.current_version
-                        WHERE s.stream_key = v_stream_key AND s.current_version = v_baseline
-                        RETURNING s.stream_key, s.current_version, s.event_count
-                        INTO v_stream_key, v_current, v_count;
+                        SELECT s.stream_key, s.current_version, s.event_count
+                        INTO v_stream_key, v_current, v_count
+                        FROM {names.Streams} AS s
+                        WHERE s.stream_key = v_stream_key
+                        FOR UPDATE;
+                        IF NOT FOUND OR v_current <> v_baseline THEN
+                            v_actual := CASE WHEN NOT FOUND THEN -1 ELSE v_current END;
+                            RAISE EXCEPTION 'concurrency'
+                                USING ERRCODE = 'P0001', HINT = 'concurrency',
+                                      DETAIL = v_baseline::text || ':' || v_actual::text;
+                        END IF;
                     ELSE
                         INSERT INTO {names.Streams} AS s (
                             tenant_key, stream_id, aggregate_type, aggregate_id,
@@ -265,23 +273,22 @@ internal static class PostgresAppendSql
                             v_tenant_key, p_stream_id, p_aggregate_type, p_aggregate_id,
                             -1, 0, p_recorded_at, p_recorded_at,
                             0, 'Active')
-                        ON CONFLICT (tenant_key, stream_id) DO UPDATE
-                            SET current_version = s.current_version
-                            WHERE s.current_version = v_baseline
+                        ON CONFLICT (tenant_key, stream_id) DO NOTHING
                         RETURNING s.stream_key, s.current_version, s.event_count
                         INTO v_stream_key, v_current, v_count;
-                    END IF;
-
-                    IF NOT FOUND THEN
-                        SELECT s.current_version INTO v_actual
-                        FROM {names.Streams} AS s
-                        WHERE s.tenant_key = v_tenant_key AND s.stream_id = p_stream_id;
                         IF NOT FOUND THEN
-                            v_actual := -1;
+                            SELECT s.stream_key, s.current_version, s.event_count
+                            INTO v_stream_key, v_current, v_count
+                            FROM {names.Streams} AS s
+                            WHERE s.tenant_key = v_tenant_key AND s.stream_id = p_stream_id
+                            FOR UPDATE;
+                            IF NOT FOUND OR v_current <> v_baseline THEN
+                                v_actual := CASE WHEN NOT FOUND THEN -1 ELSE v_current END;
+                                RAISE EXCEPTION 'concurrency'
+                                    USING ERRCODE = 'P0001', HINT = 'concurrency',
+                                          DETAIL = v_baseline::text || ':' || v_actual::text;
+                            END IF;
                         END IF;
-                        RAISE EXCEPTION 'concurrency'
-                            USING ERRCODE = 'P0001', HINT = 'concurrency',
-                                  DETAIL = v_baseline::text || ':' || v_actual::text;
                     END IF;
 
                     IF v_count = 0 AND p_expected IS NOT NULL AND p_expected <> -1 THEN

@@ -627,13 +627,13 @@ public sealed partial class PostgresEventStore
         var limitSql = limit is > 0 ? " LIMIT @lim" : "";
         var sql = $"""
             SELECT {StreamSelectList()}
-            FROM {_names.Streams} AS s
-            JOIN (
+            FROM (
                 SELECT e.stream_key, max(e.global_position) AS last_seen
                 FROM {_names.Events} e
                 WHERE e.global_position > @after AND e.stream_key <> {PostgresSchema.DcbStreamKey}
                 GROUP BY e.stream_key
-            ) u ON u.stream_key = s.stream_key
+            ) u
+            JOIN {_names.Streams} AS s ON s.stream_key = u.stream_key
             WHERE s.status = 'Active'
             ORDER BY u.last_seen
             {limitSql}

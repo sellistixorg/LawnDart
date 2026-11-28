@@ -163,7 +163,7 @@ public sealed class PostgresSchemaCheckTests(PostgresSchemaCheckFixture fixture)
     public async Task VerifySchemaAsync_MismatchesOnANewerMarkerVersion()
     {
         var bundle = await fixture.CreateAsync("chk_ver");
-        await ReplaceBodyAsync(bundle.Schema, "append_to_stream", "LawnDart:append_to_stream:5", "LawnDart:append_to_stream:6");
+        await ReplaceBodyAsync(bundle.Schema, "append_to_stream", "LawnDart:append_to_stream:6", "LawnDart:append_to_stream:7");
         await ReplaceBodyAsync(bundle.Schema, "save_projection_flush", "LawnDart:save_projection_flush:1", "LawnDart:save_projection_flush:2");
 
         var version2Events = await bundle.Store.VerifySchemaAsync();
@@ -173,7 +173,7 @@ public sealed class PostgresSchemaCheckTests(PostgresSchemaCheckFixture fixture)
         Assert.False(version2Flush.Matches);
         Assert.Contains("save_projection_flush body", version2Flush.Missing);
 
-        await ReplaceBodyAsync(bundle.Schema, "append_to_stream", "LawnDart:append_to_stream:6", "LawnDart:append_to_stream:50");
+        await ReplaceBodyAsync(bundle.Schema, "append_to_stream", "LawnDart:append_to_stream:7", "LawnDart:append_to_stream:50");
         await ReplaceBodyAsync(bundle.Schema, "save_projection_flush", "LawnDart:save_projection_flush:2", "LawnDart:save_projection_flush:10");
 
         var version10Events = await bundle.Store.VerifySchemaAsync();

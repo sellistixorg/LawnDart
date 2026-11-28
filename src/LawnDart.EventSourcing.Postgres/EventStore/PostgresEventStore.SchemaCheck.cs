@@ -201,6 +201,7 @@ public sealed partial class PostgresEventStore
             new(PostgresSnapshotSchema.DcbTable(_options), dcbSnapshots),
             new(_options.OutboxTableName, _names.Outbox),
             new("ix_streams_stream_id", Qualify("ix_streams_stream_id")),
+            new("ix_stream_tags_stream", Qualify("ix_stream_tags_stream")),
             new("ix_events_stream", Qualify("ix_events_stream")),
             new("ix_events_type", Qualify("ix_events_type")),
             new("ix_events_recorded_at", Qualify("ix_events_recorded_at"))

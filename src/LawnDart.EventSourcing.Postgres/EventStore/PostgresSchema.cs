@@ -369,6 +369,7 @@ internal static class PostgresSchema
         CREATE INDEX IF NOT EXISTS ix_streams_aggregate_type ON {names.Streams} (aggregate_type, stream_id);
         CREATE INDEX IF NOT EXISTS ix_streams_stream_id ON {names.Streams} (stream_id);
         CREATE INDEX IF NOT EXISTS ix_stream_tags_tag_stream ON {names.StreamTags} (tag, stream_key);
+        CREATE INDEX IF NOT EXISTS ix_stream_tags_stream ON {names.StreamTags} (stream_key, tag);
         """;
 
     /// <summary>

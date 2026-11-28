@@ -182,7 +182,7 @@ triggers this version writes. It does not create, replace, or alter them.
 Call it when the process starts. `ThrowIfMismatch` throws
 `SchemaMismatchException` when the result does not match.
 
-Postgres setup writes a marker such as `LawnDart:append_to_stream:5` into
+Postgres setup writes a marker such as `LawnDart:append_to_stream:6` into
 `append_to_stream`, `LawnDart:ensure_event_partitions:1` into
 `ensure_event_partitions`, and `LawnDart:save_projection_flush:1` into
 `save_projection_flush`. The check compares the whole function body with the
