@@ -11,7 +11,12 @@ namespace LawnDart.EventSourcing.Postgres.EventStore;
 
 public sealed partial class PostgresEventStore
 {
-    private readonly record struct AppendWrite(IReadOnlyList<long> Positions, long LastVersion);
+    /// <summary>
+    /// Rows written by one append call. <paramref name="TenantKey"/> is the key the
+    /// function used for <paramref name="TenantId"/>. It goes into the tenant cache
+    /// only after the append is known to be committed.
+    /// </summary>
+    private readonly record struct AppendWrite(IReadOnlyList<long> Positions, long LastVersion, int? TenantKey, string TenantId);
 
     private readonly record struct Stamp(int Format, bool Partitioning, long? PartitionSize);
 
@@ -302,7 +307,7 @@ public sealed partial class PostgresEventStore
 
         var call = $"""
             {_names.Append}(
-                @stream_id, @tenant_id, @expected, @is_dcb, @aggregate_type, @aggregate_id,
+                @stream_id, @tenant_id, @tenant_key, @expected, @is_dcb, @aggregate_type, @aggregate_id,
                 @event_ids, @type_ids, @schema_versions, @codec_ids, @data, @bdata, @metadata,
                 @tag_ords, @tag_values, @stream_tags, @partition_hash, @recorded_at, @notify, @notify_channel,
                 @lock_tags, @lock_modes, @lock_store, @store_lock_key,
@@ -315,8 +320,8 @@ public sealed partial class PostgresEventStore
         var sql = writeOutbox
             ? $"""
             WITH r AS MATERIALIZED (
-                SELECT src.global_position, src.version, src.ord
-                FROM {call} WITH ORDINALITY AS src(global_position, version, ord)
+                SELECT src.global_position, src.version, src.assigned_tenant_key, src.ord
+                FROM {call} WITH ORDINALITY AS src(global_position, version, assigned_tenant_key, ord)
             ),
             written AS (
                 INSERT INTO {_names.Outbox} (
@@ -341,19 +346,20 @@ public sealed partial class PostgresEventStore
                     ON u.ord = r.ord
                 RETURNING sequence_position
             )
-            SELECT r.global_position, r.version
+            SELECT r.global_position, r.version, r.assigned_tenant_key
             FROM r
             WHERE (SELECT count(*) FROM written) >= 0
             ORDER BY r.ord
             """
             : $"""
-            SELECT global_position, version
+            SELECT global_position, version, assigned_tenant_key
             FROM {call}
             """;
         var command = new NpgsqlCommand(sql, connection, transaction);
         await using var commandDisposal = command.ConfigureAwait(false);
         command.Parameters.Add(new NpgsqlParameter("stream_id", streamId));
         command.Parameters.Add(new NpgsqlParameter("tenant_id", tenant));
+        command.Parameters.Add(new NpgsqlParameter("tenant_key", NpgsqlDbType.Integer) { Value = (object?)_tenants.FindKey(tenant) ?? DBNull.Value });
         command.Parameters.Add(new NpgsqlParameter("expected", NpgsqlDbType.Bigint) { Value = (object?)expectedVersion ?? DBNull.Value });
         command.Parameters.Add(new NpgsqlParameter("is_dcb", isDcb));
         command.Parameters.Add(new NpgsqlParameter("aggregate_type", StreamIdText.AggregateType(streamId)));
@@ -414,6 +420,7 @@ public sealed partial class PostgresEventStore
             {
                 var positions = new List<long>(envelopes.Count);
                 long lastVersion = -1;
+                int? tenantKey = null;
                 if (AfterAppendStatement is { } afterStatement)
                     await afterStatement(cancellationToken).ConfigureAwait(false);
                 while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -421,9 +428,11 @@ public sealed partial class PostgresEventStore
                     rowsRead++;
                     positions.Add(reader.GetInt64(0));
                     lastVersion = reader.GetInt64(1);
+                    if (rowsRead == 1 && !reader.IsDBNull(2))
+                        tenantKey = reader.GetInt32(2);
                 }
 
-                return new AppendWrite(positions, lastVersion);
+                return new AppendWrite(positions, lastVersion, tenantKey, tenant);
             }
             catch (OperationCanceledException ex)
             {
@@ -854,13 +863,20 @@ public sealed partial class PostgresEventStore
         // can differ from the bytes that were sent. A hash of those bytes would not
         // match the stored value.
         var tenant = TenantKey.ForStream(streamId, _options.Tenancy, _options.SingleTenantId);
+        var tenantKey = await ResolveTenantKeyAsync(tenant, cancellationToken).ConfigureAwait(false);
+        if (tenantKey is null)
+            return new CommittedAppendRead(AppendReadKind.None, null, Guid.Empty);
+
         var sql = $"""
-            SELECT e.event_id, e.stream_id, e.global_position, e.version, t.token
+            SELECT e.event_id,
+                   CASE WHEN e.stream_key = 0 THEN NULL ELSE s.stream_id END,
+                   e.global_position, e.version, typ.token, e.tenant_key, e.stream_key
             FROM {_names.Events} e
-            JOIN {_names.Types} t ON t.id = e.event_type_id
+            LEFT JOIN {_names.Streams} s ON s.stream_key = e.stream_key
+            JOIN {_names.Types} typ ON typ.id = e.event_type_id
             WHERE e.recorded_at = @recorded_at
               AND e.global_position > @floor
-              AND e.tenant_id = @tenant
+              AND e.tenant_key = @tenant_key
               AND e.event_id = ANY(@ids)
             """;
         var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
@@ -869,15 +885,16 @@ public sealed partial class PostgresEventStore
         await using var commandDisposal = command.ConfigureAwait(false);
         command.Parameters.Add(new NpgsqlParameter("recorded_at", NpgsqlDbType.TimestampTz) { Value = stamp.RecordedAt });
         command.Parameters.Add(new NpgsqlParameter("floor", NpgsqlDbType.Bigint) { Value = stamp.Floor });
-        command.Parameters.Add(new NpgsqlParameter("tenant", tenant));
+        command.Parameters.Add(new NpgsqlParameter("tenant_key", NpgsqlDbType.Integer) { Value = tenantKey.Value });
         command.Parameters.Add(new NpgsqlParameter("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { Value = eventIds.ToArray() });
         var rows = new Dictionary<Guid, StoredAppendRow>();
         var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         await using var readerDisposal = reader.ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
+            var storedStream = reader.IsDBNull(1) ? streamId : reader.GetString(1);
             rows[reader.GetGuid(0)] = new StoredAppendRow(
-                reader.GetString(1),
+                storedStream,
                 reader.GetInt64(2),
                 reader.GetInt64(3),
                 reader.GetString(4));
@@ -1073,6 +1090,63 @@ public sealed partial class PostgresEventStore
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             rows.Add((reader.GetInt32(0), reader.GetString(1)));
         _eventTypes.ReplaceAll(rows.Select(row => (row.Item1, row.Item2)));
+    }
+
+    private async Task ReloadTenantCacheAsync(CancellationToken cancellationToken)
+    {
+        var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var connectionDisposal = connection.ConfigureAwait(false);
+        await ReloadTenantCacheAsync(connection, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task ReloadTenantCacheAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
+    {
+        var command = new NpgsqlCommand($"SELECT tenant_key, tenant_id FROM {_names.Tenants}", connection);
+        await using var commandDisposal = command.ConfigureAwait(false);
+        var rows = new List<(int, string)>();
+        var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await using var readerDisposal = reader.ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            rows.Add((reader.GetInt32(0), reader.GetString(1)));
+        _tenants.ReplaceAll(rows.Select(row => (row.Item1, row.Item2)));
+    }
+
+    /// <summary>
+    /// Records the tenant key an append used, after that append is committed.
+    /// A rolled-back append never reaches this, so the cache never holds a key
+    /// whose tenants row was rolled back.
+    /// </summary>
+    private void RememberCommittedTenantKey(AppendWrite written)
+    {
+        if (written.TenantKey is { } key)
+            _tenants.Add(key, written.TenantId);
+    }
+
+    /// <summary>Returns the cached key, reloading the table once on a miss.</summary>
+    private async Task<int?> ResolveTenantKeyAsync(string tenantId, CancellationToken cancellationToken)
+    {
+        var key = _tenants.FindKey(tenantId);
+        if (key is not null)
+            return key;
+        await ReloadTenantCacheAsync(cancellationToken).ConfigureAwait(false);
+        return _tenants.FindKey(tenantId);
+    }
+
+    /// <summary>
+    /// Public stream id for a dynamic consistency boundary event: <c>dcb</c>
+    /// when the tenant is the reserved default, otherwise <c>{tenant}:dcb</c>.
+    /// </summary>
+    private string DcbStreamId(int tenantKey)
+    {
+        if (!_tenants.TryGetId(tenantKey, out var tenantId) || tenantId != TenantKey.DefaultTenant)
+            return tenantId is null ? StreamId.Dcb().ToString() : StreamId.Dcb(tenantId).ToString();
+
+        // Key 0 is the reserved default tenant. In shared tenancy a caller who
+        // set tenant default used the public id default:dcb. In single tenancy
+        // the unprefixed id is dcb.
+        return _options.Tenancy == Tenancy.Shared
+            ? StreamId.Dcb(TenantKey.DefaultTenant).ToString()
+            : StreamId.Dcb().ToString();
     }
 
     private static async Task ExecuteAsync(

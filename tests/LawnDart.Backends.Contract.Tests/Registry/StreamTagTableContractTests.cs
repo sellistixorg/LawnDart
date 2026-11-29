@@ -38,6 +38,9 @@ public abstract class StreamTagTableContractTests : BackendContractSuite
     {
         SkipUnless(Cap.HasStreamTagTable, "This store has no stream tag table.");
         var opened = await Backend.OpenEventStoreAsync(ContractStores.Isolated(tenancy: Tenancy.Shared));
+        SkipUnless(
+            opened.Store is not PostgresEventStore,
+            "Postgres writes stream tags from append_to_stream. There is no trigger, so a direct write to streams does not update stream_tags.");
         var streamId = "acme:Order:Ab" + Guid.NewGuid().ToString("N");
         await AppendAsync(opened.Store, streamId, "tag:alpha");
 
@@ -61,6 +64,9 @@ public abstract class StreamTagTableContractTests : BackendContractSuite
     {
         SkipUnless(Cap.HasStreamTagTable, "This store has no stream tag table.");
         var opened = await Backend.OpenEventStoreAsync(ContractStores.Isolated(tenancy: Tenancy.Shared));
+        SkipUnless(
+            opened.Store is not PostgresEventStore,
+            "Postgres writes stream tags from append_to_stream. Setup does not backfill stream_tags.");
         var first = "acme:Order:" + Guid.NewGuid().ToString("N");
         var second = "acme:Order:" + Guid.NewGuid().ToString("N");
         await AppendAsync(opened.Store, first, "tag:red", "tag:blue");
@@ -116,7 +122,11 @@ public abstract class StreamTagTableContractTests : BackendContractSuite
         await using var pg = new NpgsqlConnection(postgres.ConnectionString);
         await pg.OpenAsync();
         await using var query = new NpgsqlCommand(
-            $"SELECT tag, stream_id FROM {postgres.QualifiedStreamTagsTable}",
+            $"""
+                SELECT t.tag, s.stream_id
+                FROM {postgres.QualifiedStreamTagsTable} AS t
+                JOIN {postgres.QualifiedStreamsTable} AS s ON s.stream_key = t.stream_key
+                """,
             pg);
         var found = new List<(string, string)>();
         await using var pgReader = await query.ExecuteReaderAsync();

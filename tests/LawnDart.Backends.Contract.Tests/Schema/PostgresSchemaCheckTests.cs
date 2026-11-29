@@ -56,6 +56,53 @@ public sealed class PostgresSchemaCheckTests(PostgresSchemaCheckFixture fixture)
     }
 
     [Fact]
+    public async Task VerifySchemaAsync_MismatchesWhenTheTenantsTableIsMissing()
+    {
+        var bundle = await fixture.CreateAsync("chk_tenants");
+        await fixture.ExecuteAsync($"""DROP TABLE {LawnDart.EventSourcing.Postgres.PgIdentifier.Qualify(bundle.Schema, "tenants")}""");
+
+        var result = await bundle.Store.VerifySchemaAsync();
+
+        Assert.False(result.Matches);
+        Assert.Equal("7", result.ExpectedFormat);
+        Assert.Equal("7", result.FoundFormat);
+        Assert.Contains("tenants", result.Missing);
+    }
+
+    [Fact]
+    public async Task InitializeSchemaAsync_RefusesEarlierFormat7Layout()
+    {
+        var schema = "chk_old7_" + Guid.NewGuid().ToString("N")[..8];
+        await fixture.ExecuteAsync($"""
+            CREATE SCHEMA {schema};
+            CREATE TABLE {schema}.schema_info (
+                component text PRIMARY KEY,
+                format int NOT NULL,
+                partitioning boolean NOT NULL,
+                partition_size bigint,
+                updated_at timestamptz NOT NULL);
+            INSERT INTO {schema}.schema_info VALUES ('events', 7, true, 100000000, now());
+            CREATE TABLE {schema}.events (global_position bigint, tenant_id text, stream_id text);
+            CREATE TABLE {schema}.streams (tenant_id text, stream_id text, tags text[]);
+            """);
+
+        var store = new PostgresEventStore(
+            fixture.AdminConnectionString,
+            options: new PostgresEventStoreOptions
+            {
+                ConnectionString = fixture.AdminConnectionString,
+                SchemaName = schema
+            });
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => store.InitializeSchemaAsync());
+        Assert.Contains("Recreate the database", ex.Message, StringComparison.Ordinal);
+        Assert.Contains(schema, ex.Message, StringComparison.Ordinal);
+
+        var check = await store.VerifySchemaAsync();
+        Assert.False(check.Matches);
+        Assert.Contains(check.Missing, item => item.Contains("earlier table layout", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task VerifySchemaAsync_MismatchesOnAnOlderStamp()
     {
         var bundle = await fixture.CreateAsync("chk_stamp");
@@ -116,7 +163,7 @@ public sealed class PostgresSchemaCheckTests(PostgresSchemaCheckFixture fixture)
     public async Task VerifySchemaAsync_MismatchesOnANewerMarkerVersion()
     {
         var bundle = await fixture.CreateAsync("chk_ver");
-        await ReplaceBodyAsync(bundle.Schema, "append_to_stream", "LawnDart:append_to_stream:4", "LawnDart:append_to_stream:5");
+        await ReplaceBodyAsync(bundle.Schema, "append_to_stream", "LawnDart:append_to_stream:6", "LawnDart:append_to_stream:7");
         await ReplaceBodyAsync(bundle.Schema, "save_projection_flush", "LawnDart:save_projection_flush:1", "LawnDart:save_projection_flush:2");
 
         var version2Events = await bundle.Store.VerifySchemaAsync();
@@ -126,7 +173,7 @@ public sealed class PostgresSchemaCheckTests(PostgresSchemaCheckFixture fixture)
         Assert.False(version2Flush.Matches);
         Assert.Contains("save_projection_flush body", version2Flush.Missing);
 
-        await ReplaceBodyAsync(bundle.Schema, "append_to_stream", "LawnDart:append_to_stream:5", "LawnDart:append_to_stream:50");
+        await ReplaceBodyAsync(bundle.Schema, "append_to_stream", "LawnDart:append_to_stream:7", "LawnDart:append_to_stream:50");
         await ReplaceBodyAsync(bundle.Schema, "save_projection_flush", "LawnDart:save_projection_flush:2", "LawnDart:save_projection_flush:10");
 
         var version10Events = await bundle.Store.VerifySchemaAsync();

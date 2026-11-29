@@ -70,7 +70,7 @@ Package: `LawnDart.EventSourcing.Postgres`.
 
 | Call | What it writes |
 |---|---|
-| `PostgresEventStore.InitializeSchemaAsync` | Schema, events, streams, tags, the first position ranges and two empty ones ahead, `append_to_stream`, `ensure_event_partitions`, snapshot tables, and the outbox table |
+| `PostgresEventStore.InitializeSchemaAsync` | Schema, the tenants table, events, streams, tags, the first position ranges and two empty ones ahead, `append_to_stream`, `ensure_event_partitions`, snapshot tables, and the outbox table |
 | `PostgresOutboxWriter.InitializeSchemaAsync` | Outbox table |
 | `PostgresSnapshotStore.InitializeSchemaAsync` | `event_snapshots` and `dcb_snapshots` |
 
@@ -182,7 +182,7 @@ triggers this version writes. It does not create, replace, or alter them.
 Call it when the process starts. `ThrowIfMismatch` throws
 `SchemaMismatchException` when the result does not match.
 
-Postgres setup writes a marker such as `LawnDart:append_to_stream:4` into
+Postgres setup writes a marker such as `LawnDart:append_to_stream:6` into
 `append_to_stream`, `LawnDart:ensure_event_partitions:1` into
 `ensure_event_partitions`, and `LawnDart:save_projection_flush:1` into
 `save_projection_flush`. The check compares the whole function body with the
@@ -199,7 +199,7 @@ database. `IOutboxWriter` includes the same method.
 
 | Call | What it reads |
 |---|---|
-| `PostgresEventStore.VerifySchemaAsync`, `VerifyPostgresEventStoreAsync` | Events stamp and position range settings, tables, the range that holds the newest position and that it is attached, keys and indexes, `ix_streams_stream_id`, the position sequence, `append_to_stream`, `ensure_event_partitions`, `sync_stream_tags`, and `streams_sync_tags` |
+| `PostgresEventStore.VerifySchemaAsync`, `VerifyPostgresEventStoreAsync` | Events stamp and position range settings, tables including `tenants`, the range that holds the newest position and that it is attached, keys and indexes, `ix_streams_stream_id`, the position sequence, `append_to_stream`, and `ensure_event_partitions`. A format 7 database with the earlier table layout does not match, and `InitializeSchemaAsync` asks you to recreate the database. |
 | `PostgresOutboxWriter.VerifySchemaAsync` | Outbox stamp, the outbox table, and `ix_outbox_pending` |
 | `PostgresSnapshotStore.VerifySchemaAsync` | `event_snapshots` and `dcb_snapshots` |
 | `PostgresViewStore.VerifySchemaAsync`, `PostgresCheckpointStore.VerifySchemaAsync`, `PostgresProjectionStore.VerifySchemaAsync`, `VerifyPostgresProjectionStoresAsync` | Projection tables and `save_projection_flush` |

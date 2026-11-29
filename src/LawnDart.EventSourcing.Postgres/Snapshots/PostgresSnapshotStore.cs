@@ -1,5 +1,7 @@
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using LawnDart;
+using LawnDart.EventStore;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -37,6 +39,8 @@ public sealed class PostgresSnapshotStore : ISnapshotStore, IDcbSnapshotStore, I
     private readonly PostgresEventStoreOptions _options;
     private readonly string _events;
     private readonly string _dcb;
+    private readonly string _streams;
+    private readonly string _tenants;
     private readonly ILogger<PostgresSnapshotStore>? _logger;
 
     /// <summary>Creates a snapshot store from <paramref name="options"/>.</summary>
@@ -51,6 +55,8 @@ public sealed class PostgresSnapshotStore : ISnapshotStore, IDcbSnapshotStore, I
         var schema = options.SchemaName;
         _events = PgIdentifier.Qualify(schema, PostgresSnapshotSchema.EventTable(options));
         _dcb = PgIdentifier.Qualify(schema, PostgresSnapshotSchema.DcbTable(options));
+        _streams = PgIdentifier.Qualify(schema, options.StreamsTableName);
+        _tenants = PgIdentifier.Qualify(schema, PostgresNames.TenantsTableName);
         _logger = logger;
     }
 
@@ -236,8 +242,11 @@ public sealed class PostgresSnapshotStore : ISnapshotStore, IDcbSnapshotStore, I
             await using var connectionDisposal = connection.ConfigureAwait(false);
             var command = new NpgsqlCommand(
                 $"""
-                SELECT version, global_position, taken_at, state_data, checksum
-                FROM {_events} WHERE tenant_id = @tenant AND stream_id = @stream
+                SELECT e.version, e.global_position, e.taken_at, e.state_data, e.checksum
+                FROM {_events} e
+                JOIN {_streams} s ON s.stream_key = e.stream_key
+                JOIN {_tenants} t ON t.tenant_key = s.tenant_key
+                WHERE t.tenant_id = @tenant AND s.stream_id = @stream
                 """,
                 connection);
             await using var commandDisposal = command.ConfigureAwait(false);
@@ -294,18 +303,18 @@ public sealed class PostgresSnapshotStore : ISnapshotStore, IDcbSnapshotStore, I
                 nameof(streamId));
         }
 
-        var tenant = TenantKey.ForStream(streamId, _options.Tenancy, _options.SingleTenantId);
         var data = JsonSerializer.SerializeToUtf8Bytes(state, JsonOptions);
         var checksum = ComputeChecksum(data);
         var stateType = typeof(TState).FullName ?? typeof(TState).Name;
         var connection = await OpenAsync(ct).ConfigureAwait(false);
         await using var connectionDisposal = connection.ConfigureAwait(false);
+        var streamKey = await EnsureStreamKeyAsync(connection, streamId, ct).ConfigureAwait(false);
         var command = new NpgsqlCommand(
             $"""
             INSERT INTO {_events}
-                (tenant_id, stream_id, version, global_position, taken_at, state_type, state_data, checksum)
-            VALUES (@tenant, @stream, @version, @seq, now(), @state_type, @data, @checksum)
-            ON CONFLICT (tenant_id, stream_id) DO UPDATE
+                (stream_key, version, global_position, taken_at, state_type, state_data, checksum)
+            VALUES (@stream_key, @version, @seq, now(), @state_type, @data, @checksum)
+            ON CONFLICT (stream_key) DO UPDATE
             SET version = EXCLUDED.version,
                 global_position = EXCLUDED.global_position,
                 taken_at = EXCLUDED.taken_at,
@@ -315,8 +324,7 @@ public sealed class PostgresSnapshotStore : ISnapshotStore, IDcbSnapshotStore, I
             """,
             connection);
         await using var commandDisposal = command.ConfigureAwait(false);
-        command.Parameters.AddWithValue("tenant", tenant);
-        command.Parameters.AddWithValue("stream", streamId);
+        command.Parameters.AddWithValue("stream_key", streamKey);
         command.Parameters.AddWithValue("version", version);
         command.Parameters.AddWithValue("seq", globalSequence);
         command.Parameters.AddWithValue("state_type", stateType);
@@ -335,7 +343,10 @@ public sealed class PostgresSnapshotStore : ISnapshotStore, IDcbSnapshotStore, I
         await using var connectionDisposal = connection.ConfigureAwait(false);
         var command = new NpgsqlCommand(
             $"""
-            DELETE FROM {_events} WHERE tenant_id = @tenant AND stream_id = @id;
+            DELETE FROM {_events} e
+            USING {_streams} s, {_tenants} t
+            WHERE e.stream_key = s.stream_key AND t.tenant_key = s.tenant_key
+              AND t.tenant_id = @tenant AND s.stream_id = @id;
             DELETE FROM {_dcb} WHERE dcb_id = @id;
             """,
             connection);
@@ -363,8 +374,10 @@ public sealed class PostgresSnapshotStore : ISnapshotStore, IDcbSnapshotStore, I
         await using var connectionDisposal = connection.ConfigureAwait(false);
         var command = new NpgsqlCommand(
             $"""
-            SELECT version, global_position, taken_at FROM {_events}
-            WHERE tenant_id = @tenant AND stream_id = @id
+            SELECT e.version, e.global_position, e.taken_at FROM {_events} e
+            JOIN {_streams} s ON s.stream_key = e.stream_key
+            JOIN {_tenants} t ON t.tenant_key = s.tenant_key
+            WHERE t.tenant_id = @tenant AND s.stream_id = @id
             UNION ALL
             SELECT 0::bigint, global_position, taken_at FROM {_dcb} WHERE dcb_id = @id
             """,
@@ -390,7 +403,8 @@ public sealed class PostgresSnapshotStore : ISnapshotStore, IDcbSnapshotStore, I
         await using var connectionDisposal = connection.ConfigureAwait(false);
         var command = new NpgsqlCommand(
             $"""
-            SELECT stream_id FROM {_events}
+            SELECT s.stream_id FROM {_events} e
+            JOIN {_streams} s ON s.stream_key = e.stream_key
             UNION ALL
             SELECT dcb_id FROM {_dcb}
             """,
@@ -402,7 +416,109 @@ public sealed class PostgresSnapshotStore : ISnapshotStore, IDcbSnapshotStore, I
             yield return reader.GetString(0).Trim();
     }
 
-    private async Task GrantAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
+    /// <summary>
+    /// Returns the stream key. The tenant and the stream are read first, and a
+    /// row is inserted only when it is missing, so a save for an existing stream
+    /// draws no identity value. A new streams row has <c>current_version</c> -1
+    /// and no events, the same as the SQL Server snapshot store, so a later append
+    /// that expects a new stream still succeeds.
+    /// </summary>
+    private async Task<long> EnsureStreamKeyAsync(
+        NpgsqlConnection connection,
+        string streamId,
+        CancellationToken cancellationToken)
+    {
+        var tenant = TenantKey.ForStream(streamId, _options.Tenancy, _options.SingleTenantId);
+
+        var existing = await ScalarAsync(
+            connection,
+            $"""
+            SELECT s.stream_key
+            FROM {_streams} AS s
+            JOIN {_tenants} AS t ON t.tenant_key = s.tenant_key
+            WHERE t.tenant_id = @tenant AND s.stream_id = @stream
+            """,
+            command =>
+            {
+                command.Parameters.AddWithValue("tenant", tenant);
+                command.Parameters.AddWithValue("stream", streamId);
+            },
+            cancellationToken).ConfigureAwait(false);
+        if (existing is not null)
+            return Convert.ToInt64(existing, CultureInfo.InvariantCulture);
+
+        var tenantKey = await EnsureTenantKeyAsync(connection, tenant, cancellationToken).ConfigureAwait(false);
+        var parsed = StreamId.Parse(streamId);
+        Guid? aggregateId = Guid.TryParse(parsed.Id, out var guid) ? guid : null;
+        var created = await ScalarAsync(
+            connection,
+            $"""
+            INSERT INTO {_streams} (
+                tenant_key, stream_id, aggregate_type, aggregate_id,
+                current_version, last_global_position, created_at, last_event_at, event_count, status)
+            VALUES (
+                @tenant_key, @stream, @aggregate_type, @aggregate_id,
+                -1, 0, now(), now(), 0, 'Active')
+            ON CONFLICT (tenant_key, stream_id) DO NOTHING
+            RETURNING stream_key
+            """,
+            command =>
+            {
+                command.Parameters.AddWithValue("tenant_key", tenantKey);
+                command.Parameters.AddWithValue("stream", streamId);
+                command.Parameters.AddWithValue("aggregate_type", parsed.Type);
+                command.Parameters.Add(new NpgsqlParameter("aggregate_id", NpgsqlDbType.Uuid) { Value = (object?)aggregateId ?? DBNull.Value });
+            },
+            cancellationToken).ConfigureAwait(false);
+        if (created is not null)
+            return Convert.ToInt64(created, CultureInfo.InvariantCulture);
+
+        // Another writer created the stream between the read and the insert.
+        var raced = await ScalarAsync(
+            connection,
+            $"SELECT stream_key FROM {_streams} WHERE tenant_key = @tenant_key AND stream_id = @stream",
+            command =>
+            {
+                command.Parameters.AddWithValue("tenant_key", tenantKey);
+                command.Parameters.AddWithValue("stream", streamId);
+            },
+            cancellationToken).ConfigureAwait(false);
+        return Convert.ToInt64(raced, CultureInfo.InvariantCulture);
+    }
+
+    private async Task<int> EnsureTenantKeyAsync(NpgsqlConnection connection, string tenant, CancellationToken cancellationToken)
+    {
+        var selectSql = $"SELECT tenant_key FROM {_tenants} WHERE tenant_id = @tenant";
+        void Bind(NpgsqlCommand command) => command.Parameters.AddWithValue("tenant", tenant);
+
+        var key = await ScalarAsync(connection, selectSql, Bind, cancellationToken).ConfigureAwait(false);
+        if (key is not null)
+            return Convert.ToInt32(key, CultureInfo.InvariantCulture);
+
+        key = await ScalarAsync(
+            connection,
+            $"INSERT INTO {_tenants} (tenant_id) VALUES (@tenant) ON CONFLICT (tenant_id) DO NOTHING RETURNING tenant_key",
+            Bind,
+            cancellationToken).ConfigureAwait(false);
+        key ??= await ScalarAsync(connection, selectSql, Bind, cancellationToken).ConfigureAwait(false);
+        return Convert.ToInt32(key, CultureInfo.InvariantCulture);
+    }
+
+    private static async Task<object?> ScalarAsync(
+        NpgsqlConnection connection,
+        string sql,
+        Action<NpgsqlCommand> bind,
+        CancellationToken cancellationToken)
+    {
+        var command = new NpgsqlCommand(sql, connection);
+        await using var commandDisposal = command.ConfigureAwait(false);
+        bind(command);
+        var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        return result is DBNull ? null : result;
+    }
+
+    private async Task GrantAsync(
+        NpgsqlConnection connection, CancellationToken cancellationToken)
     {
         var app = new NpgsqlConnectionStringBuilder(_options.ConnectionString).Username;
         var ownerSource = string.IsNullOrWhiteSpace(_options.MigrationConnectionString)

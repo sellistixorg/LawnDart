@@ -71,7 +71,15 @@ at startup in this release. Both are chosen when the schema is created. The
 store adds new ranges ahead of the newest position by itself, as long as the app
 login has the grants in [Postgres partitions and tenants](../POSTGRES_PARTITIONS.md#grants-for-the-app-role).
 `EnsurePartitionsAsync` does the same on demand. A stream read looks in every
-range, so many small ranges cost more per read. The tenant key and the range
+range, so many small ranges cost more per read. On a direct or session-pooled
+app connection, the store prepares the stream read and tag read commands so
+Postgres can reuse the plan. It does not prepare them when the app connection
+looks like a transaction pooler. Leave `PrepareReadCommands` unset to keep
+that detection. Set it to `false` when the app connection goes through a
+pooler that shares a connection between transactions, including one the
+detection misses. Set it to `true` when the connection is direct, or a
+session pooler that keeps the connection, and the detection would skip the
+prepared statement. The tenant key and the range
 layout are in [Postgres partitions and tenants](../POSTGRES_PARTITIONS.md).
 These ranges are only a storage layout. They are not the projection work split
 by partition hash (`PartitionFilter`, `QueryItem.ForPartition`,
@@ -96,22 +104,19 @@ is false. The in-memory and SQL Server stores use this same rule. The obsolete
 Stream ids and tags use the `C` collation. `acme:Order:1` and `acme:order:1`
 are different streams. Tags compare the same way.
 
-`ListStreamsAsync` returns active streams ordered by stream id. The page
-uses `(tenant_id, stream_id)`. A prefix with three or more colon-separated
-parts, and a non-empty first part, limits the read to that tenant. A shorter
-prefix can match more than one tenant. Prefix match is exact, including
-case. Stream lists and stream counts include rows whose status is `Active`.
+`ListStreamsAsync` returns active streams ordered by stream id. A prefix
+with three or more colon-separated parts, and a non-empty first part, limits
+the read to that tenant. A shorter prefix can match more than one tenant.
+Prefix match is exact, including case. Stream lists and stream counts
+include rows whose status is `Active`.
 
-The aggregate type index is `(aggregate_type, stream_id)`. Stream tags for
-the page live in `stream_tags` (`tenant_id`, `tag`, `stream_id`). The
-primary key is those three columns. A tag page reads `stream_tags` from the last stream id,
-then loads that stream row. A trigger on `streams` updates `stream_tags`
-when a row is inserted, when its tags change, and when the row is deleted.
-Replacing the append function does not remove the trigger, so a save from an
-older build still updates the tag rows. `InitializeSchemaAsync` creates the
-table when it is missing. It copies existing tags in batches after the schema
-lock is released, and records that copy so a later start does not copy them
-again.
+Each stream has a whole-number `stream_key`. The unique key on `streams` is
+`(tenant_key, stream_id)`. The aggregate type index is
+`(aggregate_type, stream_id)`. Stream tags for the page live in
+`stream_tags` (`tenant_key`, `tag`, `stream_key`). The primary key is those
+three columns. `append_to_stream` writes those rows. There is no trigger on
+`streams` and no `tags` column on that table. `GetStreamsUpdatedAfterAsync`
+reads from events by position.
 
 Event ids are not unique. The same event id on two streams is two rows. The
 expected version on a stream append and the condition on a dynamic consistency
@@ -251,6 +256,12 @@ One row per stream, and one row per dynamic consistency boundary hash. A
 write replaces that row. State is `bytea`. The checksum is a SHA-256 of
 those bytes. A missing snapshot, a bad checksum, or a snapshot that cannot
 be read returns empty and the repository replays the events.
+
+A stream snapshot row is keyed by `stream_key`. Saving a snapshot for a
+stream that has no streams row yet adds that row with version -1 and no
+events, the same as SQL Server, so a later append that expects a new stream
+still succeeds. A save for an existing stream only reads the tenant and
+stream keys.
 
 A dynamic consistency boundary snapshot is stored under the same 64-character
 hash as on SQL Server. The plaintext load tags are stored beside the hash.

@@ -76,6 +76,9 @@ public sealed partial class PostgresEventStore
         Query query, long? fromSequencePosition, long? toSequencePosition, DateTime? toCommitTimestamp, CancellationToken cancellationToken)
     {
         var tenantId = AppendTenantRules.ValidateQuery(query, _options.Tenancy, _options.SingleTenantId, _options.ValidateNames);
+        var tenantKey = await TryResolveQueryTenantKeyAsync(tenantId, cancellationToken).ConfigureAwait(false);
+        if (tenantId is not null && tenantKey is null)
+            return 0L;
         var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var connectionDisposal = connection.ConfigureAwait(false);
         // The limit comes first. A name stored after it is not part of this read,
@@ -84,7 +87,7 @@ public sealed partial class PostgresEventStore
         var to = Cap(toSequencePosition, head);
         await EnsureQueryTypesResolvedAsync(query, cancellationToken).ConfigureAwait(false);
         var built = PostgresQuerySql.Build(
-            _names, query, _eventTypes.FindId, tenantId, fromSequencePosition, to, toCommitTimestamp, limit: null, PostgresQuerySql.Mode.MaxSequence);
+            _names, query, _eventTypes.FindId, tenantKey, fromSequencePosition, to, toCommitTimestamp, limit: null, PostgresQuerySql.Mode.MaxSequence);
         if (built.ShortCircuited)
             return 0L;
 
@@ -100,9 +103,17 @@ public sealed partial class PostgresEventStore
     public async Task<StreamMetadata?> GetStreamAsync(StreamId streamId, CancellationToken cancellationToken = default)
     {
         EventLogBuffers.RequireStreamId(streamId);
+        var tenant = TenantKey.ForStream(streamId.ToString(), _options.Tenancy, _options.SingleTenantId);
+        var tenantKey = await ResolveTenantKeyAsync(tenant, cancellationToken).ConfigureAwait(false);
+        if (tenantKey is null)
+            return null;
         var rows = await QueryStreamsAsync(
-            "stream_id = @stream",
-            command => command.Parameters.Add(new NpgsqlParameter("stream", streamId.ToString())),
+            "s.stream_id = @stream AND s.tenant_key = @tenant",
+            command =>
+            {
+                command.Parameters.Add(new NpgsqlParameter("stream", streamId.ToString()));
+                command.Parameters.Add(new NpgsqlParameter("tenant", NpgsqlDbType.Integer) { Value = tenantKey.Value });
+            },
             one: true,
             cancellationToken).ConfigureAwait(false);
         return rows.Count == 0 ? null : rows[0];
@@ -110,17 +121,21 @@ public sealed partial class PostgresEventStore
 
     /// <inheritdoc />
     public Task<IReadOnlyList<StreamMetadata>> GetStreamsByAggregateTypeAsync(string aggregateType, CancellationToken cancellationToken = default)
-        => QueryStreamsAsync("status = 'Active' AND aggregate_type = @type", command => command.Parameters.Add(new NpgsqlParameter("type", aggregateType)), one: false, cancellationToken);
+        => QueryStreamsAsync("s.status = 'Active' AND s.aggregate_type = @type", command => command.Parameters.Add(new NpgsqlParameter("type", aggregateType)), one: false, cancellationToken);
 
     /// <inheritdoc />
     public Task<IReadOnlyList<StreamMetadata>> GetStreamsByTagAsync(Tag tag, CancellationToken cancellationToken = default)
-        => QueryStreamsAsync("status = 'Active' AND @tag = ANY(tags)", command => command.Parameters.Add(new NpgsqlParameter("tag", EventLogBuffers.RequireTag(tag).ToString())), one: false, cancellationToken);
+        => QueryStreamsAsync(
+            "s.status = 'Active' AND EXISTS (SELECT 1 FROM " + _names.StreamTags + " t WHERE t.stream_key = s.stream_key AND t.tag = @tag)",
+            command => command.Parameters.Add(new NpgsqlParameter("tag", EventLogBuffers.RequireTag(tag).ToString())),
+            one: false,
+            cancellationToken);
 
     /// <inheritdoc />
     public async Task<IReadOnlyList<StreamId>> EnumerateStreamIdsAsync(string? prefix = null, CancellationToken cancellationToken = default)
     {
-        var (where, parameters) = ActivePrefix(prefix);
-        var sql = $"SELECT stream_id FROM {_names.Streams} {where} ORDER BY stream_id";
+        var (where, parameters) = await ActivePrefixAsync(prefix, cancellationToken).ConfigureAwait(false);
+        var sql = $"SELECT s.stream_id FROM {_names.Streams} AS s {where} ORDER BY s.stream_id";
         var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var connectionDisposal = connection.ConfigureAwait(false);
         var command = new NpgsqlCommand(sql, connection);
@@ -136,29 +151,18 @@ public sealed partial class PostgresEventStore
     }
 
     /// <inheritdoc />
-    public Task<IReadOnlyList<StreamMetadata>> GetStreamsUpdatedAfterAsync(long afterSequencePosition, int? limit = null, CancellationToken cancellationToken = default)
+    public async Task<IReadOnlyList<StreamMetadata>> GetStreamsUpdatedAfterAsync(long afterSequencePosition, int? limit = null, CancellationToken cancellationToken = default)
     {
-        var sqlLimit = limit is > 0 ? " LIMIT @lim" : "";
-        return QueryStreamsAsync(
-            "status = 'Active' AND last_global_position > @after",
-            command =>
-            {
-                command.Parameters.Add(new NpgsqlParameter("after", afterSequencePosition));
-                if (limit is > 0)
-                    command.Parameters.Add(new NpgsqlParameter("lim", limit.Value));
-            },
-            one: false,
-            cancellationToken,
-            order: "ORDER BY last_global_position" + sqlLimit);
+        return await QueryStreamsUpdatedAfterAsync(afterSequencePosition, limit, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
     public async Task<long> GetStreamCountAsync(string? prefix = null, CancellationToken cancellationToken = default)
     {
-        var (where, parameters) = ActivePrefix(prefix);
+        var (where, parameters) = await ActivePrefixAsync(prefix, cancellationToken).ConfigureAwait(false);
         var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var connectionDisposal = connection.ConfigureAwait(false);
-        var command = new NpgsqlCommand($"SELECT COUNT(*) FROM {_names.Streams} {where}", connection);
+        var command = new NpgsqlCommand($"SELECT COUNT(*) FROM {_names.Streams} AS s {where}", connection);
         await using var commandDisposal = command.ConfigureAwait(false);
         foreach (var parameter in parameters)
             command.Parameters.Add(parameter);
@@ -443,13 +447,26 @@ public sealed partial class PostgresEventStore
         CancellationToken cancellationToken)
     {
         var tenant = TenantKey.ForStream(streamId, _options.Tenancy, _options.SingleTenantId);
+        var tenantKey = _tenants.FindKey(tenant);
+        if (tenantKey is null)
+        {
+            await ReloadTenantCacheAsync(cancellationToken).ConfigureAwait(false);
+            tenantKey = _tenants.FindKey(tenant);
+        }
+        if (tenantKey is null)
+            return [];
         // Each position range has its own stream index, so this reads one small
         // index per range. Bounding the read by the stream's positions from the
         // streams row cost more than it saved while the number of ranges is small.
+        var isDcb = StreamId.Parse(streamId).IsDcb;
         var sql = $"""
             SELECT {PostgresQuerySql.EventColumns}
-            FROM {_names.Events} e
-            WHERE e.tenant_id = @tenant AND e.stream_id = @stream AND e.version >= @from
+            FROM {PostgresQuerySql.EventsJoin(_names)}
+            WHERE e.version >= @from
+              AND (
+                  (@is_dcb AND e.stream_key = {PostgresSchema.DcbStreamKey} AND e.tenant_key = @tenant)
+                  OR (NOT @is_dcb AND s.tenant_key = @tenant AND s.stream_id = @stream)
+              )
             """;
         if (toVersion.HasValue)
             sql += " AND e.version <= @to";
@@ -459,13 +476,15 @@ public sealed partial class PostgresEventStore
 
         var command = new NpgsqlCommand(sql, connection);
         await using var commandDisposal = command.ConfigureAwait(false);
-        command.Parameters.Add(new NpgsqlParameter("tenant", tenant));
+        command.Parameters.Add(new NpgsqlParameter("tenant", NpgsqlDbType.Integer) { Value = tenantKey.Value });
+        command.Parameters.Add(new NpgsqlParameter("is_dcb", NpgsqlDbType.Boolean) { Value = isDcb });
         command.Parameters.Add(new NpgsqlParameter("stream", streamId));
         command.Parameters.Add(new NpgsqlParameter("from", fromVersion));
         if (toVersion.HasValue)
             command.Parameters.Add(new NpgsqlParameter("to", toVersion.Value));
         if (toCommitTimestamp.HasValue)
             command.Parameters.Add(new NpgsqlParameter("ts", NpgsqlDbType.TimestampTz) { Value = toCommitTimestamp.Value });
+        await PrepareReadCommandAsync(command, cancellationToken).ConfigureAwait(false);
         var rows = await ReadRowsAsync(command, cancellationToken).ConfigureAwait(false);
         return await MaterializeAsync(rows, cancellationToken).ConfigureAwait(false);
     }
@@ -481,6 +500,9 @@ public sealed partial class PostgresEventStore
         CancellationToken cancellationToken)
     {
         var tenantId = AppendTenantRules.ValidateQuery(query, _options.Tenancy, _options.SingleTenantId, _options.ValidateNames);
+        var tenantKey = await TryResolveQueryTenantKeyAsync(tenantId, cancellationToken).ConfigureAwait(false);
+        if (tenantId is not null && tenantKey is null)
+            return new QueryRead([], TypesResolved: true);
         var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var connectionDisposal = connection.ConfigureAwait(false);
         // The limit comes first. A name stored after it is not part of this read,
@@ -489,7 +511,7 @@ public sealed partial class PostgresEventStore
         var to = Cap(toSequencePosition, head);
         var typesResolved = await EnsureQueryTypesResolvedAsync(query, cancellationToken).ConfigureAwait(false);
         var built = PostgresQuerySql.Build(
-            _names, query, _eventTypes.FindId, tenantId, fromSequencePosition, to, toCommitTimestamp, limit, PostgresQuerySql.Mode.Events);
+            _names, query, _eventTypes.FindId, tenantKey, fromSequencePosition, to, toCommitTimestamp, limit, PostgresQuerySql.Mode.Events);
         if (built.ShortCircuited)
             return new QueryRead([], typesResolved);
 
@@ -497,8 +519,22 @@ public sealed partial class PostgresEventStore
         await using var commandDisposal = command.ConfigureAwait(false);
         foreach (var parameter in built.Parameters)
             command.Parameters.Add(parameter);
+        await PrepareReadCommandAsync(command, cancellationToken).ConfigureAwait(false);
         var rows = await ReadRowsAsync(command, cancellationToken).ConfigureAwait(false);
         return new QueryRead(await MaterializeAsync(rows, cancellationToken).ConfigureAwait(false), typesResolved);
+    }
+
+    /// <summary>
+    /// Prepares a stream or tag read so later calls on a pooled connection
+    /// reuse the plan. Skipped when <c>_prepareReadCommands</c> is false:
+    /// the app connection looks like a transaction pooler, or
+    /// <see cref="PostgresEventStoreOptions.PrepareReadCommands"/> is false.
+    /// </summary>
+    private async Task PrepareReadCommandAsync(NpgsqlCommand command, CancellationToken cancellationToken)
+    {
+        if (!_prepareReadCommands)
+            return;
+        await command.PrepareAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private static long? Cap(long? requested, long head)
@@ -514,8 +550,9 @@ public sealed partial class PostgresEventStore
             var tags = reader.IsDBNull(7) ? [] : reader.GetFieldValue<string[]>(7);
             var payload = reader.IsDBNull(4) ? [] : reader.GetFieldValue<byte[]>(4);
             var metadata = reader.IsDBNull(8) ? [] : reader.GetFieldValue<byte[]>(8);
+            var streamId = reader.IsDBNull(0) ? "" : reader.GetString(0);
             rows.Add(new EventRow(
-                reader.GetString(0),
+                streamId,
                 reader.GetInt64(1),
                 reader.GetInt64(2),
                 reader.GetInt32(3),
@@ -524,7 +561,8 @@ public sealed partial class PostgresEventStore
                 (byte)reader.GetInt16(6),
                 tags,
                 metadata,
-                reader.GetFieldValue<DateTime>(9)));
+                reader.GetFieldValue<DateTime>(9),
+                reader.GetInt32(10)));
         }
 
         return rows;
@@ -539,6 +577,9 @@ public sealed partial class PostgresEventStore
         if (missing)
             await ReloadEventTypeCacheAsync(cancellationToken).ConfigureAwait(false);
 
+        if (rows.Any(row => row.StreamId.Length == 0 && !_tenants.TryGetId(row.TenantKey, out _)))
+            await ReloadTenantCacheAsync(cancellationToken).ConfigureAwait(false);
+
         var frames = new List<RecordedEvent>(rows.Count);
         foreach (var row in rows)
         {
@@ -551,10 +592,11 @@ public sealed partial class PostgresEventStore
             var timestamp = row.RecordedAt.Kind == DateTimeKind.Unspecified
                 ? DateTime.SpecifyKind(row.RecordedAt, DateTimeKind.Utc)
                 : row.RecordedAt.ToUniversalTime();
+            var streamText = row.StreamId.Length == 0 ? DcbStreamId(row.TenantKey) : row.StreamId;
             frames.Add(new RecordedEvent(
                 token,
                 row.Payload,
-                StreamId.Parse(row.StreamId),
+                StreamId.Parse(streamText),
                 row.Version,
                 row.SequencePosition,
                 timestamp,
@@ -567,6 +609,51 @@ public sealed partial class PostgresEventStore
         return frames;
     }
 
+    private string StreamTagsArraySql()
+        => $"(SELECT coalesce(array_agg(t.tag::text ORDER BY t.tag), ARRAY[]::text[]) FROM {_names.StreamTags} AS t WHERE t.stream_key = s.stream_key)";
+
+    private string StreamSelectList()
+        => $"s.stream_id, s.aggregate_type, s.aggregate_id, s.current_version, s.last_global_position, s.created_at, s.last_event_at, s.event_count, {StreamTagsArraySql()}, s.status";
+
+    /// <summary>
+    /// Lists active streams whose latest event is after the given position,
+    /// using the events table. There is no last-position index on streams.
+    /// An older position can scan more of the log.
+    /// </summary>
+    private async Task<IReadOnlyList<StreamMetadata>> QueryStreamsUpdatedAfterAsync(
+        long afterPosition,
+        int? limit,
+        CancellationToken cancellationToken)
+    {
+        var limitSql = limit is > 0 ? " LIMIT @lim" : "";
+        var sql = $"""
+            SELECT {StreamSelectList()}
+            FROM (
+                SELECT e.stream_key, max(e.global_position) AS last_seen
+                FROM {_names.Events} e
+                WHERE e.global_position > @after AND e.stream_key <> {PostgresSchema.DcbStreamKey}
+                GROUP BY e.stream_key
+            ) u
+            JOIN {_names.Streams} AS s ON s.stream_key = u.stream_key
+            WHERE s.status = 'Active'
+            ORDER BY u.last_seen
+            {limitSql}
+            """;
+        var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var connectionDisposal = connection.ConfigureAwait(false);
+        var command = new NpgsqlCommand(sql, connection);
+        await using var commandDisposal = command.ConfigureAwait(false);
+        command.Parameters.Add(new NpgsqlParameter("after", afterPosition));
+        if (limit is > 0)
+            command.Parameters.Add(new NpgsqlParameter("lim", limit.Value));
+        var list = new List<StreamMetadata>();
+        var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await using var readerDisposal = reader.ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            list.Add(ReadStream(reader));
+        return list;
+    }
+
     private async Task<IReadOnlyList<StreamMetadata>> QueryStreamsAsync(
         string predicate,
         Action<NpgsqlCommand> bind,
@@ -575,11 +662,10 @@ public sealed partial class PostgresEventStore
         string? order = null)
     {
         var sql = $"""
-            SELECT stream_id, aggregate_type, aggregate_id, current_version, last_global_position,
-                   created_at, last_event_at, event_count, tags::text[], status
-            FROM {_names.Streams}
+            SELECT {StreamSelectList()}
+            FROM {_names.Streams} AS s
             WHERE {predicate}
-            {order ?? "ORDER BY stream_id"}
+            {order ?? "ORDER BY s.stream_id"}
             """;
         if (one)
             sql += " LIMIT 1";
@@ -631,21 +717,31 @@ public sealed partial class PostgresEventStore
         var prefix = StreamPageToken.Normalize(filter?.Prefix);
         var tag = StreamPageToken.Normalize(filter?.Tag?.ToString());
         var aggregateType = StreamPageToken.Normalize(filter?.AggregateType);
-        var tenant = prefix is null ? null : TenantKey.ForPrefix(prefix, _options.Tenancy, _options.SingleTenantId);
+        int? tenantKey = null;
+        if (prefix is not null)
+        {
+            var tenant = TenantKey.ForPrefix(prefix, _options.Tenancy, _options.SingleTenantId);
+            if (tenant is not null)
+            {
+                tenantKey = await ResolveTenantKeyAsync(tenant, cancellationToken).ConfigureAwait(false);
+                if (tenantKey is null)
+                    return StreamPageToken.ToPage([], pageSize, filter);
+            }
+        }
 
         var sql = new StringBuilder();
         var parameters = new List<NpgsqlParameter>
         {
             new("take", pageSize + 1)
         };
-        sql.Append("""
-            SELECT s.stream_id, s.aggregate_type, s.aggregate_id, s.current_version, s.last_global_position,
-                   s.created_at, s.last_event_at, s.event_count, s.tags::text[], s.status
-            """);
+        sql.Append("SELECT ").Append(StreamSelectList());
 
         if (tag is not null)
         {
-            sql.Append(" FROM ").Append(_names.StreamTags).Append(" AS t CROSS JOIN LATERAL (SELECT s.stream_id, s.aggregate_type, s.aggregate_id, s.current_version, s.last_global_position, s.created_at, s.last_event_at, s.event_count, s.tags::text[], s.status FROM ").Append(_names.Streams).Append(" AS s WHERE s.tenant_id = t.tenant_id AND s.stream_id = t.stream_id AND s.status = 'Active'");
+            sql.Append(" FROM ").Append(_names.StreamTags).Append(" AS t JOIN ").Append(_names.Streams)
+                .Append(" AS s ON s.stream_key = t.stream_key AND s.status = 'Active'");
+            sql.Append(" WHERE t.tag = @tag");
+            parameters.Add(new NpgsqlParameter("tag", tag));
             if (prefix is not null)
             {
                 sql.Append(" AND s.stream_id LIKE @prefix ESCAPE '\\'");
@@ -658,29 +754,27 @@ public sealed partial class PostgresEventStore
                 parameters.Add(new NpgsqlParameter("type", aggregateType));
             }
 
-            sql.Append(" LIMIT 1) AS s WHERE t.tag = @tag");
-            parameters.Add(new NpgsqlParameter("tag", tag));
-            if (tenant is not null)
+            if (tenantKey is not null)
             {
-                sql.Append(" AND t.tenant_id = @tenant");
-                parameters.Add(new NpgsqlParameter("tenant", tenant));
+                sql.Append(" AND s.tenant_key = @tenant");
+                parameters.Add(new NpgsqlParameter("tenant", NpgsqlDbType.Integer) { Value = tenantKey.Value });
             }
 
             if (after is not null)
             {
-                sql.Append(" AND t.stream_id > @after");
+                sql.Append(" AND s.stream_id > @after");
                 parameters.Add(new NpgsqlParameter("after", after));
             }
 
-            sql.Append(" ORDER BY t.stream_id LIMIT @take");
+            sql.Append(" ORDER BY s.stream_id LIMIT @take");
         }
         else
         {
             sql.Append($" FROM {_names.Streams} AS s WHERE s.status = 'Active'");
-            if (tenant is not null)
+            if (tenantKey is not null)
             {
-                sql.Append(" AND s.tenant_id = @tenant");
-                parameters.Add(new NpgsqlParameter("tenant", tenant));
+                sql.Append(" AND s.tenant_key = @tenant");
+                parameters.Add(new NpgsqlParameter("tenant", NpgsqlDbType.Integer) { Value = tenantKey.Value });
             }
 
             if (after is not null)
@@ -720,15 +814,19 @@ public sealed partial class PostgresEventStore
         return StreamPageToken.ToPage(rows, pageSize, filter);
     }
 
-    private (string Where, List<NpgsqlParameter> Parameters) ActivePrefix(string? prefix)
+    private async Task<(string Where, List<NpgsqlParameter> Parameters)> ActivePrefixAsync(string? prefix, CancellationToken cancellationToken)
     {
-        var (where, parameters) = Prefix(prefix);
+        var (where, parameters) = await PrefixAsync(prefix, cancellationToken).ConfigureAwait(false);
         if (where.Length == 0)
-            return ("WHERE status = 'Active'", parameters);
-        return (where + " AND status = 'Active'", parameters);
+            return ("WHERE s.status = 'Active'", parameters);
+        return (where + " AND s.status = 'Active'", parameters);
     }
 
-    private (string Where, List<NpgsqlParameter> Parameters) Prefix(string? prefix)
+    /// <summary>
+    /// Builds the prefix filter. A tenant this process has not seen yet is
+    /// looked up in the tenants table before the filter matches nothing.
+    /// </summary>
+    private async Task<(string Where, List<NpgsqlParameter> Parameters)> PrefixAsync(string? prefix, CancellationToken cancellationToken)
     {
         if (string.IsNullOrEmpty(prefix))
             return ("", []);
@@ -737,12 +835,18 @@ public sealed partial class PostgresEventStore
         {
             new("prefix", LikePrefix(prefix))
         };
-        var where = "WHERE stream_id LIKE @prefix ESCAPE '\\'";
+        var where = "WHERE s.stream_id LIKE @prefix ESCAPE '\\'";
         var tenant = TenantKey.ForPrefix(prefix, _options.Tenancy, _options.SingleTenantId);
         if (tenant is not null)
         {
-            where += " AND tenant_id = @tenant";
-            parameters.Add(new NpgsqlParameter("tenant", tenant));
+            var tenantKey = await ResolveTenantKeyAsync(tenant, cancellationToken).ConfigureAwait(false);
+            if (tenantKey is null)
+                where += " AND FALSE";
+            else
+            {
+                where += " AND s.tenant_key = @tenant";
+                parameters.Add(new NpgsqlParameter("tenant", NpgsqlDbType.Integer) { Value = tenantKey.Value });
+            }
         }
 
         return (where, parameters);
@@ -767,5 +871,13 @@ public sealed partial class PostgresEventStore
         byte CodecId,
         string[] Tags,
         byte[] Metadata,
-        DateTime RecordedAt);
+        DateTime RecordedAt,
+        int TenantKey);
+
+    private async Task<int?> TryResolveQueryTenantKeyAsync(string? tenantId, CancellationToken cancellationToken)
+    {
+        if (tenantId is null)
+            return null;
+        return await ResolveTenantKeyAsync(tenantId, cancellationToken).ConfigureAwait(false);
+    }
 }
