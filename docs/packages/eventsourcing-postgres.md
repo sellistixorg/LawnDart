@@ -257,6 +257,12 @@ write replaces that row. State is `bytea`. The checksum is a SHA-256 of
 those bytes. A missing snapshot, a bad checksum, or a snapshot that cannot
 be read returns empty and the repository replays the events.
 
+A stream snapshot row is keyed by `stream_key`. Saving a snapshot for a
+stream that has no streams row yet adds that row with version -1 and no
+events, the same as SQL Server, so a later append that expects a new stream
+still succeeds. A save for an existing stream only reads the tenant and
+stream keys.
+
 A dynamic consistency boundary snapshot is stored under the same 64-character
 hash as on SQL Server. The plaintext load tags are stored beside the hash.
 After a restore, the repository replays events that landed after the

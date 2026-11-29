@@ -108,6 +108,78 @@ public sealed class PostgresKeyTests
         Assert.Null(await opened.Store.GetStreamAsync(dcb));
     }
 
+    [Fact]
+    public async Task AbortedFirstAppendForANewTenant_LeavesNoOrphanKey_AndALaterAppendUsesTheRealKey()
+    {
+        var opened = await OpenAsync(Tenancy.Shared);
+        var store = (PostgresEventStore)opened.Store;
+        var tenant = "rb" + Guid.NewGuid().ToString("N")[..8];
+        await store.AppendAndRollbackAsync(
+            tenant + ":Order:a",
+            [new AppendEvent("tenant.rollback", "{}"u8.ToArray())]);
+        var later = tenant + ":Order:b";
+        await store.AppendAsync(StreamId.Parse(later), [ContractEvent.Tick()]);
+
+        var realKey = await TenantKeyOfAsync(opened.SchemaName, tenant);
+        Assert.Equal(realKey, await TenantKeyOfStreamAsync(opened.SchemaName, later));
+        Assert.Equal(0, await OrphanEventCountAsync(opened.SchemaName));
+
+        var other = new PostgresEventStore(_fixture.ConnectionString, options: OptionsFor(opened.SchemaName));
+        Assert.Single(await ((IEventLog)other).ReadStreamAsync(StreamId.Parse(later)));
+        var third = tenant + ":Order:c";
+        await other.AppendAsync(StreamId.Parse(third), [ContractEvent.Tick()]);
+        Assert.Equal(realKey, await TenantKeyOfStreamAsync(opened.SchemaName, third));
+    }
+
+    [Fact]
+    public async Task AStaleCachedTenantKey_IsCheckedByTheAppendFunction()
+    {
+        var opened = await OpenAsync(Tenancy.Shared);
+        var store = (PostgresEventStore)opened.Store;
+        var known = "known" + Guid.NewGuid().ToString("N")[..6];
+        await store.AppendAsync(StreamId.Parse(known + ":Order:k"), [ContractEvent.Tick()]);
+        var knownKey = await TenantKeyOfAsync(opened.SchemaName, known);
+
+        // Cache a key with no tenants row, and a key that belongs to another tenant.
+        var missing = "miss" + Guid.NewGuid().ToString("N")[..6];
+        var borrowed = "borrow" + Guid.NewGuid().ToString("N")[..6];
+        var cache = TenantCacheOf(store);
+        cache.Add(1_000_000, missing);
+        cache.Add(knownKey, borrowed);
+
+        await store.AppendAsync(StreamId.Parse(missing + ":Order:m"), [ContractEvent.Tick()]);
+        await store.AppendAsync(StreamId.Parse(borrowed + ":Order:b"), [ContractEvent.Tick()]);
+
+        Assert.Equal(await TenantKeyOfAsync(opened.SchemaName, missing), await TenantKeyOfStreamAsync(opened.SchemaName, missing + ":Order:m"));
+        var borrowedKey = await TenantKeyOfAsync(opened.SchemaName, borrowed);
+        Assert.NotEqual(knownKey, borrowedKey);
+        Assert.Equal(borrowedKey, await TenantKeyOfStreamAsync(opened.SchemaName, borrowed + ":Order:b"));
+        Assert.Equal(0, await OrphanEventCountAsync(opened.SchemaName));
+    }
+
+    [Fact]
+    public async Task PrefixListings_FindATenantThisProcessHasNotSeen()
+    {
+        var opened = await OpenAsync(Tenancy.Shared);
+        var tenant = "seen" + Guid.NewGuid().ToString("N")[..6];
+        var streamId = tenant + ":Order:" + Guid.NewGuid().ToString("N");
+        await opened.Store.AppendAsync(StreamId.Parse(streamId), [ContractEvent.Tick()]);
+
+        // A new app process does not run setup, so its tenant cache starts empty.
+        var prefix = tenant + ":Order:";
+        var fresh = new PostgresEventStore(_fixture.ConnectionString, options: OptionsFor(opened.SchemaName));
+        Assert.Equal(1, await fresh.GetStreamCountAsync(prefix));
+
+        fresh = new PostgresEventStore(_fixture.ConnectionString, options: OptionsFor(opened.SchemaName));
+        Assert.Equal([StreamId.Parse(streamId)], await fresh.EnumerateStreamIdsAsync(prefix));
+
+        fresh = new PostgresEventStore(_fixture.ConnectionString, options: OptionsFor(opened.SchemaName));
+        var page = await fresh.ListStreamsAsync(new StreamListFilter { Prefix = prefix });
+        Assert.Equal(streamId, Assert.Single(page.Streams).StreamId.ToString());
+
+        Assert.Equal(0, await fresh.GetStreamCountAsync("nobody" + Guid.NewGuid().ToString("N")[..6] + ":Order:"));
+    }
+
     private async Task<ContractEventStore> OpenAsync(Tenancy tenancy)
         => await _fixture.Backend.OpenEventStoreAsync(ContractStores.Isolated(tenancy: tenancy));
 
@@ -160,6 +232,35 @@ public sealed class PostgresKeyTests
             $"SELECT tenant_key FROM {Quote(schema)}.streams WHERE stream_id = @id",
             connection);
         command.Parameters.AddWithValue("id", streamId);
+        return Convert.ToInt32(await command.ExecuteScalarAsync());
+    }
+
+    private PostgresEventStoreOptions OptionsFor(string schema) => new()
+    {
+        ConnectionString = _fixture.ConnectionString,
+        MigrationConnectionString = _fixture.AdminConnectionString,
+        SchemaName = schema,
+        Tenancy = Tenancy.Shared,
+        PartitionSize = PostgresContractBackend.TestPartitionSize,
+        AllowTinyPartitionsForTests = true
+    };
+
+    private static TenantKeyCache TenantCacheOf(PostgresEventStore store)
+        => (TenantKeyCache)typeof(PostgresEventStore)
+            .GetField("_tenants", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!
+            .GetValue(store)!;
+
+    private async Task<int> OrphanEventCountAsync(string schema)
+    {
+        await using var connection = await ConnectAsync();
+        await using var command = new NpgsqlCommand(
+            $"""
+            SELECT count(*)
+            FROM {Quote(schema)}.events e
+            LEFT JOIN {Quote(schema)}.tenants t ON t.tenant_key = e.tenant_key
+            WHERE t.tenant_key IS NULL
+            """,
+            connection);
         return Convert.ToInt32(await command.ExecuteScalarAsync());
     }
 

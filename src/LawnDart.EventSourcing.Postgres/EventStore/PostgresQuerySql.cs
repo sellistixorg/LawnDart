@@ -83,8 +83,7 @@ internal static class PostgresQuerySql
                 FROM (
                 {string.Join("\nUNION\n", parts)}
                 ) m
-                INNER JOIN {names.Events} e ON e.global_position = m.global_position
-                LEFT JOIN {names.Streams} s ON s.stream_key = e.stream_key{outerTenantWhere}
+                INNER JOIN {names.Events} e ON e.global_position = m.global_position{outerTenantWhere}
                 """;
         }
         else
@@ -126,7 +125,7 @@ internal static class PostgresQuerySql
     {
         var where = Window("e.global_position", filterTenant, from, to, timestamp, "e.recorded_at");
         if (mode == Mode.MaxSequence)
-            return $"SELECT COALESCE(MAX(e.global_position), 0) FROM {EventsJoin(names)} {where}";
+            return $"SELECT COALESCE(MAX(e.global_position), 0) FROM {names.Events} e {where}";
 
         return Limit($"SELECT {EventColumns} FROM {EventsJoin(names)} {where} ORDER BY e.global_position", limit, parameters);
     }

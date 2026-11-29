@@ -134,7 +134,7 @@ public sealed partial class PostgresEventStore
     /// <inheritdoc />
     public async Task<IReadOnlyList<StreamId>> EnumerateStreamIdsAsync(string? prefix = null, CancellationToken cancellationToken = default)
     {
-        var (where, parameters) = ActivePrefix(prefix);
+        var (where, parameters) = await ActivePrefixAsync(prefix, cancellationToken).ConfigureAwait(false);
         var sql = $"SELECT s.stream_id FROM {_names.Streams} AS s {where} ORDER BY s.stream_id";
         var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var connectionDisposal = connection.ConfigureAwait(false);
@@ -159,7 +159,7 @@ public sealed partial class PostgresEventStore
     /// <inheritdoc />
     public async Task<long> GetStreamCountAsync(string? prefix = null, CancellationToken cancellationToken = default)
     {
-        var (where, parameters) = ActivePrefix(prefix);
+        var (where, parameters) = await ActivePrefixAsync(prefix, cancellationToken).ConfigureAwait(false);
         var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var connectionDisposal = connection.ConfigureAwait(false);
         var command = new NpgsqlCommand($"SELECT COUNT(*) FROM {_names.Streams} AS s {where}", connection);
@@ -655,7 +655,6 @@ public sealed partial class PostgresEventStore
     }
 
     private async Task<IReadOnlyList<StreamMetadata>> QueryStreamsAsync(
-
         string predicate,
         Action<NpgsqlCommand> bind,
         bool one,
@@ -724,7 +723,7 @@ public sealed partial class PostgresEventStore
             var tenant = TenantKey.ForPrefix(prefix, _options.Tenancy, _options.SingleTenantId);
             if (tenant is not null)
             {
-                tenantKey = _tenants.FindKey(tenant);
+                tenantKey = await ResolveTenantKeyAsync(tenant, cancellationToken).ConfigureAwait(false);
                 if (tenantKey is null)
                     return StreamPageToken.ToPage([], pageSize, filter);
             }
@@ -815,15 +814,19 @@ public sealed partial class PostgresEventStore
         return StreamPageToken.ToPage(rows, pageSize, filter);
     }
 
-    private (string Where, List<NpgsqlParameter> Parameters) ActivePrefix(string? prefix)
+    private async Task<(string Where, List<NpgsqlParameter> Parameters)> ActivePrefixAsync(string? prefix, CancellationToken cancellationToken)
     {
-        var (where, parameters) = Prefix(prefix);
+        var (where, parameters) = await PrefixAsync(prefix, cancellationToken).ConfigureAwait(false);
         if (where.Length == 0)
             return ("WHERE s.status = 'Active'", parameters);
         return (where + " AND s.status = 'Active'", parameters);
     }
 
-    private (string Where, List<NpgsqlParameter> Parameters) Prefix(string? prefix)
+    /// <summary>
+    /// Builds the prefix filter. A tenant this process has not seen yet is
+    /// looked up in the tenants table before the filter matches nothing.
+    /// </summary>
+    private async Task<(string Where, List<NpgsqlParameter> Parameters)> PrefixAsync(string? prefix, CancellationToken cancellationToken)
     {
         if (string.IsNullOrEmpty(prefix))
             return ("", []);
@@ -836,7 +839,7 @@ public sealed partial class PostgresEventStore
         var tenant = TenantKey.ForPrefix(prefix, _options.Tenancy, _options.SingleTenantId);
         if (tenant is not null)
         {
-            var tenantKey = _tenants.FindKey(tenant);
+            var tenantKey = await ResolveTenantKeyAsync(tenant, cancellationToken).ConfigureAwait(false);
             if (tenantKey is null)
                 where += " AND FALSE";
             else

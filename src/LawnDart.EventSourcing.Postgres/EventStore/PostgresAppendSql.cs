@@ -108,9 +108,15 @@ internal static class PostgresAppendSql
                 -- Resolve the tenant key after the locks, so a tenant another
                 -- writer just committed is visible. The reserved key 0 is
                 -- inserted at schema setup and is never drawn from the identity.
+                -- A key passed by the caller is used only when its row exists
+                -- and holds the same tenant text. Otherwise the tenant is looked
+                -- up, and inserted when missing.
                 IF p_tenant_key IS NOT NULL THEN
-                    v_tenant_key := p_tenant_key;
-                ELSE
+                    SELECT t.tenant_key INTO v_tenant_key
+                    FROM {names.Tenants} AS t
+                    WHERE t.tenant_key = p_tenant_key AND t.tenant_id = p_tenant_id;
+                END IF;
+                IF v_tenant_key IS NULL THEN
                     SELECT t.tenant_key INTO v_tenant_key
                     FROM {names.Tenants} AS t
                     WHERE t.tenant_id = p_tenant_id;

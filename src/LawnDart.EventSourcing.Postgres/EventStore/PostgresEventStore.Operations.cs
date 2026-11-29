@@ -11,7 +11,12 @@ namespace LawnDart.EventSourcing.Postgres.EventStore;
 
 public sealed partial class PostgresEventStore
 {
-    private readonly record struct AppendWrite(IReadOnlyList<long> Positions, long LastVersion);
+    /// <summary>
+    /// Rows written by one append call. <paramref name="TenantKey"/> is the key the
+    /// function used for <paramref name="TenantId"/>. It goes into the tenant cache
+    /// only after the append is known to be committed.
+    /// </summary>
+    private readonly record struct AppendWrite(IReadOnlyList<long> Positions, long LastVersion, int? TenantKey, string TenantId);
 
     private readonly record struct Stamp(int Format, bool Partitioning, long? PartitionSize);
 
@@ -415,6 +420,7 @@ public sealed partial class PostgresEventStore
             {
                 var positions = new List<long>(envelopes.Count);
                 long lastVersion = -1;
+                int? tenantKey = null;
                 if (AfterAppendStatement is { } afterStatement)
                     await afterStatement(cancellationToken).ConfigureAwait(false);
                 while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -423,10 +429,10 @@ public sealed partial class PostgresEventStore
                     positions.Add(reader.GetInt64(0));
                     lastVersion = reader.GetInt64(1);
                     if (rowsRead == 1 && !reader.IsDBNull(2))
-                        _tenants.Add(reader.GetInt32(2), tenant);
+                        tenantKey = reader.GetInt32(2);
                 }
 
-                return new AppendWrite(positions, lastVersion);
+                return new AppendWrite(positions, lastVersion, tenantKey, tenant);
             }
             catch (OperationCanceledException ex)
             {
@@ -1103,6 +1109,17 @@ public sealed partial class PostgresEventStore
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             rows.Add((reader.GetInt32(0), reader.GetString(1)));
         _tenants.ReplaceAll(rows.Select(row => (row.Item1, row.Item2)));
+    }
+
+    /// <summary>
+    /// Records the tenant key an append used, after that append is committed.
+    /// A rolled-back append never reaches this, so the cache never holds a key
+    /// whose tenants row was rolled back.
+    /// </summary>
+    private void RememberCommittedTenantKey(AppendWrite written)
+    {
+        if (written.TenantKey is { } key)
+            _tenants.Add(key, written.TenantId);
     }
 
     /// <summary>Returns the cached key, reloading the table once on a miss.</summary>

@@ -388,6 +388,8 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
                 return await RecoverSentAppendAsync(streamId, eventIds, eventTypes, isDcb, stamp, ex, cancellationToken).ConfigureAwait(false);
             }
 
+            // The reader is closed without an error, so the autocommit statement is committed.
+            RememberCommittedTenantKey(written);
             var committed = new AppendResult(written.Positions, null, isDcb ? -1 : written.LastVersion);
             Signal(committed);
             return committed;
@@ -469,6 +471,7 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
                 return ResolveReadBack(read, isDcb, ex, missingIsUnknown: true);
             }
 
+            RememberCommittedTenantKey(writtenRows);
             var result = new AppendResult(writtenRows.Positions, null, isDcb ? -1 : writtenRows.LastVersion);
             Signal(result);
             return result;
@@ -577,9 +580,7 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
         if (await HasCurrentFormat7LayoutAsync(connection, transaction, cancellationToken).ConfigureAwait(false))
             return;
 
-        throw new InvalidOperationException(
-            $"Postgres event store schema '{_names.Schema}' is format {CurrentSchemaFormat} with the earlier table layout. " +
-            "Recreate the database.");
+        throw new InvalidOperationException(EarlierLayoutMessage(_names.Schema));
     }
 
     internal static string EarlierLayoutMessage(string schema)
@@ -593,18 +594,20 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
         var sql = """
             SELECT
                 to_regclass(@tenants) IS NOT NULL
+                AND to_regclass(@events) IS NOT NULL
+                AND to_regclass(@streams) IS NOT NULL
                 AND EXISTS (
                     SELECT 1 FROM pg_catalog.pg_attribute
-                    WHERE attrelid = @events::regclass AND attname = 'stream_key' AND NOT attisdropped)
+                    WHERE attrelid = to_regclass(@events) AND attname = 'stream_key' AND NOT attisdropped)
                 AND NOT EXISTS (
                     SELECT 1 FROM pg_catalog.pg_attribute
-                    WHERE attrelid = @events::regclass AND attname = 'stream_id' AND NOT attisdropped)
+                    WHERE attrelid = to_regclass(@events) AND attname = 'stream_id' AND NOT attisdropped)
                 AND EXISTS (
                     SELECT 1 FROM pg_catalog.pg_attribute
-                    WHERE attrelid = @streams::regclass AND attname = 'stream_key' AND NOT attisdropped)
+                    WHERE attrelid = to_regclass(@streams) AND attname = 'stream_key' AND NOT attisdropped)
                 AND NOT EXISTS (
                     SELECT 1 FROM pg_catalog.pg_attribute
-                    WHERE attrelid = @streams::regclass AND attname = 'tags' AND NOT attisdropped)
+                    WHERE attrelid = to_regclass(@streams) AND attname = 'tags' AND NOT attisdropped)
             """;
         var command = new NpgsqlCommand(sql, connection, transaction);
         await using var commandDisposal = command.ConfigureAwait(false);
@@ -616,7 +619,6 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
     }
 
     private Task GrantAppRoleAsync(
-
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         CancellationToken cancellationToken)

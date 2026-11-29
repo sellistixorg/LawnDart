@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using LawnDart;
 using LawnDart.EventStore;
@@ -416,8 +417,11 @@ public sealed class PostgresSnapshotStore : ISnapshotStore, IDcbSnapshotStore, I
     }
 
     /// <summary>
-    /// Returns the stream key, creating the tenant and streams rows when they
-    /// are missing, the same as the SQL Server snapshot store.
+    /// Returns the stream key. The tenant and the stream are read first, and a
+    /// row is inserted only when it is missing, so a save for an existing stream
+    /// draws no identity value. A new streams row has <c>current_version</c> -1
+    /// and no events, the same as the SQL Server snapshot store, so a later append
+    /// that expects a new stream still succeeds.
     /// </summary>
     private async Task<long> EnsureStreamKeyAsync(
         NpgsqlConnection connection,
@@ -425,64 +429,92 @@ public sealed class PostgresSnapshotStore : ISnapshotStore, IDcbSnapshotStore, I
         CancellationToken cancellationToken)
     {
         var tenant = TenantKey.ForStream(streamId, _options.Tenancy, _options.SingleTenantId);
-        var parsed = StreamId.Parse(streamId);
-        var aggregateType = parsed.Type;
-        Guid? aggregateId = Guid.TryParse(parsed.Id, out var guid) ? guid : null;
 
-        var tenantCommand = new NpgsqlCommand(
+        var existing = await ScalarAsync(
+            connection,
             $"""
-            INSERT INTO {_tenants} (tenant_id) VALUES (@tenant)
-            ON CONFLICT (tenant_id) DO NOTHING
+            SELECT s.stream_key
+            FROM {_streams} AS s
+            JOIN {_tenants} AS t ON t.tenant_key = s.tenant_key
+            WHERE t.tenant_id = @tenant AND s.stream_id = @stream
             """,
-            connection);
-        await using (tenantCommand.ConfigureAwait(false))
-        {
-            tenantCommand.Parameters.AddWithValue("tenant", tenant);
-            await tenantCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        }
-
-        var tenantSelect = new NpgsqlCommand(
-            $"SELECT tenant_key FROM {_tenants} WHERE tenant_id = @tenant",
-            connection);
-        await using (tenantSelect.ConfigureAwait(false))
-        {
-            tenantSelect.Parameters.AddWithValue("tenant", tenant);
-            var tenantKey = Convert.ToInt32(await tenantSelect.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false), System.Globalization.CultureInfo.InvariantCulture);
-            var insert = new NpgsqlCommand(
-                $"""
-                INSERT INTO {_streams} (
-                    tenant_key, stream_id, aggregate_type, aggregate_id,
-                    current_version, last_global_position, created_at, last_event_at, event_count, status)
-                VALUES (
-                    @tenant_key, @stream, @aggregate_type, @aggregate_id,
-                    0, 0, now(), now(), 0, 'Active')
-                ON CONFLICT (tenant_key, stream_id) DO NOTHING
-                RETURNING stream_key;
-                """,
-                connection);
-            await using (insert.ConfigureAwait(false))
+            command =>
             {
-                insert.Parameters.AddWithValue("tenant_key", tenantKey);
-                insert.Parameters.AddWithValue("stream", streamId);
-                insert.Parameters.AddWithValue("aggregate_type", aggregateType);
-                insert.Parameters.Add(new NpgsqlParameter("aggregate_id", NpgsqlDbType.Uuid) { Value = (object?)aggregateId ?? DBNull.Value });
-                var created = await insert.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-                if (created is not null and not DBNull)
-                    return Convert.ToInt64(created, System.Globalization.CultureInfo.InvariantCulture);
-            }
+                command.Parameters.AddWithValue("tenant", tenant);
+                command.Parameters.AddWithValue("stream", streamId);
+            },
+            cancellationToken).ConfigureAwait(false);
+        if (existing is not null)
+            return Convert.ToInt64(existing, CultureInfo.InvariantCulture);
 
-            var select = new NpgsqlCommand(
-                $"""
-                SELECT stream_key FROM {_streams}
-                WHERE tenant_key = @tenant_key AND stream_id = @stream
-                """,
-                connection);
-            await using var selectDisposal = select.ConfigureAwait(false);
-            select.Parameters.AddWithValue("tenant_key", tenantKey);
-            select.Parameters.AddWithValue("stream", streamId);
-            var existing = await select.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-            return Convert.ToInt64(existing, System.Globalization.CultureInfo.InvariantCulture);
-        }
+        var tenantKey = await EnsureTenantKeyAsync(connection, tenant, cancellationToken).ConfigureAwait(false);
+        var parsed = StreamId.Parse(streamId);
+        Guid? aggregateId = Guid.TryParse(parsed.Id, out var guid) ? guid : null;
+        var created = await ScalarAsync(
+            connection,
+            $"""
+            INSERT INTO {_streams} (
+                tenant_key, stream_id, aggregate_type, aggregate_id,
+                current_version, last_global_position, created_at, last_event_at, event_count, status)
+            VALUES (
+                @tenant_key, @stream, @aggregate_type, @aggregate_id,
+                -1, 0, now(), now(), 0, 'Active')
+            ON CONFLICT (tenant_key, stream_id) DO NOTHING
+            RETURNING stream_key
+            """,
+            command =>
+            {
+                command.Parameters.AddWithValue("tenant_key", tenantKey);
+                command.Parameters.AddWithValue("stream", streamId);
+                command.Parameters.AddWithValue("aggregate_type", parsed.Type);
+                command.Parameters.Add(new NpgsqlParameter("aggregate_id", NpgsqlDbType.Uuid) { Value = (object?)aggregateId ?? DBNull.Value });
+            },
+            cancellationToken).ConfigureAwait(false);
+        if (created is not null)
+            return Convert.ToInt64(created, CultureInfo.InvariantCulture);
+
+        // Another writer created the stream between the read and the insert.
+        var raced = await ScalarAsync(
+            connection,
+            $"SELECT stream_key FROM {_streams} WHERE tenant_key = @tenant_key AND stream_id = @stream",
+            command =>
+            {
+                command.Parameters.AddWithValue("tenant_key", tenantKey);
+                command.Parameters.AddWithValue("stream", streamId);
+            },
+            cancellationToken).ConfigureAwait(false);
+        return Convert.ToInt64(raced, CultureInfo.InvariantCulture);
+    }
+
+    private async Task<int> EnsureTenantKeyAsync(NpgsqlConnection connection, string tenant, CancellationToken cancellationToken)
+    {
+        var selectSql = $"SELECT tenant_key FROM {_tenants} WHERE tenant_id = @tenant";
+        void Bind(NpgsqlCommand command) => command.Parameters.AddWithValue("tenant", tenant);
+
+        var key = await ScalarAsync(connection, selectSql, Bind, cancellationToken).ConfigureAwait(false);
+        if (key is not null)
+            return Convert.ToInt32(key, CultureInfo.InvariantCulture);
+
+        key = await ScalarAsync(
+            connection,
+            $"INSERT INTO {_tenants} (tenant_id) VALUES (@tenant) ON CONFLICT (tenant_id) DO NOTHING RETURNING tenant_key",
+            Bind,
+            cancellationToken).ConfigureAwait(false);
+        key ??= await ScalarAsync(connection, selectSql, Bind, cancellationToken).ConfigureAwait(false);
+        return Convert.ToInt32(key, CultureInfo.InvariantCulture);
+    }
+
+    private static async Task<object?> ScalarAsync(
+        NpgsqlConnection connection,
+        string sql,
+        Action<NpgsqlCommand> bind,
+        CancellationToken cancellationToken)
+    {
+        var command = new NpgsqlCommand(sql, connection);
+        await using var commandDisposal = command.ConfigureAwait(false);
+        bind(command);
+        var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        return result is DBNull ? null : result;
     }
 
     private async Task GrantAsync(
