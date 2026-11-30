@@ -86,18 +86,41 @@ public sealed partial class PostgresEventStore
         var head = (await _horizon.ResolveAsync(connection, cancellationToken).ConfigureAwait(false)).Head;
         var to = Cap(toSequencePosition, head);
         await EnsureQueryTypesResolvedAsync(query, cancellationToken).ConfigureAwait(false);
-        var built = PostgresQuerySql.Build(
-            _names, query, _eventTypes.FindId, tenantKey, fromSequencePosition, to, toCommitTimestamp, limit: null, PostgresQuerySql.Mode.MaxSequence);
-        if (built.ShortCircuited)
-            return 0L;
+        for (var attempt = 0; ; attempt++)
+        {
+            var tagIds = await ResolveQueryTagIdsAsync(connection, query, tenantKey, refresh: attempt > 0, cancellationToken).ConfigureAwait(false);
+            var built = PostgresQuerySql.Build(
+                _names, query, _eventTypes.FindId, tagIds.Find, tenantKey, fromSequencePosition, to, toCommitTimestamp, limit: null, PostgresQuerySql.Mode.MaxSequence, tagIds.Guard);
+            if (built.ShortCircuited)
+                return 0L;
 
-        var command = new NpgsqlCommand(built.Sql, connection);
-        await using var commandDisposal = command.ConfigureAwait(false);
-        foreach (var parameter in built.Parameters)
-            command.Parameters.Add(parameter);
-        var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return result is long number ? number : result is null or DBNull ? 0L : Convert.ToInt64(result);
+            var command = new NpgsqlCommand(built.Sql, connection);
+            await using var commandDisposal = command.ConfigureAwait(false);
+            foreach (var parameter in built.Parameters)
+                command.Parameters.Add(parameter);
+            long max = 0L;
+            long? registryRows = null;
+            var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            await using (reader.ConfigureAwait(false))
+            {
+                if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    max = reader.IsDBNull(0) ? 0L : reader.GetInt64(0);
+                    if (built.GuardOrdinal is { } ordinal)
+                        registryRows = reader.GetInt64(ordinal);
+                }
+            }
+
+            if (tagIds.Guard is not { } guard || registryRows == guard.Expected || attempt >= MaxTagGuardAttempts - 1)
+                return max;
+        }
     }
+
+    /// <summary>
+    /// Runs of a read across tenants whose cached tag ids turned out short. Each later run
+    /// looks the tags up again first. After the last run the result is returned as read.
+    /// </summary>
+    private const int MaxTagGuardAttempts = 3;
 
     /// <inheritdoc />
     public async Task<StreamMetadata?> GetStreamAsync(StreamId streamId, CancellationToken cancellationToken = default)
@@ -126,7 +149,8 @@ public sealed partial class PostgresEventStore
     /// <inheritdoc />
     public Task<IReadOnlyList<StreamMetadata>> GetStreamsByTagAsync(Tag tag, CancellationToken cancellationToken = default)
         => QueryStreamsAsync(
-            "s.status = 'Active' AND EXISTS (SELECT 1 FROM " + _names.StreamTags + " t WHERE t.stream_key = s.stream_key AND t.tag = @tag)",
+            "s.status = 'Active' AND EXISTS (SELECT 1 FROM " + _names.TagRegistry + " g JOIN " + _names.StreamTags
+                + " t ON t.tag_id = g.tag_id WHERE g.tag = @tag AND g.tenant_key = s.tenant_key AND t.stream_key = s.stream_key)",
             command => command.Parameters.Add(new NpgsqlParameter("tag", EventLogBuffers.RequireTag(tag).ToString())),
             one: false,
             cancellationToken);
@@ -485,7 +509,7 @@ public sealed partial class PostgresEventStore
         if (toCommitTimestamp.HasValue)
             command.Parameters.Add(new NpgsqlParameter("ts", NpgsqlDbType.TimestampTz) { Value = toCommitTimestamp.Value });
         await PrepareReadCommandAsync(command, cancellationToken).ConfigureAwait(false);
-        var rows = await ReadRowsAsync(command, cancellationToken).ConfigureAwait(false);
+        var (rows, _) = await ReadRowsAsync(command, guardOrdinal: null, cancellationToken).ConfigureAwait(false);
         return await MaterializeAsync(rows, cancellationToken).ConfigureAwait(false);
     }
 
@@ -510,18 +534,40 @@ public sealed partial class PostgresEventStore
         var head = (await _horizon.ResolveAsync(connection, cancellationToken).ConfigureAwait(false)).Head;
         var to = Cap(toSequencePosition, head);
         var typesResolved = await EnsureQueryTypesResolvedAsync(query, cancellationToken).ConfigureAwait(false);
-        var built = PostgresQuerySql.Build(
-            _names, query, _eventTypes.FindId, tenantKey, fromSequencePosition, to, toCommitTimestamp, limit, PostgresQuerySql.Mode.Events);
-        if (built.ShortCircuited)
-            return new QueryRead([], typesResolved);
+        for (var attempt = 0; ; attempt++)
+        {
+            var tagIds = await ResolveQueryTagIdsAsync(connection, query, tenantKey, refresh: attempt > 0, cancellationToken).ConfigureAwait(false);
+            var built = PostgresQuerySql.Build(
+                _names, query, _eventTypes.FindId, tagIds.Find, tenantKey, fromSequencePosition, to, toCommitTimestamp, limit, PostgresQuerySql.Mode.Events, tagIds.Guard);
+            if (built.ShortCircuited)
+                return new QueryRead([], typesResolved);
 
-        var command = new NpgsqlCommand(built.Sql, connection);
+            var command = new NpgsqlCommand(built.Sql, connection);
+            await using var commandDisposal = command.ConfigureAwait(false);
+            foreach (var parameter in built.Parameters)
+                command.Parameters.Add(parameter);
+            await PrepareReadCommandAsync(command, cancellationToken).ConfigureAwait(false);
+            var (rows, registryRows) = await ReadRowsAsync(command, built.GuardOrdinal, cancellationToken).ConfigureAwait(false);
+            if (tagIds.Guard is { } guard && attempt < MaxTagGuardAttempts - 1)
+            {
+                // An empty page carries no count, so count in a second statement. Texts only
+                // gain registry rows, so a later count that matches also matched the read.
+                registryRows ??= await CountTagRegistryRowsAsync(connection, guard.Tags, cancellationToken).ConfigureAwait(false);
+                if (registryRows != guard.Expected)
+                    continue;
+            }
+
+            return new QueryRead(await MaterializeAsync(rows, cancellationToken).ConfigureAwait(false), typesResolved);
+        }
+    }
+
+    private async Task<long> CountTagRegistryRowsAsync(NpgsqlConnection connection, string[] tags, CancellationToken cancellationToken)
+    {
+        var command = new NpgsqlCommand(PostgresQuerySql.TagGuardCount(_names), connection);
         await using var commandDisposal = command.ConfigureAwait(false);
-        foreach (var parameter in built.Parameters)
-            command.Parameters.Add(parameter);
-        await PrepareReadCommandAsync(command, cancellationToken).ConfigureAwait(false);
-        var rows = await ReadRowsAsync(command, cancellationToken).ConfigureAwait(false);
-        return new QueryRead(await MaterializeAsync(rows, cancellationToken).ConfigureAwait(false), typesResolved);
+        command.Parameters.Add(new NpgsqlParameter("guard_tags", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = tags });
+        var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        return Convert.ToInt64(result, System.Globalization.CultureInfo.InvariantCulture);
     }
 
     /// <summary>
@@ -540,9 +586,14 @@ public sealed partial class PostgresEventStore
     private static long? Cap(long? requested, long head)
         => requested is null ? head : Math.Min(requested.Value, head);
 
-    private async Task<List<EventRow>> ReadRowsAsync(NpgsqlCommand command, CancellationToken cancellationToken)
+    /// <summary>
+    /// Reads event rows. When <paramref name="guardOrdinal"/> is set, also returns that
+    /// column of the first row: the registry row count of a read across tenants.
+    /// </summary>
+    private async Task<(List<EventRow> Rows, long? RegistryRows)> ReadRowsAsync(NpgsqlCommand command, int? guardOrdinal, CancellationToken cancellationToken)
     {
         var rows = new List<EventRow>();
+        long? registryRows = null;
         var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         await using var readerDisposal = reader.ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -563,9 +614,11 @@ public sealed partial class PostgresEventStore
                 metadata,
                 reader.GetFieldValue<DateTime>(9),
                 reader.GetInt32(10)));
+            if (guardOrdinal is { } ordinal && registryRows is null)
+                registryRows = reader.GetInt64(ordinal);
         }
 
-        return rows;
+        return (rows, registryRows);
     }
 
     private async Task<IReadOnlyList<RecordedEvent>> MaterializeAsync(IReadOnlyList<EventRow> rows, CancellationToken cancellationToken)
@@ -610,7 +663,7 @@ public sealed partial class PostgresEventStore
     }
 
     private string StreamTagsArraySql()
-        => $"(SELECT coalesce(array_agg(t.tag::text ORDER BY t.tag), ARRAY[]::text[]) FROM {_names.StreamTags} AS t WHERE t.stream_key = s.stream_key)";
+        => $"(SELECT coalesce(array_agg(g.tag::text ORDER BY g.tag), ARRAY[]::text[]) FROM {_names.StreamTags} AS t JOIN {_names.TagRegistry} AS g ON g.tag_id = t.tag_id WHERE t.stream_key = s.stream_key)";
 
     private string StreamSelectList()
         => $"s.stream_id, s.aggregate_type, s.aggregate_id, s.current_version, s.last_global_position, s.created_at, s.last_event_at, s.event_count, {StreamTagsArraySql()}, s.status";
@@ -738,9 +791,11 @@ public sealed partial class PostgresEventStore
 
         if (tag is not null)
         {
-            sql.Append(" FROM ").Append(_names.StreamTags).Append(" AS t JOIN ").Append(_names.Streams)
+            // Every tenant's id for the tag text, then its streams, in stream id order.
+            sql.Append(" FROM ").Append(_names.TagRegistry).Append(" AS g JOIN ").Append(_names.StreamTags)
+                .Append(" AS t ON t.tag_id = g.tag_id JOIN ").Append(_names.Streams)
                 .Append(" AS s ON s.stream_key = t.stream_key AND s.status = 'Active'");
-            sql.Append(" WHERE t.tag = @tag");
+            sql.Append(" WHERE g.tag = @tag");
             parameters.Add(new NpgsqlParameter("tag", tag));
             if (prefix is not null)
             {
@@ -756,7 +811,7 @@ public sealed partial class PostgresEventStore
 
             if (tenantKey is not null)
             {
-                sql.Append(" AND s.tenant_key = @tenant");
+                sql.Append(" AND g.tenant_key = @tenant AND s.tenant_key = @tenant");
                 parameters.Add(new NpgsqlParameter("tenant", NpgsqlDbType.Integer) { Value = tenantKey.Value });
             }
 
@@ -873,6 +928,116 @@ public sealed partial class PostgresEventStore
         byte[] Metadata,
         DateTime RecordedAt,
         int TenantKey);
+
+    /// <summary>
+    /// Tag ids for a read. A tenant read uses one cached id per tag and looks up only the
+    /// tags it has not seen. A read across tenants uses every tenant's ids for each text,
+    /// cached by text, and carries a guard: the number of registry rows those ids came
+    /// from, which the read compares in the same statement. With
+    /// <paramref name="refresh"/> every text of a read across tenants is looked up again.
+    /// </summary>
+    private async Task<QueryTagIds> ResolveQueryTagIdsAsync(
+        NpgsqlConnection connection,
+        Query query,
+        int? tenantKey,
+        bool refresh,
+        CancellationToken cancellationToken)
+    {
+        var wanted = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in query.Items)
+        {
+            if (item.Tags is not { Count: > 0 } tags)
+                continue;
+            foreach (var tag in tags)
+                wanted.Add(tag.ToString());
+        }
+
+        var found = new Dictionary<string, IReadOnlyList<PostgresTagIntersect.TagIdEntry>>(StringComparer.Ordinal);
+        if (wanted.Count == 0)
+            return new QueryTagIds(found, null);
+
+        var missing = new List<string>();
+        if (tenantKey is { } key)
+        {
+            foreach (var tag in wanted)
+            {
+                if (_tagIds.FindId(key, tag) is { } id)
+                    found[tag] = [new(key, id)];
+                else
+                    missing.Add(tag);
+            }
+
+            if (missing.Count == 0)
+                return new QueryTagIds(found, null);
+        }
+        else
+        {
+            foreach (var tag in wanted)
+            {
+                if (!refresh && _tagTextIds.Find(tag) is { } cached)
+                    found[tag] = cached;
+                else
+                    missing.Add(tag);
+            }
+        }
+
+        if (missing.Count > 0)
+        {
+            var sql = tenantKey is null
+                ? $"SELECT g.tag, g.tag_id, g.tenant_key FROM {_names.TagRegistry} AS g WHERE g.tag = ANY(@tags)"
+                : $"SELECT g.tag, g.tag_id, g.tenant_key FROM {_names.TagRegistry} AS g WHERE g.tag = ANY(@tags) AND g.tenant_key = @tenant";
+            var command = new NpgsqlCommand(sql, connection);
+            await using var commandDisposal = command.ConfigureAwait(false);
+            command.Parameters.Add(new NpgsqlParameter("tags", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = missing.ToArray() });
+            if (tenantKey is { } tenant)
+                command.Parameters.Add(new NpgsqlParameter("tenant", NpgsqlDbType.Integer) { Value = tenant });
+            var looked = new Dictionary<string, List<PostgresTagIntersect.TagIdEntry>>(StringComparer.Ordinal);
+            var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            await using (reader.ConfigureAwait(false))
+            {
+                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    var tag = reader.GetString(0);
+                    var id = reader.GetInt64(1);
+                    var owner = reader.GetInt32(2);
+                    _tagIds.Add(owner, tag, id);
+                    if (!looked.TryGetValue(tag, out var ids))
+                        looked[tag] = ids = [];
+                    ids.Add(new(owner, id));
+                }
+            }
+
+            foreach (var (tag, ids) in looked)
+            {
+                found[tag] = ids;
+                if (tenantKey is null)
+                    _tagTextIds.Set(tag, ids);
+            }
+        }
+
+        if (tenantKey is not null)
+            return new QueryTagIds(found, null);
+
+        // Every text of the read is counted, including texts with no id yet, so a text
+        // another tenant registers before the read statement is seen.
+        var guardTags = wanted.ToArray();
+        long expected = 0;
+        foreach (var tag in guardTags)
+            expected += found.TryGetValue(tag, out var ids) ? ids.Count : 0;
+        return new QueryTagIds(found, new PostgresQuerySql.TagGuard(guardTags, expected));
+    }
+
+    /// <summary>
+    /// Tag ids resolved for one read. A tag with no entry has no id. <see cref="Guard"/>
+    /// is set on a read across tenants.
+    /// </summary>
+    private sealed class QueryTagIds(Dictionary<string, IReadOnlyList<PostgresTagIntersect.TagIdEntry>> ids, PostgresQuerySql.TagGuard? guard)
+    {
+        public PostgresQuerySql.TagGuard? Guard => guard;
+
+        public IReadOnlyList<PostgresTagIntersect.TagIdEntry> Find(string tag)
+            => ids.TryGetValue(tag, out var found) ? found : [];
+    }
 
     private async Task<int?> TryResolveQueryTenantKeyAsync(string? tenantId, CancellationToken cancellationToken)
     {

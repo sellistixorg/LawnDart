@@ -3,7 +3,7 @@
 The events table and the event tags table are split into ranges of global
 position. The layout is chosen when the schema is created. Streams, stream
 tags, snapshots, the outbox, the inbox, projection views, checkpoints, and
-the runner lease table, and the tenants table, are plain tables. Event, stream, tag, and snapshot rows store a whole-number `tenant_key`. The `tenants` table holds the tenant text. Key 0 is the reserved `default` tenant.
+the runner lease table, the tenants table, and the tags table are plain tables. Event, stream, and snapshot rows store a whole-number `tenant_key`. The `tenants` table holds the tenant text. Key 0 is the reserved `default` tenant. The `tags` table holds each tag text once per tenant with a whole-number `tag_id`, and event and stream tag rows store that id.
 
 These tables run on Postgres 15 or newer. The `C` collation compares raw bytes, so stream ids
 and tags match exactly, including case. See
@@ -129,9 +129,23 @@ GRANT EXECUTE ON FUNCTION lawndart.append_to_stream TO app;
 - Event type reads use `(event_type_id, global_position)`.
 - With `Tenancy.Shared`, reads for one tenant use `(tenant_key, global_position)`.
 - A small block range index on `recorded_at` serves time limits.
-- The primary key on `event_tags` is `(tag, global_position, tenant_key)` and
-  also carries the event type, so a tag and type read does not need to visit
-  `events`.
+- The primary key on `event_tags` is `(tag_id, global_position)` and also
+  carries the event type, so a tag and type read does not need to visit
+  `events`. The tag id already names the tenant, so `event_tags` has no
+  tenant column.
+- `ix_event_tags_type` on `(tag_id, event_type_id, global_position)` serves a
+  tag and type read, so a rare event type does not walk every row of a common
+  tag.
+- A read with a few tags in one item joins one `event_tags` lookup per tag
+  on the global position. An item with many tags reads all of their rows in
+  one pass and keeps the positions that have every tag.
+- A tag id belongs to one tenant. A read across tenants matches each tag on
+  any tenant's id for that text, in one statement. An event's tag rows hold
+  the ids of its own tenant, so an event matches only when it carries every
+  tag of the item. The store keeps every tenant's ids for a tag text in memory
+  for these reads. The same statement counts the `tags` rows for its texts,
+  and when a tenant has added one since, the store looks the texts up again
+  and reads again.
 - Tag tables are created with `parallel_workers = 0`. A tag read returns one
   page of results, and a parallel plan costs more to start than the read
   itself.

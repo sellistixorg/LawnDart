@@ -58,6 +58,14 @@ internal static class PostgresSchema
             INSERT INTO {names.Tenants} (tenant_key, tenant_id)
             VALUES (0, '{TenantKey.DefaultTenant}')
             ON CONFLICT (tenant_key) DO NOTHING
+            """,
+            $"""
+            CREATE TABLE IF NOT EXISTS {names.TagRegistry} (
+                tag_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                tenant_key int NOT NULL,
+                tag {names.ExactText} NOT NULL CHECK (tag <> ''),
+                UNIQUE (tag, tenant_key)
+            )
             """
         };
 
@@ -65,9 +73,12 @@ internal static class PostgresSchema
         sql.Add(CreateEventTable(names.Events, EventsColumns(names), "PRIMARY KEY (global_position)", ranges));
         sql.Add(EnableLz4(names));
         sql.Add(EventIndexes(names, options));
-        sql.Add(CreateEventTable(names.Tags, TagsColumns(names), "PRIMARY KEY (tag, global_position, tenant_key) INCLUDE (event_type_id)", ranges, TagStorage));
+        sql.Add(CreateEventTable(names.EventTags, EventTagsColumns, "PRIMARY KEY (tag_id, global_position) INCLUDE (event_type_id)", ranges, TagStorage));
+        // A tag and event name read seeks the name inside the tag, so a rare name does
+        // not walk every position of a common tag.
+        sql.Add($"CREATE INDEX IF NOT EXISTS ix_event_tags_type ON {names.EventTags} (tag_id, event_type_id, global_position)");
         sql.Add($"CREATE TABLE IF NOT EXISTS {names.Streams} ({StreamsColumns(names)}, {StreamsKeys()}) WITH (fillfactor = 80)");
-        sql.Add($"CREATE TABLE IF NOT EXISTS {names.StreamTags} ({StreamTagsColumns(names)}, {StreamTagsKeys()})");
+        sql.Add($"CREATE TABLE IF NOT EXISTS {names.StreamTags} ({StreamTagsColumns}, {StreamTagsKeys})");
         sql.Add(EnsurePartitionsFunction(names, options));
         if (ranges)
             sql.Add($"SELECT {names.EnsurePartitions}((SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM {names.Sequence}), {RangesAhead})");
@@ -138,19 +149,23 @@ internal static class PostgresSchema
 
     private static string StreamsKeys() => "UNIQUE (tenant_key, stream_id)";
 
-    private static string StreamTagsColumns(PostgresNames names) => $"""
-        tenant_key int NOT NULL,
-        tag {names.ExactText} NOT NULL CHECK (tag <> ''),
+    /// <summary>One row per tag of a stream. Written by <c>append_to_stream</c> only.</summary>
+    private const string StreamTagsColumns = """
+        tag_id bigint NOT NULL,
         stream_key bigint NOT NULL
         """;
 
-    private static string StreamTagsKeys() => "PRIMARY KEY (tenant_key, tag, stream_key)";
+    private const string StreamTagsKeys = "PRIMARY KEY (tag_id, stream_key)";
 
-    private static string TagsColumns(PostgresNames names) => $"""
+    /// <summary>
+    /// One row per event tag. The tag id names the tag text and the tenant, so the
+    /// table has no tenant column. The event name is stored beside each tag, so a tag
+    /// and name read stays in the tag index.
+    /// </summary>
+    private const string EventTagsColumns = """
+        tag_id bigint NOT NULL,
         global_position bigint NOT NULL,
-        event_type_id int NOT NULL,
-        tag {names.ExactText} NOT NULL,
-        tenant_key int NOT NULL
+        event_type_id int NOT NULL
         """;
 
     /// <summary>
@@ -242,9 +257,9 @@ internal static class PostgresSchema
         var size = options.PartitionSize.ToString(CultureInfo.InvariantCulture);
         var schema = Literal(names.Schema);
         var eventsTable = Literal(names.EventsTable);
-        var tagsTable = Literal(names.TagsTable);
+        var tagsTable = Literal(names.EventTagsTable);
         var events = Literal(names.Events);
-        var tags = Literal(names.Tags);
+        var tags = Literal(names.EventTags);
         var lockKey = Literal(names.Schema + ":partitions");
         var storage = Literal(InsertOnlyStorage);
         var tagStorage = Literal(TagStorage);
@@ -368,8 +383,7 @@ internal static class PostgresSchema
     internal static string StreamIndexes(PostgresNames names) => $"""
         CREATE INDEX IF NOT EXISTS ix_streams_aggregate_type ON {names.Streams} (aggregate_type, stream_id);
         CREATE INDEX IF NOT EXISTS ix_streams_stream_id ON {names.Streams} (stream_id);
-        CREATE INDEX IF NOT EXISTS ix_stream_tags_tag_stream ON {names.StreamTags} (tag, stream_key);
-        CREATE INDEX IF NOT EXISTS ix_stream_tags_stream ON {names.StreamTags} (stream_key, tag);
+        CREATE INDEX IF NOT EXISTS ix_stream_tags_stream ON {names.StreamTags} (stream_key, tag_id);
         """;
 
     /// <summary>

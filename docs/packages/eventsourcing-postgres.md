@@ -113,10 +113,30 @@ include rows whose status is `Active`.
 Each stream has a whole-number `stream_key`. The unique key on `streams` is
 `(tenant_key, stream_id)`. The aggregate type index is
 `(aggregate_type, stream_id)`. Stream tags for the page live in
-`stream_tags` (`tenant_key`, `tag`, `stream_key`). The primary key is those
-three columns. `append_to_stream` writes those rows. There is no trigger on
+`stream_tags` (`tag_id`, `stream_key`). The primary key is those two
+columns, and `ix_stream_tags_stream` on (`stream_key`, `tag_id`) serves a
+stream's own tags. `append_to_stream` writes those rows. There is no trigger on
 `streams` and no `tags` column on that table. `GetStreamsUpdatedAfterAsync`
 reads from events by position.
+
+Each tag text is stored once per tenant in `tags` (`tag_id`, `tenant_key`,
+`tag`), with a unique key on (`tag`, `tenant_key`). The same tag in two
+tenants has two ids. `event_tags` stores (`tag_id`, `global_position`,
+`event_type_id`), with the primary key (`tag_id`, `global_position`) and the
+event type as an included column. `ix_event_tags_type` on (`tag_id`,
+`event_type_id`, `global_position`) serves tag and type reads. `events.tags` still holds the tag text,
+so reads return the tags as written. A tag read or a condition looks up the
+tag ids first. A tag with no id has no events, so a query whose items all
+name such a tag returns nothing without reading `event_tags`. The store keeps
+up to 100,000 tag ids in memory, dropping the oldest first. It adds an id
+only after a read finds it or an append that wrote it commits. An id passed
+to `append_to_stream` is checked against `tags`: the row must exist, belong
+to the same tenant, and hold the same text. An id that fails the check is
+looked up again by text. A read across tenants also keeps every tenant's ids
+for a tag text, up to 10,000 texts. Each such read counts the `tags` rows for
+its texts in the same statement. When the count is higher than the ids it
+used, because another tenant added the tag since, it looks the texts up and
+reads again.
 
 Event ids are not unique. The same event id on two streams is two rows. The
 expected version on a stream append and the condition on a dynamic consistency
@@ -141,7 +161,8 @@ is bytes. See [Snapshots](#snapshots) and [Outbox](#outbox).
 
 ## Append
 
-One function call writes the stream row, the events, and the tags. The
+One function call writes the stream row, the events, and the tags. A tag
+the tenant has not used before is added to `tags` in the same call. The
 version check runs before any sequence number is taken. A new stream's first
 event is version 1. A dynamic consistency boundary stream starts at version
 0. Pass `expectedVersion: -1` to require a new stream. After a result row from

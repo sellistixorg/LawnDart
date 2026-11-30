@@ -13,10 +13,17 @@ public sealed partial class PostgresEventStore
 {
     /// <summary>
     /// Rows written by one append call. <paramref name="TenantKey"/> is the key the
-    /// function used for <paramref name="TenantId"/>. It goes into the tenant cache
-    /// only after the append is known to be committed.
+    /// function used for <paramref name="TenantId"/>, and <paramref name="TagIds"/> holds
+    /// the id the function used for each entry of <paramref name="TagValues"/>. They go
+    /// into the caches only after the append is known to be committed.
     /// </summary>
-    private readonly record struct AppendWrite(IReadOnlyList<long> Positions, long LastVersion, int? TenantKey, string TenantId);
+    private readonly record struct AppendWrite(
+        IReadOnlyList<long> Positions,
+        long LastVersion,
+        int? TenantKey,
+        string TenantId,
+        IReadOnlyList<string> TagValues,
+        long?[]? TagIds);
 
     private readonly record struct Stamp(int Format, bool Partitioning, long? PartitionSize);
 
@@ -256,6 +263,16 @@ public sealed partial class PostgresEventStore
 
         BuildLocks(envelopes, condition, out var lockTags, out var lockModes, out var lockStore);
         BuildCondition(condition, out var check, out var all, out var after, out var itemCount, out var typeItems, out var typeCond, out var tagItems, out var tagCond, out var itemsWithTypes, out var itemsWithTags);
+
+        // Ids this process already knows. A null entry means the function looks the
+        // tag up by text. The function checks every id it is given against the
+        // registry, so a stale id is never used.
+        var tenantKey = _tenants.FindKey(tenant);
+        var tagValueArray = tagValues.ToArray();
+        var streamTagArray = streamTags.ToArray();
+        var tagIds = KnownTagIds(tenantKey, tagValueArray);
+        var streamTagIds = KnownTagIds(tenantKey, streamTagArray);
+        var tagCondIds = KnownTagIds(conditionTenant is null ? null : _tenants.FindKey(conditionTenant), tagCond);
         // The stored function returns one row per event, in batch order. The outbox
         // insert stays in this statement and joins those rows by batch position, so
         // only envelopes that carry Outbound get a row. The function body and the
@@ -309,10 +326,10 @@ public sealed partial class PostgresEventStore
             {_names.Append}(
                 @stream_id, @tenant_id, @tenant_key, @expected, @is_dcb, @aggregate_type, @aggregate_id,
                 @event_ids, @type_ids, @schema_versions, @codec_ids, @data, @bdata, @metadata,
-                @tag_ords, @tag_values, @stream_tags, @partition_hash, @recorded_at, @notify, @notify_channel,
+                @tag_ords, @tag_values, @tag_ids, @stream_tags, @stream_tag_ids, @partition_hash, @recorded_at, @notify, @notify_channel,
                 @lock_tags, @lock_modes, @lock_store, @store_lock_key,
                 @check_condition, @condition_all, @condition_tenant, @condition_after, @item_count,
-                @type_items, @type_ids_cond, @tag_items, @tag_values_cond, @items_with_types, @items_with_tags, @partition_limit)
+                @type_items, @type_ids_cond, @tag_items, @tag_values_cond, @tag_ids_cond, @items_with_types, @items_with_tags, @partition_limit)
             """;
         // One statement. MATERIALIZED runs the original function once. The outbox
         // insert is in that same statement, so a rollback removes both. An older
@@ -320,8 +337,8 @@ public sealed partial class PostgresEventStore
         var sql = writeOutbox
             ? $"""
             WITH r AS MATERIALIZED (
-                SELECT src.global_position, src.version, src.assigned_tenant_key, src.ord
-                FROM {call} WITH ORDINALITY AS src(global_position, version, assigned_tenant_key, ord)
+                SELECT src.global_position, src.version, src.assigned_tenant_key, src.assigned_tag_ids, src.ord
+                FROM {call} WITH ORDINALITY AS src(global_position, version, assigned_tenant_key, assigned_tag_ids, ord)
             ),
             written AS (
                 INSERT INTO {_names.Outbox} (
@@ -346,20 +363,20 @@ public sealed partial class PostgresEventStore
                     ON u.ord = r.ord
                 RETURNING sequence_position
             )
-            SELECT r.global_position, r.version, r.assigned_tenant_key
+            SELECT r.global_position, r.version, r.assigned_tenant_key, r.assigned_tag_ids
             FROM r
             WHERE (SELECT count(*) FROM written) >= 0
             ORDER BY r.ord
             """
             : $"""
-            SELECT global_position, version, assigned_tenant_key
+            SELECT global_position, version, assigned_tenant_key, assigned_tag_ids
             FROM {call}
             """;
         var command = new NpgsqlCommand(sql, connection, transaction);
         await using var commandDisposal = command.ConfigureAwait(false);
         command.Parameters.Add(new NpgsqlParameter("stream_id", streamId));
         command.Parameters.Add(new NpgsqlParameter("tenant_id", tenant));
-        command.Parameters.Add(new NpgsqlParameter("tenant_key", NpgsqlDbType.Integer) { Value = (object?)_tenants.FindKey(tenant) ?? DBNull.Value });
+        command.Parameters.Add(new NpgsqlParameter("tenant_key", NpgsqlDbType.Integer) { Value = (object?)tenantKey ?? DBNull.Value });
         command.Parameters.Add(new NpgsqlParameter("expected", NpgsqlDbType.Bigint) { Value = (object?)expectedVersion ?? DBNull.Value });
         command.Parameters.Add(new NpgsqlParameter("is_dcb", isDcb));
         command.Parameters.Add(new NpgsqlParameter("aggregate_type", StreamIdText.AggregateType(streamId)));
@@ -373,8 +390,10 @@ public sealed partial class PostgresEventStore
         command.Parameters.Add(new NpgsqlParameter("bdata", NpgsqlDbType.Array | NpgsqlDbType.Bytea) { Value = binaries });
         command.Parameters.Add(new NpgsqlParameter("metadata", NpgsqlDbType.Array | NpgsqlDbType.Jsonb) { Value = metadata });
         command.Parameters.Add(new NpgsqlParameter("tag_ords", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = tagOrds.ToArray() });
-        command.Parameters.Add(new NpgsqlParameter("tag_values", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = tagValues.ToArray() });
-        command.Parameters.Add(new NpgsqlParameter("stream_tags", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = streamTags.ToArray() });
+        command.Parameters.Add(new NpgsqlParameter("tag_values", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = tagValueArray });
+        command.Parameters.Add(new NpgsqlParameter("tag_ids", NpgsqlDbType.Array | NpgsqlDbType.Bigint) { Value = tagIds });
+        command.Parameters.Add(new NpgsqlParameter("stream_tags", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = streamTagArray });
+        command.Parameters.Add(new NpgsqlParameter("stream_tag_ids", NpgsqlDbType.Array | NpgsqlDbType.Bigint) { Value = streamTagIds });
         command.Parameters.Add(new NpgsqlParameter("partition_hash", PartitionHashUtility.GetDeterministicHashCode(streamId)));
         command.Parameters.Add(new NpgsqlParameter("recorded_at", NpgsqlDbType.TimestampTz) { Value = stamp.Fix() });
         command.Parameters.Add(new NpgsqlParameter("notify", _options.NotifyOnAppend));
@@ -392,6 +411,7 @@ public sealed partial class PostgresEventStore
         command.Parameters.Add(new NpgsqlParameter("type_ids_cond", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = typeCond });
         command.Parameters.Add(new NpgsqlParameter("tag_items", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = tagItems });
         command.Parameters.Add(new NpgsqlParameter("tag_values_cond", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = tagCond });
+        command.Parameters.Add(new NpgsqlParameter("tag_ids_cond", NpgsqlDbType.Array | NpgsqlDbType.Bigint) { Value = tagCondIds });
         command.Parameters.Add(new NpgsqlParameter("items_with_types", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = itemsWithTypes });
         command.Parameters.Add(new NpgsqlParameter("items_with_tags", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = itemsWithTags });
         command.Parameters.Add(new NpgsqlParameter("partition_limit", NpgsqlDbType.Bigint) { Value = PartitionLimitParameter() });
@@ -420,7 +440,8 @@ public sealed partial class PostgresEventStore
             {
                 var positions = new List<long>(envelopes.Count);
                 long lastVersion = -1;
-                int? tenantKey = null;
+                int? assignedTenantKey = null;
+                long?[]? assignedTagIds = null;
                 if (AfterAppendStatement is { } afterStatement)
                     await afterStatement(cancellationToken).ConfigureAwait(false);
                 while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -428,11 +449,16 @@ public sealed partial class PostgresEventStore
                     rowsRead++;
                     positions.Add(reader.GetInt64(0));
                     lastVersion = reader.GetInt64(1);
-                    if (rowsRead == 1 && !reader.IsDBNull(2))
-                        tenantKey = reader.GetInt32(2);
+                    if (rowsRead == 1)
+                    {
+                        if (!reader.IsDBNull(2))
+                            assignedTenantKey = reader.GetInt32(2);
+                        if (!reader.IsDBNull(3))
+                            assignedTagIds = reader.GetFieldValue<long?[]>(3);
+                    }
                 }
 
-                return new AppendWrite(positions, lastVersion, tenantKey, tenant);
+                return new AppendWrite(positions, lastVersion, assignedTenantKey, tenant, tagValueArray, assignedTagIds);
             }
             catch (OperationCanceledException ex)
             {
@@ -704,9 +730,10 @@ public sealed partial class PostgresEventStore
             if (item.Tags is { Count: > 0 })
             {
                 withTags.Add(number);
+                var itemTags = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var tag in item.Tags)
                 {
-                    if (tag.IsDefault)
+                    if (tag.IsDefault || !itemTags.Add(tag.ToString()))
                         continue;
                     tagsI.Add(number);
                     tagsV.Add(tag.ToString());
@@ -1112,14 +1139,38 @@ public sealed partial class PostgresEventStore
     }
 
     /// <summary>
-    /// Records the tenant key an append used, after that append is committed.
-    /// A rolled-back append never reaches this, so the cache never holds a key
-    /// whose tenants row was rolled back.
+    /// Records the tenant key and tag ids an append used, after that append is
+    /// committed. A rolled-back append never reaches this, so the caches never hold
+    /// a key or id whose row was rolled back.
     /// </summary>
-    private void RememberCommittedTenantKey(AppendWrite written)
+    private void RememberCommittedKeys(AppendWrite written)
     {
-        if (written.TenantKey is { } key)
-            _tenants.Add(key, written.TenantId);
+        if (written.TenantKey is not { } key)
+            return;
+        _tenants.Add(key, written.TenantId);
+        if (written.TagIds is not { } ids)
+            return;
+        var count = Math.Min(ids.Length, written.TagValues.Count);
+        for (var i = 0; i < count; i++)
+        {
+            if (ids[i] is { } id)
+                _tagIds.Add(key, written.TagValues[i], id);
+        }
+    }
+
+    /// <summary>
+    /// Cached tag ids for <paramref name="tags"/> in tenant <paramref name="tenantKey"/>,
+    /// with null for each tag this process has not seen, or all nulls when the tenant
+    /// key is not known.
+    /// </summary>
+    private long?[] KnownTagIds(int? tenantKey, string[] tags)
+    {
+        var ids = new long?[tags.Length];
+        if (tenantKey is not { } key)
+            return ids;
+        for (var i = 0; i < tags.Length; i++)
+            ids[i] = _tagIds.FindId(key, tags[i]);
+        return ids;
     }
 
     /// <summary>Returns the cached key, reloading the table once on a miss.</summary>
