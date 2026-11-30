@@ -10,17 +10,25 @@ internal static class PostgresAppendSql
     internal const string BodyMarkerPrefix = "LawnDart:append_to_stream:";
 
     /// <summary>Marker version written into <c>append_to_stream</c>. A later number is a different body.</summary>
-    internal const int BodyMarkerVersion = 6;
+    internal const int BodyMarkerVersion = 7;
 
     /// <summary>Text written into <c>append_to_stream</c> so a later read can tell this body from an older one.</summary>
-    internal const string BodyMarker = BodyMarkerPrefix + "6";
+    internal const string BodyMarker = BodyMarkerPrefix + "7";
 
     internal static string ExpectedProsrc(PostgresNames names, PostgresEventStoreOptions options)
         => PostgresSchemaProbe.DollarBody(CreateFunction(names, options), "$fn$");
 
+    /// <summary>
+    /// <c>CREATE FUNCTION</c> text for <c>append_to_stream</c>: 40 arguments, one result
+    /// row per event with <c>global_position</c>, <c>version</c>,
+    /// <c>assigned_tenant_key</c>, and <c>assigned_tag_ids</c>. The tag ids are set on the
+    /// first row only, one per entry of <c>p_tag_values</c>, in the same order.
+    /// </summary>
     internal static string CreateFunction(PostgresNames names, PostgresEventStoreOptions options)
     {
         _ = options;
+        var eventTagsText = names.EventTags.Replace("'", "''", StringComparison.Ordinal);
+        var countShapeMinTags = PostgresTagIntersect.CountShapeMinTags.ToString(System.Globalization.CultureInfo.InvariantCulture);
         return $"""
             CREATE OR REPLACE FUNCTION {names.Append}(
                 p_stream_id text,
@@ -39,7 +47,9 @@ internal static class PostgresAppendSql
                 p_metadata jsonb[],
                 p_tag_ords int[],
                 p_tag_values text[],
+                p_tag_ids bigint[],
                 p_stream_tags text[],
+                p_stream_tag_ids bigint[],
                 p_partition_hash int,
                 p_recorded_at timestamptz,
                 p_notify boolean,
@@ -57,10 +67,11 @@ internal static class PostgresAppendSql
                 p_type_ids_cond int[],
                 p_tag_items int[],
                 p_tag_values_cond text[],
+                p_tag_ids_cond bigint[],
                 p_items_with_types int[],
                 p_items_with_tags int[],
                 p_partition_limit bigint
-            ) RETURNS TABLE (global_position bigint, version bigint, assigned_tenant_key int)
+            ) RETURNS TABLE (global_position bigint, version bigint, assigned_tenant_key int, assigned_tag_ids bigint[])
             LANGUAGE plpgsql
             SET search_path = pg_catalog
             AS $fn$
@@ -75,6 +86,22 @@ internal static class PostgresAppendSql
                 v_baseline bigint;
                 v_types int[];
                 v_tags text[];
+                v_given bigint[];
+                v_slot bigint[];
+                v_one bigint;
+                v_ids bigint[];
+                v_k int;
+                v_skip boolean;
+                v_hit boolean;
+                v_joins text;
+                v_first text;
+                v_stream_tag_ids bigint[];
+                v_missing text[];
+                v_tag text;
+                v_tid bigint;
+                v_ti int;
+                v_tj int;
+                v_tag_ids bigint[];
                 v_tenant_key int;
                 v_stream_key bigint;
                 v_condition_key int;
@@ -179,22 +206,78 @@ internal static class PostgresAppendSql
                                 v_tags := ARRAY(
                                     SELECT tg.tag FROM unnest(p_tag_items, p_tag_values_cond) WITH ORDINALITY AS tg(item, tag, n)
                                     WHERE tg.item = v_i ORDER BY tg.n);
-                                IF EXISTS (
-                                    SELECT 1 FROM {names.Tags} t0
-                                    WHERE t0.tag = v_tags[1]
-                                      AND t0.global_position > coalesce(p_condition_after, 0)
-                                      AND (v_condition_key IS NULL AND p_condition_tenant IS NULL OR t0.tenant_key = v_condition_key)
-                                      AND (v_types IS NULL OR t0.event_type_id = ANY(v_types))
-                                      AND NOT EXISTS (
-                                          SELECT 1
-                                          FROM unnest(v_tags[2:]) AS tg(tag)
-                                          WHERE NOT EXISTS (
-                                              SELECT 1 FROM {names.Tags} et
-                                              WHERE et.tag = tg.tag
-                                                AND et.global_position = t0.global_position
-                                                AND et.tenant_key = t0.tenant_key))
-                                ) THEN
-                                    RAISE EXCEPTION 'condition' USING ERRCODE = 'P0001', HINT = 'concurrency', DETAIL = coalesce(p_condition_after::text, '');
+                                v_given := ARRAY(
+                                    SELECT tg.id FROM unnest(p_tag_items, p_tag_ids_cond) WITH ORDINALITY AS tg(item, id, n)
+                                    WHERE tg.item = v_i ORDER BY tg.n);
+                                -- Each distinct tag is one slot. A tenant condition has one id
+                                -- per slot; a condition across tenants has every id the tag
+                                -- text has. Ids are read after the locks, so a tag that another
+                                -- writer committed before them is found even when the caller
+                                -- did not know its id. A passed id counts only when its row
+                                -- holds the same text and tenant. A tag with no id has no
+                                -- events, so the item cannot match.
+                                v_skip := false;
+                                v_ids := ARRAY[]::bigint[];
+                                v_joins := '';
+                                v_first := '';
+                                FOR v_k IN 1 .. coalesce(array_length(v_tags, 1), 0) LOOP
+                                    IF v_condition_key IS NOT NULL THEN
+                                        v_one := coalesce(
+                                            (SELECT g.tag_id FROM {names.TagRegistry} AS g
+                                             WHERE g.tag_id = v_given[v_k] AND g.tenant_key = v_condition_key AND g.tag = v_tags[v_k]),
+                                            (SELECT g.tag_id FROM {names.TagRegistry} AS g
+                                             WHERE g.tenant_key = v_condition_key AND g.tag = v_tags[v_k]));
+                                        v_slot := CASE WHEN v_one IS NULL THEN ARRAY[]::bigint[] ELSE ARRAY[v_one] END;
+                                    ELSIF p_condition_tenant IS NULL THEN
+                                        v_slot := ARRAY(
+                                            SELECT g.tag_id FROM {names.TagRegistry} AS g
+                                            WHERE g.tag = v_tags[v_k] ORDER BY g.tag_id);
+                                    ELSE
+                                        v_slot := ARRAY[]::bigint[];
+                                    END IF;
+                                    IF cardinality(v_slot) = 0 THEN
+                                        v_skip := true;
+                                        EXIT;
+                                    END IF;
+                                    v_ids := v_ids || v_slot;
+                                    IF v_k = 1 THEN
+                                        v_first := CASE WHEN cardinality(v_slot) = 1 THEN ' = ' || v_slot[1] ELSE ' = ANY(''' || v_slot::text || '''::bigint[])' END;
+                                    ELSE
+                                        v_joins := v_joins || ' JOIN {eventTagsText} t' || (v_k - 1) || ' ON t' || (v_k - 1)
+                                            || '.global_position = t0.global_position AND t' || (v_k - 1) || '.tag_id'
+                                            || CASE WHEN cardinality(v_slot) = 1 THEN ' = ' || v_slot[1] ELSE ' = ANY(''' || v_slot::text || '''::bigint[])' END;
+                                    END IF;
+                                END LOOP;
+
+                                IF NOT v_skip AND cardinality(v_ids) > 0 THEN
+                                    -- The same shapes as a tag read (PostgresTagIntersect). One
+                                    -- slot reads the tag index. A few slots join one copy of the
+                                    -- tag table per slot on position. Many slots count matches.
+                                    -- Each check stops at the first match.
+                                    v_k := array_length(v_tags, 1);
+                                    IF v_k = 1 THEN
+                                        v_hit := EXISTS (
+                                            SELECT 1 FROM {names.EventTags} t0
+                                            WHERE t0.tag_id = ANY(v_ids)
+                                              AND t0.global_position > coalesce(p_condition_after, 0)
+                                              AND (v_types IS NULL OR t0.event_type_id = ANY(v_types)));
+                                    ELSIF v_k >= {countShapeMinTags} THEN
+                                        v_hit := EXISTS (
+                                            SELECT 1 FROM {names.EventTags} t0
+                                            WHERE t0.tag_id = ANY(v_ids)
+                                              AND t0.global_position > coalesce(p_condition_after, 0)
+                                              AND (v_types IS NULL OR t0.event_type_id = ANY(v_types))
+                                            GROUP BY t0.global_position HAVING count(*) = v_k);
+                                    ELSE
+                                        EXECUTE 'SELECT EXISTS (SELECT 1 FROM {eventTagsText} t0' || v_joins
+                                            || ' WHERE t0.tag_id' || v_first || ' AND t0.global_position > $1'
+                                            || CASE WHEN v_types IS NULL THEN '' ELSE ' AND t0.event_type_id = ANY($2)' END || ')'
+                                            INTO v_hit
+                                            USING coalesce(p_condition_after, 0), v_types;
+                                    END IF;
+                                    IF v_hit THEN
+                                        RAISE EXCEPTION 'condition' USING ERRCODE = 'P0001', HINT = 'concurrency', DETAIL = coalesce(p_condition_after::text, '');
+                                    END IF;
                                 END IF;
                             ELSIF v_types IS NOT NULL THEN
                                 IF EXISTS (
@@ -363,21 +446,104 @@ internal static class PostgresAppendSql
                     p_event_ids, p_type_ids, p_schema_versions, p_codec_ids, p_data, p_bdata, p_metadata
                 ) WITH ORDINALITY AS u(event_id, type_id, schema_version, codec_id, data, bdata, metadata, ord);
 
+                -- Tag ids for every tag this append writes, in this tenant, one per entry of
+                -- p_tag_values and of p_stream_tags. Each tag is one index lookup. A passed id
+                -- counts only when its row holds the same text and tenant; any other tag is
+                -- looked up by text. A tag repeated in the arrays reuses the first lookup.
+                -- Tags still missing are inserted in text order, so two writers adding the
+                -- same new tags cannot deadlock, then read again, so a tag another writer
+                -- added meanwhile keeps that writer's id. A known tag draws no identity value.
+                v_tag_ids := ARRAY[]::bigint[];
+                v_stream_tag_ids := ARRAY[]::bigint[];
+                v_missing := ARRAY[]::text[];
+                FOR v_ti IN 1 .. coalesce(array_length(p_tag_values, 1), 0) LOOP
+                    v_tag := p_tag_values[v_ti];
+                    v_tid := NULL;
+                    IF length(v_tag) > 0 THEN
+                        v_tj := array_position(p_tag_values, v_tag);
+                        IF v_tj < v_ti THEN
+                            v_tid := v_tag_ids[v_tj];
+                        ELSE
+                            IF p_tag_ids[v_ti] IS NOT NULL THEN
+                                SELECT g.tag_id INTO v_tid FROM {names.TagRegistry} AS g
+                                WHERE g.tag_id = p_tag_ids[v_ti] AND g.tenant_key = v_tenant_key AND g.tag = v_tag;
+                            END IF;
+                            IF v_tid IS NULL THEN
+                                SELECT g.tag_id INTO v_tid FROM {names.TagRegistry} AS g
+                                WHERE g.tenant_key = v_tenant_key AND g.tag = v_tag;
+                            END IF;
+                            IF v_tid IS NULL THEN
+                                v_missing := v_missing || v_tag;
+                            END IF;
+                        END IF;
+                    END IF;
+                    v_tag_ids[v_ti] := v_tid;
+                END LOOP;
+                FOR v_ti IN 1 .. coalesce(array_length(p_stream_tags, 1), 0) LOOP
+                    v_tag := p_stream_tags[v_ti];
+                    v_tid := NULL;
+                    IF length(v_tag) > 0 THEN
+                        v_tj := array_position(p_tag_values, v_tag);
+                        IF v_tj IS NOT NULL THEN
+                            v_tid := v_tag_ids[v_tj];
+                        ELSE
+                            v_tj := array_position(p_stream_tags, v_tag);
+                            IF v_tj < v_ti THEN
+                                v_tid := v_stream_tag_ids[v_tj];
+                            ELSE
+                                IF p_stream_tag_ids[v_ti] IS NOT NULL THEN
+                                    SELECT g.tag_id INTO v_tid FROM {names.TagRegistry} AS g
+                                    WHERE g.tag_id = p_stream_tag_ids[v_ti] AND g.tenant_key = v_tenant_key AND g.tag = v_tag;
+                                END IF;
+                                IF v_tid IS NULL THEN
+                                    SELECT g.tag_id INTO v_tid FROM {names.TagRegistry} AS g
+                                    WHERE g.tenant_key = v_tenant_key AND g.tag = v_tag;
+                                END IF;
+                                IF v_tid IS NULL THEN
+                                    v_missing := v_missing || v_tag;
+                                END IF;
+                            END IF;
+                        END IF;
+                    END IF;
+                    v_stream_tag_ids[v_ti] := v_tid;
+                END LOOP;
+                IF cardinality(v_missing) > 0 THEN
+                    INSERT INTO {names.TagRegistry} (tenant_key, tag)
+                    SELECT DISTINCT v_tenant_key, m.tag
+                    FROM unnest(v_missing) AS m(tag)
+                    ORDER BY m.tag
+                    ON CONFLICT (tag, tenant_key) DO NOTHING;
+                    FOR v_ti IN 1 .. coalesce(array_length(p_tag_values, 1), 0) LOOP
+                        IF v_tag_ids[v_ti] IS NULL AND length(p_tag_values[v_ti]) > 0 THEN
+                            SELECT g.tag_id INTO v_tid FROM {names.TagRegistry} AS g
+                            WHERE g.tenant_key = v_tenant_key AND g.tag = p_tag_values[v_ti];
+                            v_tag_ids[v_ti] := v_tid;
+                        END IF;
+                    END LOOP;
+                    FOR v_ti IN 1 .. coalesce(array_length(p_stream_tags, 1), 0) LOOP
+                        IF v_stream_tag_ids[v_ti] IS NULL AND length(p_stream_tags[v_ti]) > 0 THEN
+                            SELECT g.tag_id INTO v_tid FROM {names.TagRegistry} AS g
+                            WHERE g.tenant_key = v_tenant_key AND g.tag = p_stream_tags[v_ti];
+                            v_stream_tag_ids[v_ti] := v_tid;
+                        END IF;
+                    END LOOP;
+                END IF;
+
                 -- An append without tags skips the tag insert, so it does not set up
                 -- an insert into the range tables for no rows.
                 IF coalesce(array_length(p_tag_values, 1), 0) > 0 THEN
-                    INSERT INTO {names.Tags} (global_position, event_type_id, tag, tenant_key)
-                    SELECT v_positions[tv.ord], p_type_ids[tv.ord], tv.tag, v_tenant_key
-                    FROM unnest(p_tag_ords, p_tag_values) AS tv(ord, tag)
-                    WHERE tv.tag IS NOT NULL AND length(tv.tag) > 0;
+                    INSERT INTO {names.EventTags} (tag_id, global_position, event_type_id)
+                    SELECT tv.id, v_positions[tv.ord], p_type_ids[tv.ord]
+                    FROM unnest(p_tag_ords, v_tag_ids) AS tv(ord, id)
+                    WHERE tv.id IS NOT NULL;
                 END IF;
 
                 IF NOT p_is_dcb THEN
                     IF coalesce(array_length(p_stream_tags, 1), 0) > 0 THEN
-                        INSERT INTO {names.StreamTags} (tenant_key, tag, stream_key)
-                        SELECT v_tenant_key, u.tag, v_stream_key
-                        FROM unnest(p_stream_tags) AS u(tag)
-                        WHERE u.tag IS NOT NULL AND length(u.tag) > 0
+                        INSERT INTO {names.StreamTags} (tag_id, stream_key)
+                        SELECT u.id, v_stream_key
+                        FROM unnest(v_stream_tag_ids) AS u(id)
+                        WHERE u.id IS NOT NULL
                         ON CONFLICT DO NOTHING;
                     END IF;
 
@@ -394,7 +560,8 @@ internal static class PostgresAppendSql
                 END IF;
 
                 RETURN QUERY
-                SELECT v_positions[g], CASE WHEN p_is_dcb THEN v_positions[g] ELSE (v_start + g - 1)::bigint END, v_tenant_key
+                SELECT v_positions[g], CASE WHEN p_is_dcb THEN v_positions[g] ELSE (v_start + g - 1)::bigint END, v_tenant_key,
+                    CASE WHEN g = 1 THEN v_tag_ids END
                 FROM generate_series(1, v_n) AS g;
             END;
             $fn$;

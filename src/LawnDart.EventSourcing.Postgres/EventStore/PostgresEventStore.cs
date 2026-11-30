@@ -39,6 +39,8 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
     private readonly ILogger<PostgresEventStore>? _logger;
     private readonly EventTypeIdCache _eventTypes = new();
     private readonly TenantKeyCache _tenants = new();
+    private readonly TagIdCache _tagIds = new();
+    private readonly TagTextIdCache _tagTextIds = new();
     private readonly SemaphoreSlim _typeCacheRefresh = new(1, 1);
     private readonly PostgresReadHorizon _horizon;
     private readonly NewEventsSignal _newEvents = new();
@@ -128,8 +130,17 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
     /// <summary>Quoted stream table.</summary>
     internal string QualifiedStreamsTable => _names.Streams;
 
-    /// <summary>Quoted tag table.</summary>
-    internal string QualifiedTagsTable => _names.Tags;
+    /// <summary>Quoted event tag table.</summary>
+    internal string QualifiedEventTagsTable => _names.EventTags;
+
+    /// <summary>Quoted tag registry table.</summary>
+    internal string QualifiedTagRegistryTable => _names.TagRegistry;
+
+    /// <summary>Test seam. The tag id cache of this store.</summary>
+    internal TagIdCache TagIds => _tagIds;
+
+    /// <summary>Test seam. The cache of every tenant's ids for a tag text, used by reads across tenants.</summary>
+    internal TagTextIdCache TagTextIds => _tagTextIds;
 
     /// <summary>Quoted stream tag table.</summary>
     internal string QualifiedStreamTagsTable => _names.StreamTags;
@@ -389,7 +400,7 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
             }
 
             // The reader is closed without an error, so the autocommit statement is committed.
-            RememberCommittedTenantKey(written);
+            RememberCommittedKeys(written);
             var committed = new AppendResult(written.Positions, null, isDcb ? -1 : written.LastVersion);
             Signal(committed);
             return committed;
@@ -471,7 +482,7 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
                 return ResolveReadBack(read, isDcb, ex, missingIsUnknown: true);
             }
 
-            RememberCommittedTenantKey(writtenRows);
+            RememberCommittedKeys(writtenRows);
             var result = new AppendResult(writtenRows.Positions, null, isDcb ? -1 : writtenRows.LastVersion);
             Signal(result);
             return result;
@@ -568,8 +579,10 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
             inner);
 
     /// <summary>
-    /// Format 7 from step 6 still uses text stream and tenant columns, a tags
-    /// column on streams, and no tenants table. This process cannot open that
+    /// Refuses a format 7 schema made by an earlier build of this branch. The stamp
+    /// alone cannot tell those layouts apart, so the tables are checked: text stream
+    /// and tenant columns with no tenants table, or tag text on <c>event_tags</c> and
+    /// <c>stream_tags</c> with no tag registry. This process cannot open either
     /// layout. Recreate the database.
     /// </summary>
     private async Task RefuseEarlierFormat7LayoutAsync(
@@ -584,7 +597,7 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
     }
 
     internal static string EarlierLayoutMessage(string schema)
-        => $"Postgres event store schema '{schema}' is format {CurrentSchemaFormat} with the earlier table layout. Recreate the database.";
+        => $"Postgres event store schema '{schema}' is format {CurrentSchemaFormat} with an earlier table layout. Recreate the database.";
 
     private async Task<bool> HasCurrentFormat7LayoutAsync(
         NpgsqlConnection connection,
@@ -608,12 +621,30 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
                 AND NOT EXISTS (
                     SELECT 1 FROM pg_catalog.pg_attribute
                     WHERE attrelid = to_regclass(@streams) AND attname = 'tags' AND NOT attisdropped)
+                AND to_regclass(@tag_registry) IS NOT NULL
+                AND to_regclass(@event_tags) IS NOT NULL
+                AND to_regclass(@stream_tags) IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = to_regclass(@event_tags) AND attname = 'tag_id' AND NOT attisdropped)
+                AND NOT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = to_regclass(@event_tags) AND attname IN ('tag', 'tenant_key') AND NOT attisdropped)
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = to_regclass(@stream_tags) AND attname = 'tag_id' AND NOT attisdropped)
+                AND NOT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = to_regclass(@stream_tags) AND attname IN ('tag', 'tenant_key') AND NOT attisdropped)
             """;
         var command = new NpgsqlCommand(sql, connection, transaction);
         await using var commandDisposal = command.ConfigureAwait(false);
         command.Parameters.AddWithValue("tenants", _names.Tenants);
         command.Parameters.AddWithValue("events", _names.Events);
         command.Parameters.AddWithValue("streams", _names.Streams);
+        command.Parameters.AddWithValue("tag_registry", _names.TagRegistry);
+        command.Parameters.AddWithValue("event_tags", _names.EventTags);
+        command.Parameters.AddWithValue("stream_tags", _names.StreamTags);
         var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
         return result is true;
     }

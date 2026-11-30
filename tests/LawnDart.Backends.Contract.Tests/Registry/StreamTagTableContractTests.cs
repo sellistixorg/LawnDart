@@ -123,8 +123,9 @@ public abstract class StreamTagTableContractTests : BackendContractSuite
         await pg.OpenAsync();
         await using var query = new NpgsqlCommand(
             $"""
-                SELECT t.tag, s.stream_id
+                SELECT g.tag, s.stream_id
                 FROM {postgres.QualifiedStreamTagsTable} AS t
+                JOIN {postgres.QualifiedTagRegistryTable} AS g ON g.tag_id = t.tag_id
                 JOIN {postgres.QualifiedStreamsTable} AS s ON s.stream_key = t.stream_key
                 """,
             pg);

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using LawnDart.EventStore;
 using Npgsql;
@@ -6,9 +7,9 @@ using NpgsqlTypes;
 namespace LawnDart.EventSourcing.Postgres.EventStore;
 
 /// <summary>
-/// Builds a read over events and event_tags. Tag items seek the tag index and filter the
-/// event name stored on each tag row. Type items use the cached event-name ids and the
-/// name and position index. The tags array on the event row is not filtered.
+/// Builds a read over events and event_tags. Tag items seek the tag index by tag id and
+/// filter the event name stored on each tag row. Type items use the cached event-name ids
+/// and the name and position index. The tags array on the event row is not filtered.
 /// </summary>
 internal static class PostgresQuerySql
 {
@@ -35,21 +36,45 @@ internal static class PostgresQuerySql
         MaxSequence
     }
 
-    internal readonly record struct Result(string Sql, List<NpgsqlParameter> Parameters, bool ShortCircuited = false)
+    /// <summary>
+    /// <see cref="GuardOrdinal"/> is the column that holds the registry row count of a read
+    /// across tenants, or null when the read has no guard.
+    /// </summary>
+    internal readonly record struct Result(string Sql, List<NpgsqlParameter> Parameters, bool ShortCircuited = false, int? GuardOrdinal = null)
     {
         public static Result Empty { get; } = new("", [], ShortCircuited: true);
     }
 
+    /// <summary>
+    /// Check for a read across tenants: the tag texts it read ids for, and how many
+    /// registry rows those ids came from.
+    /// </summary>
+    internal sealed record TagGuard(string[] Tags, long Expected);
+
+    /// <summary>Number of registry rows, in every tenant, for the texts in <c>@guard_tags</c>.</summary>
+    internal static string TagGuardCount(PostgresNames names)
+        => $"SELECT count(*) FROM {names.TagRegistry} AS g WHERE g.tag = ANY(@guard_tags)";
+
+    /// <summary>
+    /// Builds the read. <paramref name="resolveTagIds"/> returns the ids of a tag text:
+    /// one id for a tenant read, every tenant's id for a read across tenants, and none
+    /// when the tag has never been written. An item with a tag that has no id matches
+    /// nothing, and when no item can match the result is <see cref="Result.Empty"/>.
+    /// With <paramref name="guard"/>, every row also returns the registry row count for
+    /// the guard texts, read in the same statement.
+    /// </summary>
     internal static Result Build(
         PostgresNames names,
         Query query,
         Func<string, int?> resolveTypeId,
+        Func<string, IReadOnlyList<PostgresTagIntersect.TagIdEntry>> resolveTagIds,
         int? tenantKey,
         long? fromSequencePosition,
         long? toSequencePosition,
         DateTime? toTimestamp,
         int? limit,
-        Mode mode)
+        Mode mode,
+        TagGuard? guard = null)
     {
         var parameters = new List<NpgsqlParameter>();
         if (tenantKey is not null)
@@ -66,7 +91,7 @@ internal static class PostgresQuerySql
         var parts = new List<string>();
         for (var i = 0; i < query.Items.Count; i++)
         {
-            var part = Item(names, query.Items[i], i, resolveTypeId, tenantKey is not null, fromSequencePosition, toSequencePosition, toTimestamp, parameters);
+            var part = Item(names, query.Items[i], i, resolveTypeId, resolveTagIds, tenantKey is not null, fromSequencePosition, toSequencePosition, toTimestamp, parameters);
             if (part is not null)
                 parts.Add(part);
         }
@@ -75,11 +100,18 @@ internal static class PostgresQuerySql
             return Result.Empty;
 
         var outerTenantWhere = tenantKey is not null ? "\nWHERE e.tenant_key = @tenant_key" : "";
+        var guardColumn = "";
+        if (guard is not null)
+        {
+            parameters.Add(new NpgsqlParameter("guard_tags", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = guard.Tags });
+            guardColumn = ",\n(" + TagGuardCount(names) + ") AS tag_guard";
+        }
+
         string sql;
         if (mode == Mode.MaxSequence)
         {
             sql = $"""
-                SELECT COALESCE(MAX(e.global_position), 0)
+                SELECT COALESCE(MAX(e.global_position), 0){guardColumn}
                 FROM (
                 {string.Join("\nUNION\n", parts)}
                 ) m
@@ -89,7 +121,7 @@ internal static class PostgresQuerySql
         else
         {
             sql = $"""
-                SELECT {EventColumns}
+                SELECT {EventColumns}{guardColumn}
                 FROM (
                 {string.Join("\nUNION\n", parts)}
                 ) m
@@ -100,8 +132,12 @@ internal static class PostgresQuerySql
             sql = Limit(sql, limit, parameters);
         }
 
-        return new Result(sql, parameters);
+        int? guardOrdinal = guard is null ? null : mode == Mode.MaxSequence ? 1 : EventColumnCount;
+        return new Result(sql, parameters, GuardOrdinal: guardOrdinal);
     }
+
+    /// <summary>Number of columns in <see cref="EventColumns"/>.</summary>
+    internal const int EventColumnCount = 11;
 
     private static void AddWindow(List<NpgsqlParameter> parameters, long? from, long? to, DateTime? timestamp)
     {
@@ -135,6 +171,7 @@ internal static class PostgresQuerySql
         QueryItem item,
         int index,
         Func<string, int?> resolveTypeId,
+        Func<string, IReadOnlyList<PostgresTagIntersect.TagIdEntry>> resolveTagIds,
         bool filterTenant,
         long? from,
         long? to,
@@ -157,49 +194,35 @@ internal static class PostgresQuerySql
             typeIds = ids.ToArray();
         }
 
-        var hasTags = item.Tags is { Count: > 0 };
         var builder = new StringBuilder();
-        builder.Append("SELECT t0.global_position FROM ");
-
-        if (hasTags)
+        if (item.Tags is { Count: > 0 } tags)
         {
-            var tags = item.Tags!;
-            builder.Append(names.Tags).Append(" t0");
-            var tag0 = "tag_" + index + "_0";
-            parameters.Add(new NpgsqlParameter(tag0, NpgsqlDbType.Text) { Value = tags[0].ToString() });
-            builder.Append(" WHERE t0.tag = @").Append(tag0);
-            if (filterTenant)
-                builder.Append(" AND t0.tenant_key = @tenant_key");
-            for (var j = 1; j < tags.Count; j++)
-            {
-                var alias = "t" + j;
-                var name = "tag_" + index + "_" + j;
-                parameters.Add(new NpgsqlParameter(name, NpgsqlDbType.Text) { Value = tags[j].ToString() });
-                builder.Append(" AND EXISTS (SELECT 1 FROM ").Append(names.Tags).Append(' ').Append(alias)
-                    .Append(" WHERE ").Append(alias).Append(".global_position = t0.global_position AND ")
-                    .Append(alias).Append(".tenant_key = t0.tenant_key AND ")
-                    .Append(alias).Append(".tag = @").Append(name).Append(')');
-            }
+            var slots = TagSlots(tags, resolveTagIds);
+            if (slots is null)
+                return null;
 
-            AppendSeq(builder, "t0.global_position", from, to);
+            var filters = new StringBuilder();
+            AppendSeq(filters, "t0.global_position", from, to);
             if (typeIds is { Length: > 0 })
             {
                 // The tag row carries the event name, so a tag and name read stays in the tag index.
                 var name = "types_" + index;
                 parameters.Add(new NpgsqlParameter(name, NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = typeIds });
-                builder.Append(" AND t0.event_type_id = ANY(@").Append(name).Append(')');
+                filters.Append(" AND t0.event_type_id = ANY(@").Append(name).Append(')');
             }
 
             if (item.PartitionFilter is not null || timestamp.HasValue)
             {
-                builder.Append(" AND EXISTS (SELECT 1 FROM ").Append(names.Events).Append(" e WHERE e.global_position = t0.global_position");
-                AppendTypePartitionTime(builder, typeIds: null, item, index, timestamp, parameters);
-                builder.Append(')');
+                filters.Append(" AND EXISTS (SELECT 1 FROM ").Append(names.Events).Append(" e WHERE e.global_position = t0.global_position");
+                AppendTypePartitionTime(filters, typeIds: null, item, index, timestamp, parameters);
+                filters.Append(')');
             }
+
+            var prefix = "tag_" + index.ToString(CultureInfo.InvariantCulture);
+            PostgresTagIntersect.AppendItem(builder, names.EventTags, slots, acrossTenants: !filterTenant, prefix, filters.ToString(), parameters);
         }
         else
         {
-            builder.Clear();
             builder.Append("SELECT e.global_position FROM ").Append(names.Events).Append(" e WHERE 1=1");
             if (filterTenant)
                 builder.Append(" AND e.tenant_key = @tenant_key");
@@ -210,6 +233,30 @@ internal static class PostgresQuerySql
         }
 
         return builder.ToString();
+    }
+
+    /// <summary>
+    /// The ids of each distinct tag of an item, in the item's order, or null when a tag
+    /// has no id, so the item matches no event.
+    /// </summary>
+    internal static List<IReadOnlyList<PostgresTagIntersect.TagIdEntry>>? TagSlots(
+        IReadOnlyList<Tag> tags,
+        Func<string, IReadOnlyList<PostgresTagIntersect.TagIdEntry>> resolveTagIds)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var slots = new List<IReadOnlyList<PostgresTagIntersect.TagIdEntry>>(tags.Count);
+        foreach (var tag in tags)
+        {
+            var text = tag.ToString();
+            if (!seen.Add(text))
+                continue;
+            var ids = resolveTagIds(text);
+            if (ids.Count == 0)
+                return null;
+            slots.Add(ids);
+        }
+
+        return slots;
     }
 
     private static void AppendTypePartitionTime(

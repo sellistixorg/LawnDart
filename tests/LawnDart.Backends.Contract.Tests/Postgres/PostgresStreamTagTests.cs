@@ -39,6 +39,45 @@ public sealed class PostgresStreamTagTests
         Assert.Equal(ids.Order(StringComparer.Ordinal), ids);
     }
 
+    [Fact]
+    public async Task SameTagInTwoTenants_ListsByTenantPrefix_AndPagesInStreamIdOrder()
+    {
+        var opened = await OpenAsync();
+        var tag = "tag:shared" + Guid.NewGuid().ToString("N");
+        var acme = Enumerable.Range(0, 3).Select(_ => "acme:Order:" + Guid.NewGuid().ToString("N")).ToList();
+        var globex = "globex:Order:" + Guid.NewGuid().ToString("N");
+        foreach (var id in acme)
+            await AppendAsync(opened.Store, id, tag);
+        await AppendAsync(opened.Store, globex, tag, "tag:other");
+        await AppendAsync(opened.Store, "acme:Order:" + Guid.NewGuid().ToString("N"), "tag:other");
+
+        var expectedAll = acme.Append(globex).Order(StringComparer.Ordinal).ToArray();
+        var byTag = await opened.Store.GetStreamsByTagAsync(Tag.Parse(tag));
+        Assert.Equal(expectedAll, byTag.Select(s => s.StreamId.ToString()).Order(StringComparer.Ordinal).ToArray());
+
+        var acmePage = await opened.Store.ListStreamsAsync(new StreamListFilter { Tag = Tag.Parse(tag), Prefix = "acme:Order:" });
+        Assert.Equal(acme.Order(StringComparer.Ordinal).ToArray(), acmePage.Streams.Select(s => s.StreamId.ToString()).ToArray());
+
+        var globexPage = await opened.Store.ListStreamsAsync(new StreamListFilter { Tag = Tag.Parse(tag), Prefix = "globex:Order:" });
+        Assert.Equal([globex], globexPage.Streams.Select(s => s.StreamId.ToString()).ToArray());
+
+        var walked = new List<string>();
+        string? token = null;
+        var pages = 0;
+        do
+        {
+            var page = await opened.Store.ListStreamsAsync(new StreamListFilter { Tag = Tag.Parse(tag) }, token, pageSize: 1);
+            walked.AddRange(page.Streams.Select(s => s.StreamId.ToString()));
+            token = page.NextPageToken;
+            pages++;
+        }
+        while (token is not null && pages < 10);
+        Assert.Equal(expectedAll, walked.ToArray());
+
+        var meta = await opened.Store.GetStreamAsync(StreamId.Parse(globex));
+        Assert.Equal(new[] { "tag:other", tag }.Order(StringComparer.Ordinal).ToArray(), meta!.Tags.Select(t => t.ToString()).ToArray());
+    }
+
     private async Task<ContractEventStore> OpenAsync()
         => await _fixture.Backend.OpenEventStoreAsync(ContractStores.Isolated(tenancy: Tenancy.Shared));
 

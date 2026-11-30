@@ -54,7 +54,7 @@ public sealed partial class PostgresEventStore
         if (string.Equals(result.FoundFormat, expected, StringComparison.Ordinal)
             && !await HasCurrentFormat7LayoutAsync(connection, transaction: null, cancellationToken).ConfigureAwait(false))
         {
-            extra.Add("format " + expected + " earlier table layout (recreate the database)");
+            extra.Add("format " + expected + " with an earlier table layout (recreate the database)");
         }
 
         var ranges = await CheckRangesAsync(connection, cancellationToken).ConfigureAwait(false);
@@ -153,7 +153,7 @@ public sealed partial class PostgresEventStore
         var range = (Math.Max(newest, 1) - 1) / _options.PartitionSize;
         if (!await RangeAttachedAsync(connection, _names.EventsRange(range), _names.Events, cancellationToken).ConfigureAwait(false))
             problems.Add(_options.EventsTableName + "_p" + range.ToString(CultureInfo.InvariantCulture));
-        if (!await RangeAttachedAsync(connection, _names.TagsRange(range), _names.Tags, cancellationToken).ConfigureAwait(false))
+        if (!await RangeAttachedAsync(connection, _names.EventTagsRange(range), _names.EventTags, cancellationToken).ConfigureAwait(false))
             problems.Add(_options.EventTagsTableName + "_p" + range.ToString(CultureInfo.InvariantCulture));
         return problems;
     }
@@ -195,7 +195,8 @@ public sealed partial class PostgresEventStore
             new(_options.EventsTableName, _names.Events),
             new(_options.StreamsTableName, _names.Streams),
             new(_names.StreamTagsTable, _names.StreamTags),
-            new(_options.EventTagsTableName, _names.Tags),
+            new(_options.EventTagsTableName, _names.EventTags),
+            new(_names.TagRegistryTable, _names.TagRegistry),
             new("event_position", _names.Sequence),
             new(PostgresSnapshotSchema.EventTable(_options), eventSnapshots),
             new(PostgresSnapshotSchema.DcbTable(_options), dcbSnapshots),
@@ -204,6 +205,7 @@ public sealed partial class PostgresEventStore
             new("ix_stream_tags_stream", Qualify("ix_stream_tags_stream")),
             new("ix_events_stream", Qualify("ix_events_stream")),
             new("ix_events_type", Qualify("ix_events_type")),
+            new("ix_event_tags_type", Qualify("ix_event_tags_type")),
             new("ix_events_recorded_at", Qualify("ix_events_recorded_at"))
         };
 

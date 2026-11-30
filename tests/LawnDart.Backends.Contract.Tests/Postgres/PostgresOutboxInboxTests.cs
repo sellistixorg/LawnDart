@@ -16,6 +16,12 @@ namespace LawnDart.Backends.Contract.Tests;
 [Trait("Category", "Integration")]
 public sealed class PostgresOutboxInboxTests
 {
+    /// <summary>
+    /// Arguments of the current <c>append_to_stream</c>. Setup must leave exactly one
+    /// function of this name, with this many arguments.
+    /// </summary>
+    private const int CurrentAppendArgumentCount = 40;
+
     private readonly PostgresContractFixture _fixture;
 
     public PostgresOutboxInboxTests(PostgresContractFixture fixture) => _fixture = fixture;
@@ -155,7 +161,7 @@ public sealed class PostgresOutboxInboxTests
                     counts.Add(reader.GetInt32(0));
             }
 
-            Assert.Equal(new[] { 37 }, counts);
+            Assert.Equal(new[] { CurrentAppendArgumentCount }, counts);
 
             await using var options = new NpgsqlCommand(
                 """
@@ -197,12 +203,13 @@ public sealed class PostgresOutboxInboxTests
             SELECT pg_get_functiondef(p.oid)
             FROM pg_proc p
             JOIN pg_namespace n ON n.oid = p.pronamespace
-            WHERE n.nspname = @schema AND p.proname = 'append_to_stream' AND p.pronargs = 37
+            WHERE n.nspname = @schema AND p.proname = 'append_to_stream' AND p.pronargs = @arity
             """,
             connection))
         {
             read.Parameters.AddWithValue("schema", schema);
-            definition = (string)(await read.ExecuteScalarAsync())!;
+            read.Parameters.AddWithValue("arity", CurrentAppendArgumentCount);
+            definition = Assert.IsType<string>(await read.ExecuteScalarAsync());
         }
 
         var escaped = schema.Replace("'", "''", StringComparison.Ordinal);
@@ -238,7 +245,7 @@ public sealed class PostgresOutboxInboxTests
             await rebuild.ExecuteNonQueryAsync();
         }
 
-        Assert.Equal(new[] { 37 }, await AppendFunctionArgumentCountsAsync(connection, schema));
+        Assert.Equal(new[] { CurrentAppendArgumentCount }, await AppendFunctionArgumentCountsAsync(connection, schema));
 
         var streamId = "acme:Order:" + Guid.NewGuid().ToString("N");
         await store.AppendAsync(StreamId.Parse(streamId), [ContractEvent.Tick()]);
@@ -269,7 +276,7 @@ public sealed class PostgresOutboxInboxTests
 
         await using var check = new NpgsqlConnection(_fixture.AdminConnectionString);
         await check.OpenAsync();
-        Assert.Equal(new[] { 37 }, await AppendFunctionArgumentCountsAsync(check, store.SchemaName));
+        Assert.Equal(new[] { CurrentAppendArgumentCount }, await AppendFunctionArgumentCountsAsync(check, store.SchemaName));
 
         var streamId = "acme:Order:" + Guid.NewGuid().ToString("N");
         await store.AppendAsync(StreamId.Parse(streamId), [ContractEvent.Tick()]);
