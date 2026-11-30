@@ -13,6 +13,16 @@ internal sealed class DatasetPlan
     public const long TenMillion = 10_000_000;
     public const long OneHundredMillion = 100_000_000;
     public const long OneBillion = 1_000_000_000;
+    /// <summary>
+    /// Smallest event count that can hold streams of 5, 102, and 200 events
+    /// (the usual entity-read cases), given that one in five events is a
+    /// dynamic consistency boundary row rather than an aggregate event.
+    /// </summary>
+    public const long MinimumEntityReadSize = 384;
+    public const int EntityReadShort = 5;
+    public const int EntityReadMedian = 102;
+    public const int EntityReadLong = 200;
+    public const int EntityReadSampleLimit = 10;
     public const int SnapshotEvery = 50;
     public const int DefaultSeed = 1;
     public const int DefaultTenants = 8;
@@ -227,6 +237,18 @@ internal sealed class StreamSample
     public string[] Tags { get; set; } = [];
 }
 
+/// <summary>
+/// One aggregate used by the usual entity-read cases: a single tag in one
+/// tenant, every matching event, no limit.
+/// </summary>
+internal sealed class EntityReadSample
+{
+    public string StreamId { get; set; } = "";
+    public string Tenant { get; set; } = "";
+    public string Tag { get; set; } = "";
+    public int EventCount { get; set; }
+}
+
 internal sealed class DatasetCatalog
 {
     public long Size { get; set; }
@@ -243,6 +265,12 @@ internal sealed class DatasetCatalog
     public string MultiTagB { get; set; } = "sku:1";
     public string[] ManyTags { get; set; } = TagPicker.ManyTags();
     public List<StreamSample> Streams { get; set; } = [];
+    /// <summary>Up to ten aggregates of length 5, ordered by stream id.</summary>
+    public List<EntityReadSample> EntityReads5 { get; set; } = [];
+    /// <summary>Up to ten aggregates of length 102, ordered by stream id.</summary>
+    public List<EntityReadSample> EntityReads102 { get; set; } = [];
+    /// <summary>Up to ten aggregates of length 200, ordered by stream id.</summary>
+    public List<EntityReadSample> EntityReads200 { get; set; } = [];
 
     public void Save(string path)
     {
@@ -340,6 +368,9 @@ internal sealed class EventGenerator
         "stock-moved"
     ];
 
+    /// <summary>Stream lengths in generator order, including the entity-read streams.</summary>
+    internal IReadOnlyList<int> StreamLengths => _lengths;
+
     public DatasetCatalog Catalog(int sampleLimit = 4096)
     {
         var catalog = new DatasetCatalog
@@ -398,6 +429,7 @@ internal sealed class EventGenerator
             }
         }
 
+        CollectEntityReads(catalog);
         return catalog;
     }
 
@@ -590,6 +622,8 @@ internal sealed class EventGenerator
         if (lengths.Count == 0)
             lengths.Add(0);
 
+        EnsureEntityReadLengths(lengths, aggregate);
+
         ends = new long[lengths.Count];
         long cursor = 0;
         for (var i = 0; i < lengths.Count; i++)
@@ -599,6 +633,74 @@ internal sealed class EventGenerator
         }
 
         return lengths.ToArray();
+    }
+
+    /// <summary>
+    /// When the plan has enough aggregate events, make sure streams of length
+    /// 5, 102, and 200 exist. If they already exist, the lengths are left
+    /// alone, so a one million event load with the default seed stays the same.
+    /// Otherwise the last streams are rewritten to those lengths and any
+    /// leftover events form one more stream.
+    /// </summary>
+    private static void EnsureEntityReadLengths(List<int> lengths, long aggregate)
+    {
+        var needed = DatasetPlan.EntityReadShort + DatasetPlan.EntityReadMedian + DatasetPlan.EntityReadLong;
+        if (aggregate < needed)
+            return;
+        if (lengths.Contains(DatasetPlan.EntityReadShort)
+            && lengths.Contains(DatasetPlan.EntityReadMedian)
+            && lengths.Contains(DatasetPlan.EntityReadLong))
+            return;
+
+        var leftover = 0;
+        while (lengths.Count > 0 && leftover < needed)
+        {
+            leftover += lengths[^1];
+            lengths.RemoveAt(lengths.Count - 1);
+        }
+
+        if (leftover < needed)
+        {
+            throw new InvalidOperationException(
+                "This size is too small for the entity-read cases. It needs enough events for streams of 5, 102, and 200 events.");
+        }
+
+        lengths.Add(DatasetPlan.EntityReadShort);
+        lengths.Add(DatasetPlan.EntityReadMedian);
+        lengths.Add(DatasetPlan.EntityReadLong);
+        var rest = leftover - needed;
+        if (rest > 0)
+            lengths.Add(rest);
+    }
+
+    private void CollectEntityReads(DatasetCatalog catalog)
+    {
+        catalog.EntityReads5 = CollectEntityReads(DatasetPlan.EntityReadShort);
+        catalog.EntityReads102 = CollectEntityReads(DatasetPlan.EntityReadMedian);
+        catalog.EntityReads200 = CollectEntityReads(DatasetPlan.EntityReadLong);
+    }
+
+    private List<EntityReadSample> CollectEntityReads(int eventCount)
+    {
+        var matches = new List<EntityReadSample>();
+        for (var i = 0; i < _lengths.Length; i++)
+        {
+            if (_lengths[i] != eventCount)
+                continue;
+            var tags = StreamTags(i);
+            matches.Add(new EntityReadSample
+            {
+                StreamId = StreamId(i),
+                Tenant = Tenant((int)(i % _plan.Tenants)),
+                Tag = tags.Length > 1 ? tags[1] : tags[0],
+                EventCount = eventCount
+            });
+        }
+
+        matches.Sort((left, right) => string.Compare(left.StreamId, right.StreamId, StringComparison.Ordinal));
+        if (matches.Count > DatasetPlan.EntityReadSampleLimit)
+            matches.RemoveRange(DatasetPlan.EntityReadSampleLimit, matches.Count - DatasetPlan.EntityReadSampleLimit);
+        return matches;
     }
 
     private static int SnapshotVersion(int length)
@@ -635,6 +737,15 @@ internal static class GeneratorChecks
             throw new InvalidOperationException("The catalog has no hot stream.");
         if (catalog.MaxPosition != plan.Size)
             throw new InvalidOperationException("The catalog max position does not match the size.");
+        if (plan.Size >= DatasetPlan.MinimumEntityReadSize)
+        {
+            if (catalog.EntityReads5.Count < 1 || catalog.EntityReads5[0].EventCount != DatasetPlan.EntityReadShort)
+                throw new InvalidOperationException("The catalog has no entity-read stream of length 5.");
+            if (catalog.EntityReads102.Count < 1 || catalog.EntityReads102[0].EventCount != DatasetPlan.EntityReadMedian)
+                throw new InvalidOperationException("The catalog has no entity-read stream of length 102.");
+            if (catalog.EntityReads200.Count < 1 || catalog.EntityReads200[0].EventCount != DatasetPlan.EntityReadLong)
+                throw new InvalidOperationException("The catalog has no entity-read stream of length 200.");
+        }
     }
 
     public static void AssertShape(DatasetPlan plan)
