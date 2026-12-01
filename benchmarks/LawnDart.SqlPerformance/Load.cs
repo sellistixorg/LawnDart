@@ -893,5 +893,31 @@ internal static class ShapeProof
             if (many.Events.Count < 1)
                 throw new InvalidOperationException("A many-tag query returned no event.");
         }
+
+        await AssertEntityReadAsync(log, catalog.EntityReads5, cancellationToken).ConfigureAwait(false);
+        await AssertEntityReadAsync(log, catalog.EntityReads102, cancellationToken).ConfigureAwait(false);
+        await AssertEntityReadAsync(log, catalog.EntityReads200, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task AssertEntityReadAsync(
+        IEventLog log,
+        IReadOnlyList<EntityReadSample> entities,
+        CancellationToken cancellationToken)
+    {
+        if (entities.Count < 1)
+            return;
+
+        var sample = entities[0];
+        var page = await log.ReadByQueryAsync(
+            Query.FromItems(QueryItem.ByTags(Tag.Parse(sample.Tag))).ForTenant(sample.Tenant),
+            limit: null,
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+        if (page.Events.Count != sample.EventCount)
+        {
+            throw new InvalidOperationException(
+                "An entity-read query for " + sample.StreamId + " returned "
+                + page.Events.Count.ToString(CultureInfo.InvariantCulture) + " events, expected "
+                + sample.EventCount.ToString(CultureInfo.InvariantCulture) + ".");
+        }
     }
 }

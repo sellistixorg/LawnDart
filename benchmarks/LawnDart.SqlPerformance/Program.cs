@@ -83,7 +83,7 @@ internal static class Program
                 catalog.Save(Reports.CatalogPath(kind, plan));
                 Console.WriteLine(word + " load finished");
                 Console.WriteLine(word + " workloads started");
-                await Workloads.RunAsync(endpoint, catalog, samples: 1, fullCatchUp: false, cancellationToken).ConfigureAwait(false);
+                await Workloads.RunAsync(endpoint, catalog, samples: 1, fullCatchUp: false, WorkloadSets.Parse(Value(flags, "cases")), cancellationToken).ConfigureAwait(false);
                 Console.WriteLine(word + " workloads finished");
             }
             finally
@@ -156,7 +156,7 @@ internal static class Program
                 await Engines.RestoreAsync(endpoint, cancellationToken).ConfigureAwait(false);
             var catalog = new EventGenerator(plan).Catalog();
             catalog.Save(Reports.CatalogPath(kind, plan));
-            var cases = await Workloads.RunAsync(endpoint, catalog, samples, fullCatchUp, cancellationToken).ConfigureAwait(false);
+            var cases = await Workloads.RunAsync(endpoint, catalog, samples, fullCatchUp, WorkloadSets.Parse(Value(flags, "cases")), cancellationToken).ConfigureAwait(false);
             if (!report)
                 continue;
 
@@ -269,6 +269,12 @@ internal static class Program
             start.ArgumentList.Add(samples);
         }
 
+        if (flags.TryGetValue("cases", out var cases))
+        {
+            start.ArgumentList.Add("--cases");
+            start.ArgumentList.Add(cases);
+        }
+
         _ = cancellationToken;
         using var process = System.Diagnostics.Process.Start(start) ?? throw new InvalidOperationException("Could not start the harness.");
         await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
@@ -325,10 +331,11 @@ internal static class Program
     private static void Usage()
     {
         Console.WriteLine("Commands: self-check, load, save, restore, run, check, compare, compare-commits.");
-        Console.WriteLine("Flags: --database postgres|sqlserver|both --size --seed --tenants --samples --save --from-saved --label --commit --left --right --baseline --candidate.");
-        Console.WriteLine("Size accepts an event count, 1M, 10M, 100M, or 1B. The default size is 1M.");
-        Console.WriteLine("load writes rows. save keeps that database. restore brings it back. run times the four workloads and writes a local result file.");
+        Console.WriteLine("Flags: --database postgres|sqlserver|both --size --seed --tenants --samples --cases all|entity-reads --save --from-saved --label --commit --left --right --baseline --candidate.");
+        Console.WriteLine("Size accepts an event count, 1M, 10M, 100M, or 1B. The default size is 1M. Entity-read cases need at least 384 events.");
+        Console.WriteLine("load writes rows. save keeps that database. restore brings it back. run times the workloads and writes a local result file.");
         Console.WriteLine("check loads and runs each workload without printing timings.");
+        Console.WriteLine("--cases entity-reads runs only the usual entity-read cases. The default is all.");
         Console.WriteLine("compare reads two local result files for the same database. compare-commits runs two commits against the saved database.");
         Console.WriteLine("Set LAWNDART_SQLPERF_PG or LAWNDART_SQLPERF_SQL to use a database that is already running.");
     }

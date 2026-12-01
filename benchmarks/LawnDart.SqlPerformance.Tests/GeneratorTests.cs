@@ -31,4 +31,63 @@ public sealed class GeneratorTests
         Assert.Equal("sku:0", catalog.ManyTags[0]);
         Assert.Equal("sku:15", catalog.ManyTags[^1]);
     }
+
+    [Fact]
+    public void Default_one_million_lengths_are_unchanged()
+    {
+        var lengths = new EventGenerator(DatasetPlan.Default).StreamLengths;
+        Assert.Equal(7818, lengths.Count);
+        Assert.Equal(149, lengths[^1]);
+        Assert.Equal(36, lengths.Count(length => length == DatasetPlan.EntityReadShort));
+        Assert.Equal(40, lengths.Count(length => length == DatasetPlan.EntityReadMedian));
+        Assert.Equal(40, lengths.Count(length => length == DatasetPlan.EntityReadLong));
+    }
+
+    [Fact]
+    public void Default_one_million_catalog_lists_the_known_entity_streams()
+    {
+        var catalog = new EventGenerator(DatasetPlan.Default).Catalog();
+        Assert.Equal(DatasetPlan.EntityReadSampleLimit, catalog.EntityReads5.Count);
+        Assert.Equal(DatasetPlan.EntityReadSampleLimit, catalog.EntityReads102.Count);
+        Assert.Equal(DatasetPlan.EntityReadSampleLimit, catalog.EntityReads200.Count);
+        Assert.Equal("t0:shipment:1bb6ddcd-b3c1-4351-aa5f-181e6175e803", catalog.EntityReads5[0].StreamId);
+        Assert.Equal("t0", catalog.EntityReads5[0].Tenant);
+        Assert.Equal("shipment:1bb6ddcdb3c14351aa5f181e6175e803", catalog.EntityReads5[0].Tag);
+        Assert.Equal(5, catalog.EntityReads5[0].EventCount);
+        Assert.Equal("t0:order:2a938c60-21ce-441d-87ed-44c6a3b0ea8e", catalog.EntityReads102[0].StreamId);
+        Assert.Equal("order:2a938c6021ce441d87ed44c6a3b0ea8e", catalog.EntityReads102[0].Tag);
+        Assert.Equal(102, catalog.EntityReads102[0].EventCount);
+        Assert.Equal("t0:order:a8e0393e-44c8-4ee6-8939-6d1ce8c7b2aa", catalog.EntityReads200[0].StreamId);
+        Assert.Equal("order:a8e0393e44c84ee689396d1ce8c7b2aa", catalog.EntityReads200[0].Tag);
+        Assert.Equal(200, catalog.EntityReads200[0].EventCount);
+    }
+
+    [Fact]
+    public void Small_supported_size_still_has_entity_read_streams()
+    {
+        var plan = new DatasetPlan(1_000, seed: 1, tenants: 8);
+        Assert.True(plan.Size >= DatasetPlan.MinimumEntityReadSize);
+        var generator = new EventGenerator(plan);
+        Assert.Contains(DatasetPlan.EntityReadShort, generator.StreamLengths);
+        Assert.Contains(DatasetPlan.EntityReadMedian, generator.StreamLengths);
+        Assert.Contains(DatasetPlan.EntityReadLong, generator.StreamLengths);
+        var catalog = generator.Catalog();
+        Assert.NotEmpty(catalog.EntityReads5);
+        Assert.NotEmpty(catalog.EntityReads102);
+        Assert.NotEmpty(catalog.EntityReads200);
+        Assert.Equal(5, catalog.EntityReads5[0].EventCount);
+        Assert.Equal(102, catalog.EntityReads102[0].EventCount);
+        Assert.Equal(200, catalog.EntityReads200[0].EventCount);
+        Assert.Equal(catalog.EntityReads5[0].EventCount, catalog.EntityReads5.Min(sample => sample.EventCount));
+        Assert.Equal(GeneratorChecks.Fingerprint(plan), GeneratorChecks.Fingerprint(plan));
+    }
+
+    [Fact]
+    public void Workload_set_accepts_all_and_entity_reads()
+    {
+        Assert.Equal(WorkloadSet.All, WorkloadSets.Parse(null));
+        Assert.Equal(WorkloadSet.All, WorkloadSets.Parse("all"));
+        Assert.Equal(WorkloadSet.EntityReads, WorkloadSets.Parse("entity-reads"));
+        Assert.Throws<ArgumentException>(() => WorkloadSets.Parse("appends"));
+    }
 }

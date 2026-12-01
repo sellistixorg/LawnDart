@@ -91,6 +91,24 @@ internal sealed class OperationLog
     }
 }
 
+internal enum WorkloadSet
+{
+    All,
+    EntityReads
+}
+
+internal static class WorkloadSets
+{
+    public static WorkloadSet Parse(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text) || text.Equals("all", StringComparison.OrdinalIgnoreCase))
+            return WorkloadSet.All;
+        if (text.Equals("entity-reads", StringComparison.OrdinalIgnoreCase))
+            return WorkloadSet.EntityReads;
+        throw new ArgumentException("Cases must be all or entity-reads.");
+    }
+}
+
 internal static class Workloads
 {
     private static readonly byte[] Payload = PayloadFactory.Make("order-placed", 1, 400);
@@ -101,18 +119,19 @@ internal static class Workloads
         DatasetCatalog catalog,
         int samples,
         bool fullCatchUp,
+        WorkloadSet workloads,
         CancellationToken cancellationToken)
     {
         if (endpoint.Kind == DatabaseKind.Postgres)
         {
             var store = await StoreFactory.OpenPgAsync(endpoint.DatabaseConnectionString, cancellationToken).ConfigureAwait(false);
             var snapshots = new PostgresSnapshotStore(StoreFactory.PgOptions(endpoint.DatabaseConnectionString));
-            return await RunOnStoreAsync(endpoint, store, snapshots, catalog, samples, fullCatchUp, cancellationToken).ConfigureAwait(false);
+            return await RunOnStoreAsync(endpoint, store, snapshots, catalog, samples, fullCatchUp, workloads, cancellationToken).ConfigureAwait(false);
         }
 
         var sql = await StoreFactory.OpenSqlAsync(endpoint.DatabaseConnectionString, cancellationToken).ConfigureAwait(false);
         var sqlSnapshots = new SqlServerSnapshotStore(StoreFactory.SqlOptions(endpoint.DatabaseConnectionString));
-        return await RunOnStoreAsync(endpoint, sql, sqlSnapshots, catalog, samples, fullCatchUp, cancellationToken).ConfigureAwait(false);
+        return await RunOnStoreAsync(endpoint, sql, sqlSnapshots, catalog, samples, fullCatchUp, workloads, cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task<List<CaseResult>> RunOnStoreAsync(
@@ -122,12 +141,19 @@ internal static class Workloads
         DatasetCatalog catalog,
         int samples,
         bool fullCatchUp,
+        WorkloadSet workloads,
         CancellationToken cancellationToken)
     {
         if (log is not IEventLogSubscriptions subscriptions)
             throw new InvalidOperationException("The store does not support subscriptions.");
 
         var results = new List<CaseResult>();
+        if (workloads == WorkloadSet.EntityReads)
+        {
+            results.AddRange(await EntityReadsAsync(endpoint, log, catalog, samples, cancellationToken).ConfigureAwait(false));
+            return results;
+        }
+
         var streams = catalog.Streams.Where(stream => stream.Id != catalog.HotStreamId).ToList();
         var loadStreams = streams.Where(stream => stream.SnapshotVersion > 0 && stream.SnapshotVersion < stream.Version).ToList();
         if (loadStreams.Count < 1 || streams.Count < Writers[^1])
@@ -149,7 +175,109 @@ internal static class Workloads
         results.Add(await CatchUpAsync(log, 5000, fullCatchUp ? int.MaxValue : 2, cancellationToken).ConfigureAwait(false));
         var trials = fullCatchUp ? Math.Max(1, samples) : 1;
         results.Add(await PollAsync(endpoint, log, subscriptions, trials, cancellationToken).ConfigureAwait(false));
+        results.AddRange(await EntityReadsAsync(endpoint, log, catalog, samples, cancellationToken).ConfigureAwait(false));
         return results;
+    }
+
+    /// <summary>
+    /// Usual one-tenant entity loads: one aggregate tag, every matching event,
+    /// no limit, at lengths 5, 102, and 200, plus the first of those reads
+    /// after opening a new store. Existing cases are left in their original
+    /// order; these run after them, or alone when only this set is selected.
+    /// </summary>
+    private static async Task<List<CaseResult>> EntityReadsAsync(
+        EngineEndpoint endpoint,
+        IEventLog log,
+        DatasetCatalog catalog,
+        int samples,
+        CancellationToken cancellationToken)
+    {
+        var results = new List<CaseResult>();
+        results.Add(await EntityReadAsync(log, catalog.EntityReads5, samples, "entity 5", cancellationToken).ConfigureAwait(false));
+        results.Add(await EntityReadAsync(log, catalog.EntityReads102, samples, "entity 102", cancellationToken).ConfigureAwait(false));
+        results.Add(await EntityReadAsync(log, catalog.EntityReads200, samples, "entity 200", cancellationToken).ConfigureAwait(false));
+        results.Add(await FirstEntityReadAfterOpenAsync(endpoint, catalog, samples, cancellationToken).ConfigureAwait(false));
+        return results;
+    }
+
+    private static async Task<CaseResult> EntityReadAsync(
+        IEventLog log,
+        IReadOnlyList<EntityReadSample> entities,
+        int samples,
+        string name,
+        CancellationToken cancellationToken)
+    {
+        if (entities.Count < 1)
+            throw new InvalidOperationException("The catalog has no stream for " + name + ".");
+
+        var operations = new OperationLog();
+        operations.Start();
+        var rounds = Math.Max(1, samples);
+        for (var round = 0; round < rounds; round++)
+        {
+            var sample = entities[round % entities.Count];
+            var query = Query.FromItems(QueryItem.ByTags(Tag.Parse(sample.Tag))).ForTenant(sample.Tenant);
+            var began = Stopwatch.GetTimestamp();
+            var page = await log.ReadByQueryAsync(query, limit: null, cancellationToken: cancellationToken).ConfigureAwait(false);
+            operations.Add(began, Stopwatch.GetTimestamp(), page.Events.Count);
+            if (page.Events.Count != sample.EventCount)
+            {
+                throw new InvalidOperationException(
+                    name + " returned " + page.Events.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                    + " events for " + sample.StreamId + ", expected "
+                    + sample.EventCount.ToString(System.Globalization.CultureInfo.InvariantCulture) + ".");
+            }
+
+            if (!page.TypesResolved)
+                throw new InvalidOperationException("An entity-read query type was not stored.");
+        }
+
+        return operations.Freeze("entity reads", name);
+    }
+
+    private static async Task<CaseResult> FirstEntityReadAfterOpenAsync(
+        EngineEndpoint endpoint,
+        DatasetCatalog catalog,
+        int samples,
+        CancellationToken cancellationToken)
+    {
+        if (catalog.EntityReads102.Count < 1)
+            throw new InvalidOperationException("The catalog has no stream for first entity read after open.");
+
+        var sample = catalog.EntityReads102[0];
+        var query = Query.FromItems(QueryItem.ByTags(Tag.Parse(sample.Tag))).ForTenant(sample.Tenant);
+        var operations = new OperationLog();
+        operations.Start();
+        var rounds = Math.Min(Math.Max(1, samples), 5);
+        for (var round = 0; round < rounds; round++)
+        {
+            IEventLog freshLog = endpoint.Kind == DatabaseKind.Postgres
+                ? await StoreFactory.OpenPgAsync(endpoint.DatabaseConnectionString, cancellationToken).ConfigureAwait(false)
+                : await StoreFactory.OpenSqlAsync(endpoint.DatabaseConnectionString, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                var began = Stopwatch.GetTimestamp();
+                var page = await freshLog.ReadByQueryAsync(query, limit: null, cancellationToken: cancellationToken).ConfigureAwait(false);
+                operations.Add(began, Stopwatch.GetTimestamp(), page.Events.Count);
+                if (page.Events.Count != sample.EventCount)
+                {
+                    throw new InvalidOperationException(
+                        "first entity read after open returned "
+                        + page.Events.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                        + " events for " + sample.StreamId + ", expected "
+                        + sample.EventCount.ToString(System.Globalization.CultureInfo.InvariantCulture) + ".");
+                }
+
+                if (!page.TypesResolved)
+                    throw new InvalidOperationException("A first entity-read query type was not stored.");
+            }
+            finally
+            {
+                await DisposeStoreAsync(freshLog).ConfigureAwait(false);
+            }
+        }
+
+        return operations.Freeze("entity reads", "first entity read after open", throughputFromSamples: true);
     }
 
     private static async Task<List<CaseResult>> AppendStreamsAsync(

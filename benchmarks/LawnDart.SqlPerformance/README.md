@@ -1,6 +1,6 @@
 # SQL performance harness
 
-This folder loads a fixed data set and times four event store workloads on SQL Server and on Postgres. The short Postgres append counter stays in `LawnDart.Postgres.Benchmarks`.
+This folder loads a fixed data set and times event store workloads on SQL Server and on Postgres. The short Postgres append counter stays in `LawnDart.Postgres.Benchmarks`.
 
 Timings are printed only when you run the harness yourself. They are written under `results/`, which is gitignored. The `check` command loads data and runs each workload. On Postgres it prints whether the cold stream load cleared shared buffers. It prints no timings.
 
@@ -10,7 +10,7 @@ Timings are printed only when you run the harness yourself. They are written und
 dotnet run --project benchmarks/LawnDart.SqlPerformance -c Release -- load --save
 ```
 
-The default size is one million events. Pass `--size 10M` for ten million, `--size 100M` for one hundred million, or `--size 1B` for one billion. One billion is accepted for a later machine.
+The default size is one million events. Pass `--size 10M` for ten million, `--size 100M` for one hundred million, or `--size 1B` for one billion. One billion is accepted for a later machine. The usual entity-read cases need at least 384 events.
 
 `--database postgres` or `--database sqlserver` runs one database. The default is both, one after the other.
 
@@ -37,6 +37,8 @@ dotnet run --project benchmarks/LawnDart.SqlPerformance -c Release -- run --from
 
 `--samples` sets how many operations a case records. Catch-up still reads the loaded log.
 
+`--cases entity-reads` runs only the usual entity-read cases listed below. The default is all cases.
+
 The result file is under `results/`. It records the commit, the database, the size, and the timings.
 
 ## Cases
@@ -54,6 +56,8 @@ Queries:
 - `tag`, `tag and type`, `rare type and tag`, `two tags`, and `many tags` (sixteen tags). Each read asks for up to 50 events.
 - `condition recent after`. The same `bench-absent` condition, read from the index, starting after the loaded head. This is a read. No event is written.
 - `condition empty after`. The same read with no start position. This is a read. No event is written.
+- `entity 5`, `entity 102`, and `entity 200`. Each read is one entity tag in one tenant, every matching event, no limit. The load includes streams of those lengths at the default 1M size, and at any smaller size of at least 384 events.
+- `first entity read after open`. Opens a fresh event store instance and times the first entity read of length 102 (up to five rounds). Schema setup is not timed as the read.
 
 `dcb append recent after` writes. `condition recent after` only reads. They are separate cases.
 
