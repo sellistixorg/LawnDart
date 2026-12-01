@@ -72,13 +72,7 @@ public sealed class GeneratorTests
         Assert.Contains(DatasetPlan.EntityReadMedian, generator.StreamLengths);
         Assert.Contains(DatasetPlan.EntityReadLong, generator.StreamLengths);
         var catalog = generator.Catalog();
-        Assert.NotEmpty(catalog.EntityReads5);
-        Assert.NotEmpty(catalog.EntityReads102);
-        Assert.NotEmpty(catalog.EntityReads200);
-        Assert.Equal(5, catalog.EntityReads5[0].EventCount);
-        Assert.Equal(102, catalog.EntityReads102[0].EventCount);
-        Assert.Equal(200, catalog.EntityReads200[0].EventCount);
-        Assert.Equal(catalog.EntityReads5[0].EventCount, catalog.EntityReads5.Min(sample => sample.EventCount));
+        GeneratorChecks.AssertEntityReadsAvoidWrites(catalog);
         Assert.Equal(GeneratorChecks.Fingerprint(plan), GeneratorChecks.Fingerprint(plan));
     }
 
@@ -89,5 +83,39 @@ public sealed class GeneratorTests
         Assert.Equal(WorkloadSet.All, WorkloadSets.Parse("all"));
         Assert.Equal(WorkloadSet.EntityReads, WorkloadSets.Parse("entity-reads"));
         Assert.Throws<ArgumentException>(() => WorkloadSets.Parse("appends"));
+    }
+
+    [Fact]
+    public void Default_one_million_entity_reads_are_outside_the_write_set()
+    {
+        var catalog = new EventGenerator(DatasetPlan.Default).Catalog();
+        var written = WriteSelection.StreamIds(catalog);
+        Assert.Contains("t0:shipment:8f4024fb-d499-4be6-ae7c-75742c29dbc4", written);
+        Assert.DoesNotContain(
+            catalog.EntityReads102,
+            sample => sample.StreamId == "t0:shipment:8f4024fb-d499-4be6-ae7c-75742c29dbc4");
+        GeneratorChecks.AssertEntityReadsAvoidWrites(catalog);
+        Assert.Equal(DatasetPlan.EntityReadSampleLimit, catalog.EntityReads5.Count);
+        Assert.Equal(DatasetPlan.EntityReadSampleLimit, catalog.EntityReads102.Count);
+        Assert.Equal(DatasetPlan.EntityReadSampleLimit, catalog.EntityReads200.Count);
+    }
+
+    [Theory]
+    [InlineData(384)]
+    [InlineData(1000)]
+    [InlineData(20_000)]
+    [InlineData(1_000_000)]
+    public void Entity_read_samples_stay_off_written_streams(long size)
+    {
+        var plan = new DatasetPlan(size, seed: 1, tenants: 8);
+        Assert.True(plan.Size >= DatasetPlan.MinimumEntityReadSize);
+        var catalog = new EventGenerator(plan).Catalog();
+        GeneratorChecks.AssertEntityReadsAvoidWrites(catalog);
+        if (catalog.EntityReads5.Count > 0)
+            Assert.Equal(DatasetPlan.EntityReadShort, catalog.EntityReads5[0].EventCount);
+        if (catalog.EntityReads102.Count > 0)
+            Assert.Equal(DatasetPlan.EntityReadMedian, catalog.EntityReads102[0].EventCount);
+        if (catalog.EntityReads200.Count > 0)
+            Assert.Equal(DatasetPlan.EntityReadLong, catalog.EntityReads200[0].EventCount);
     }
 }

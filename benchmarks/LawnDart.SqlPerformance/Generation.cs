@@ -675,22 +675,26 @@ internal sealed class EventGenerator
 
     private void CollectEntityReads(DatasetCatalog catalog)
     {
-        catalog.EntityReads5 = CollectEntityReads(DatasetPlan.EntityReadShort);
-        catalog.EntityReads102 = CollectEntityReads(DatasetPlan.EntityReadMedian);
-        catalog.EntityReads200 = CollectEntityReads(DatasetPlan.EntityReadLong);
+        var written = WriteSelection.StreamIds(catalog);
+        catalog.EntityReads5 = CollectEntityReads(DatasetPlan.EntityReadShort, written);
+        catalog.EntityReads102 = CollectEntityReads(DatasetPlan.EntityReadMedian, written);
+        catalog.EntityReads200 = CollectEntityReads(DatasetPlan.EntityReadLong, written);
     }
 
-    private List<EntityReadSample> CollectEntityReads(int eventCount)
+    private List<EntityReadSample> CollectEntityReads(int eventCount, HashSet<string> written)
     {
         var matches = new List<EntityReadSample>();
         for (var i = 0; i < _lengths.Length; i++)
         {
             if (_lengths[i] != eventCount)
                 continue;
+            var streamId = StreamId(i);
+            if (written.Contains(streamId))
+                continue;
             var tags = StreamTags(i);
             matches.Add(new EntityReadSample
             {
-                StreamId = StreamId(i),
+                StreamId = streamId,
                 Tenant = Tenant((int)(i % _plan.Tenants)),
                 Tag = tags.Length > 1 ? tags[1] : tags[0],
                 EventCount = eventCount
@@ -739,12 +743,33 @@ internal static class GeneratorChecks
             throw new InvalidOperationException("The catalog max position does not match the size.");
         if (plan.Size >= DatasetPlan.MinimumEntityReadSize)
         {
-            if (catalog.EntityReads5.Count < 1 || catalog.EntityReads5[0].EventCount != DatasetPlan.EntityReadShort)
-                throw new InvalidOperationException("The catalog has no entity-read stream of length 5.");
-            if (catalog.EntityReads102.Count < 1 || catalog.EntityReads102[0].EventCount != DatasetPlan.EntityReadMedian)
-                throw new InvalidOperationException("The catalog has no entity-read stream of length 102.");
-            if (catalog.EntityReads200.Count < 1 || catalog.EntityReads200[0].EventCount != DatasetPlan.EntityReadLong)
-                throw new InvalidOperationException("The catalog has no entity-read stream of length 200.");
+            AssertEntityReadList(catalog.EntityReads5, DatasetPlan.EntityReadShort, "5");
+            AssertEntityReadList(catalog.EntityReads102, DatasetPlan.EntityReadMedian, "102");
+            AssertEntityReadList(catalog.EntityReads200, DatasetPlan.EntityReadLong, "200");
+            AssertEntityReadsAvoidWrites(catalog);
+        }
+    }
+
+    public static void AssertEntityReadList(IReadOnlyList<EntityReadSample> samples, int eventCount, string name)
+    {
+        if (samples.Any(sample => sample.EventCount != eventCount))
+        {
+            throw new InvalidOperationException(
+                "An entity-read stream listed as length " + name + " has a different event count.");
+        }
+    }
+
+    public static void AssertEntityReadsAvoidWrites(DatasetCatalog catalog)
+    {
+        var written = WriteSelection.StreamIds(catalog);
+        foreach (var sample in catalog.EntityReads5.Concat(catalog.EntityReads102).Concat(catalog.EntityReads200))
+        {
+            if (written.Contains(sample.StreamId))
+            {
+                throw new InvalidOperationException(
+                    "Entity-read sample " + sample.StreamId
+                    + " is also used by an append or hot-stream case.");
+            }
         }
     }
 
