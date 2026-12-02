@@ -112,7 +112,6 @@ internal static class WorkloadSets
 internal static class Workloads
 {
     private static readonly byte[] Payload = PayloadFactory.Make("order-placed", 1, 400);
-    private static readonly int[] Writers = [1, 8, 16, 32, 128];
 
     public static async Task<List<CaseResult>> RunAsync(
         EngineEndpoint endpoint,
@@ -156,7 +155,7 @@ internal static class Workloads
 
         var streams = catalog.Streams.Where(stream => stream.Id != catalog.HotStreamId).ToList();
         var loadStreams = streams.Where(stream => stream.SnapshotVersion > 0 && stream.SnapshotVersion < stream.Version).ToList();
-        if (loadStreams.Count < 1 || streams.Count < Writers[^1])
+        if (loadStreams.Count < 1 || streams.Count < WriteSelection.StreamWriterCounts[^1])
             throw new InvalidOperationException("Not enough loaded streams for the append and read workloads.");
         results.AddRange(await StreamLoadsAsync(log, snapshots, endpoint, loadStreams, samples, cancellationToken).ConfigureAwait(false));
         results.Add(await FirstReadAfterRestartAsync(endpoint, catalog, samples, cancellationToken).ConfigureAwait(false));
@@ -294,7 +293,7 @@ internal static class Workloads
         // for plan compilation and for the pages the append path keeps hot.
         // Write those before the clock starts.
         versions[streams[0].Id] = await WarmAppendPathAsync(log, streams[0], cancellationToken).ConfigureAwait(false);
-        foreach (var writers in Writers)
+        foreach (var writers in WriteSelection.StreamWriterCounts)
         {
             if (streams.Count < writers)
                 throw new InvalidOperationException("Not enough loaded streams for the append writers.");

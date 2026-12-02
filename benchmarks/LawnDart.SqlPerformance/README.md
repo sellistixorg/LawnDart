@@ -56,7 +56,7 @@ Queries:
 - `tag`, `tag and type`, `rare type and tag`, `two tags`, and `many tags` (sixteen tags). Each read asks for up to 50 events.
 - `condition recent after`. The same `bench-absent` condition, read from the index, starting after the loaded head. This is a read. No event is written.
 - `condition empty after`. The same read with no start position. This is a read. No event is written.
-- `entity 5`, `entity 102`, and `entity 200`. Each read is one entity tag in one tenant, every matching event, no limit. The load includes streams of those lengths at the default 1M size, and at any smaller size of at least 384 events.
+- `entity 5`, `entity 102`, and `entity 200`. Each read is one entity tag in one tenant, every matching event, no limit. The load includes streams of those lengths at the default 1M size, and at any smaller size of at least 384 events. The samples are taken only from streams that the append, hot-stream, and other writing cases do not write.
 - `first entity read after open`. Opens a fresh event store instance and times the first entity read of length 102 (up to five rounds). Schema setup is not timed as the read.
 
 `dcb append recent after` writes. `condition recent after` only reads. They are separate cases.
