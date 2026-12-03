@@ -6,8 +6,8 @@ namespace LawnDart.EventSourcing.SqlServer;
 internal static class SqlServerColumnLimits
 {
     /// <summary>
-    /// <c>Streams.StreamId</c> is <c>NVARCHAR(255)</c>. Events and snapshots store
-    /// <c>StreamKey</c> instead of the text.
+    /// <c>streams.stream_id</c> is <c>NVARCHAR(255)</c>. Events and snapshots store
+    /// <c>stream_key</c> instead of the text.
     /// </summary>
     internal const int StreamId = 255;
 

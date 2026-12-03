@@ -829,7 +829,7 @@ internal static class Workloads
         var sql = new SqlConnection(endpoint.DatabaseConnectionString);
         await sql.OpenAsync(cancellationToken).ConfigureAwait(false);
         var sqlTransaction = (SqlTransaction)await sql.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        await using (var insert = new SqlCommand("INSERT INTO dbo.AppendFence DEFAULT VALUES", sql, sqlTransaction))
+        await using (var insert = new SqlCommand("INSERT INTO dbo.append_fence DEFAULT VALUES", sql, sqlTransaction))
             await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         return new HeldConnection(async () =>
         {

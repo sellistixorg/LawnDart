@@ -3,7 +3,7 @@ using System.Collections.Concurrent;
 namespace LawnDart.EventSourcing.SqlServer.EventStore;
 
 /// <summary>
-/// Process-local map from tag text to the id stored in <c>TagRegistry</c>.
+/// Process-local map from tag text to the id stored in <c>tags</c>.
 /// An id does not change once it is assigned.
 /// </summary>
 internal sealed class TagIdCache

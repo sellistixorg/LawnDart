@@ -55,8 +55,11 @@ that is running: `PostgresEventStore.InitializeSchemaAsync`,
 `SqlServerOutboxWriter.InitializeSchemaAsync`,
 `PostgresInboxStore.InitializeSchemaAsync`, and
 `SqlServerInboxStore.InitializeSchemaAsync`.
-`SqlServerEventStore.InitializeSchemaAsync` reads the events stamp. A stamp
-the call does not accept stops that call.
+`SqlServerEventStore.InitializeSchemaAsync` reads the `schema_info` stamp and the
+table layout under one lock, in one transaction, and writes the stamp last. A stamp
+with another format, a format 7 stamp with another layout, and store tables
+with no stamp all stop that call, and the schema is left as it was. When `SchemaName` is
+not set and the old `dbo` schema holds a store, the call stops too and says to set `SchemaName`.
 
 Projection setup on Postgres and on SQL Server has no stamp. It creates
 objects that are missing. Postgres projection setup also replaces
@@ -89,7 +92,7 @@ Package: `LawnDart.EventSourcing.SqlServer`.
 |---|---|
 | `SqlServerEventStore.InitializeSchemaAsync` | Schema, events, streams, tags, and snapshot tables |
 | `SqlServerOutboxWriter.InitializeSchemaAsync` | Outbox table |
-| `SqlServerSnapshotStore.InitializeSchemaAsync` | `EventSnapshots` and `DcbSnapshots` |
+| `SqlServerSnapshotStore.InitializeSchemaAsync` | `event_snapshots` and `dcb_snapshots` |
 
 The event store call also creates the snapshot tables. The outbox writer is
 a separate call. Use a connection that can change the schema.
@@ -228,15 +231,16 @@ need `USAGE` on the schema.
 
 | Call | What it reads |
 |---|---|
-| `SqlServerEventStore.VerifySchemaAsync`, `VerifySqlServerEventStoreAsync` | Events stamp `LawnDart_SchemaFormat`, tables, the clustered position key, `IX_Events_StreamKey_Version`, `UX_TenantId_EventId`, `StreamKey`, `StreamIdBin`, `UX_StreamIdBin`, `UX_Streams_StreamKey`, `TagRegistry`, `EventTags.TagId`, `EventTags.EventTypeId`, `StreamTags.TagId`, `StreamTags.StreamKey`, and the stream tag trigger |
+| `SqlServerEventStore.VerifySchemaAsync`, `VerifySqlServerEventStoreAsync` | The `schema_info` stamp, the tables, the sequences, `pk_events`, `ix_events_stream`, `ix_events_type`, `ix_events_tenant` (shared tenancy), `ix_streams_aggregate_type`, `ix_streams_stream_id`, and `ix_stream_tags_stream` |
 | `SqlServerOutboxWriter.VerifySchemaAsync` | Outbox stamp `LawnDart_OutboxSchemaFormat` and the outbox table |
-| `SqlServerSnapshotStore.VerifySchemaAsync` | `EventSnapshots` and `DcbSnapshots` |
+| `SqlServerSnapshotStore.VerifySchemaAsync` | `event_snapshots` and `dcb_snapshots` |
 | `SqlViewStore.VerifySchemaAsync`, `SqlCheckpointStore.VerifySchemaAsync`, `VerifySqlProjectionStoresAsync` | `ProjectionViews` and `ProjectionCheckpoints` |
 | `SqlServerInboxStore.VerifySchemaAsync`, `VerifySqlInboxStoreAsync` | Inbox stamp `LawnDart_InboxSchemaFormat` and the inbox table |
 
 A login that only reads needs a database user. Grant `VIEW DEFINITION` on
-the schema to that user. That grant shows the objects and the format stamp.
-The check does not read table rows. Without the grant, the check throws and
+the schema to that user. That grant shows the objects. The SQL Server event
+store also keeps its format stamp in a row of `schema_info`, so that user needs
+`SELECT` on that one table. The check reads no other table rows. Without the grant, the check throws and
 says the login lacks permission to read the schema definition. When the
 schema is not there, the message says the schema does not exist, or the
 login cannot read its definition.

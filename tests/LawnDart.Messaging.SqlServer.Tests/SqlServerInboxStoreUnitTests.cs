@@ -8,10 +8,10 @@ namespace LawnDart.Messaging.SqlServer.Tests;
 public class SqlServerInboxStoreOptionsTests
 {
     [Fact]
-    public void Defaults_are_dbo_Inbox()
+    public void Defaults_are_lawndart_Inbox()
     {
         var options = new SqlServerInboxStoreOptions();
-        Assert.Equal("dbo", options.SchemaName);
+        Assert.Equal("lawndart", options.SchemaName);
         Assert.Equal("Inbox", options.TableName);
         Assert.Equal(string.Empty, options.ConnectionString);
     }
@@ -61,7 +61,7 @@ public class SqlInboxStoreRegistrationTests
         using var provider = services.BuildServiceProvider();
         var inbox = provider.GetRequiredService<IInboxStore>();
         var store = Assert.IsType<SqlServerInboxStore>(inbox);
-        Assert.Equal("[dbo].[Inbox]", store.QualifiedTableName);
+        Assert.Equal("[lawndart].[Inbox]", store.QualifiedTableName);
     }
 
     [Theory]

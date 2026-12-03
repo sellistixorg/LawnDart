@@ -85,9 +85,8 @@ public class SqlServerSubscriptionTests : IAsyncLifetime
         var store = new SqlServerEventStore(
             _connectionString,
             null,
-            "Events",
-            "Streams",
-            true,
+            "events",
+            "streams",
             new SqlServerEventStoreOptions
             {
                 Tenancy = Tenancy.Single,
@@ -112,7 +111,7 @@ public class SqlServerSubscriptionTests : IAsyncLifetime
         var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
         await using var transactionDisposal = transaction.ConfigureAwait(false);
         await using (var insert = new SqlCommand(
-            "INSERT INTO [" + schema + "].[AppendFence] DEFAULT VALUES", connection, transaction))
+            "INSERT INTO [" + schema + "].[append_fence] DEFAULT VALUES", connection, transaction))
             await insert.ExecuteNonQueryAsync();
 
         var appended = await log.AppendAsync(StreamId.Parse(stream), [new AppendEvent("hidden-probe", new byte[] { 2 })]);
@@ -160,9 +159,8 @@ public class SqlServerSubscriptionTests : IAsyncLifetime
         new(
             _connectionString,
             null,
-            "Events",
-            "Streams",
-            true,
+            "events",
+            "streams",
             new SqlServerEventStoreOptions
             {
                 Tenancy = Tenancy.Single,

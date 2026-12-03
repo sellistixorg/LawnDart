@@ -7,35 +7,47 @@ namespace LawnDart.EventSourcing.SqlServer.EventStore;
 
 /// <summary>
 /// Builds DCB <see cref="Query"/> SQL. Tag items are driven from the
-/// <c>EventTags</c> clustered index (seek + intersection join) by tag id.
-/// A tag item filters <c>EventTypeId</c> on that row. The events table is
-/// joined to return the matching rows, and for a timestamp or partition filter.
-/// <c>Events.Tags</c> is a read projection and is never filtered.
+/// <c>event_tags</c> clustered index (seek + intersection join) by tag id.
+/// A tag item filters <c>event_type_id</c> on that row. The events table is
+/// joined to return the matching rows, and for a tenant, timestamp or partition filter.
+/// <c>events.tags</c> is a read projection and is never filtered. The stream registry is
+/// joined with an outer join, because a dynamic consistency boundary event has no stream row.
+/// The tenant filter is a tenant key, resolved by the caller.
 /// </summary>
 internal static class DcbQuerySql
 {
     internal const string EventColumns =
-        "s.StreamId, e.Version, e.SequencePosition, e.EventTypeId, e.EventData, e.SchemaVersion, e.CodecId, e.Tags, e.Metadata, e.Timestamp";
+        "s.stream_id, e.version, e.global_position, e.event_type_id, e.payload, e.schema_version, e.codec_id, e.tags, e.metadata, e.recorded_at, e.tenant_key, e.stream_key";
 
     /// <summary>
     /// One seek per event. A hash of the stream registry would read every stream
     /// before a short page stopped.
     /// </summary>
-    private static string StreamJoin(string qRegistry) =>
-        $"INNER LOOP JOIN {qRegistry} s ON s.StreamKey = e.StreamKey";
+    /// <remarks>
+    /// After the read horizon gave up on an open write, the events read skips the rows that write
+    /// holds. The join skips locked stream rows too. A committed event whose stream row is locked by
+    /// another writer then comes back with no stream id, and <c>MaterializeAsync</c> reads that id
+    /// with a plain query.
+    /// </remarks>
+    private static string StreamJoin(string qRegistry, bool skipLocked) =>
+        $"LEFT LOOP JOIN {qRegistry} s{(skipLocked ? " WITH (READPAST)" : "")} ON s.stream_key = e.stream_key";
 
     /// <summary>
     /// Rows whose rowversion is still owned by an open transaction, or that
     /// were written after the oldest open rowversion, stay out of the result.
     /// Callers omit this predicate after <c>ReadHorizonGracePeriod</c> elapses.
     /// </summary>
-    internal const string StableHorizon = "e.[RowVersion] < MIN_ACTIVE_ROWVERSION()";
+    internal const string StableHorizon = "e.[row_version] < MIN_ACTIVE_ROWVERSION()";
 
     /// <summary>
     /// Lookup of one event by global position. The seek uses the clustered position key.
     /// </summary>
+    /// <remarks>
+    /// The lookup names the primary key on position. Without that name, a tenant-scoped
+    /// read can look each event up twice: once by tenant, then again by position.
+    /// </remarks>
     private static string EventsLookupHint(bool applyStableHorizon)
-        => applyStableHorizon ? " WITH (FORCESEEK)" : " WITH (READPAST, FORCESEEK)";
+        => applyStableHorizon ? " WITH (INDEX(1), FORCESEEK)" : " WITH (READPAST, INDEX(1), FORCESEEK)";
 
     /// <summary>
     /// Seek of one tag id. A later tag in the same item is a point seek on
@@ -68,20 +80,20 @@ internal static class DcbQuerySql
         int? limit,
         Mode mode,
         bool applyStableHorizon = true,
-        string? tenantId = null)
+        int? tenantKey = null)
     {
         ArgumentNullException.ThrowIfNull(resolveTypeId);
         ArgumentNullException.ThrowIfNull(resolveTagId);
 
         var parameters = new List<SqlParameter>();
-        if (tenantId is not null)
-            parameters.Add(new SqlParameter("@TenantId", SqlDbType.NVarChar, 100) { Value = tenantId });
+        if (tenantKey is not null)
+            parameters.Add(new SqlParameter("@TenantKey", SqlDbType.Int) { Value = tenantKey.Value });
         AddWindowParameters(parameters, fromSequencePosition, toSequencePosition, toTimestamp);
 
         var items = query.Items;
         if (items.Count == 0)
         {
-            var allSql = BuildEventsScan(qTable, qRegistry, tenantId is not null, fromSequencePosition, toSequencePosition, toTimestamp, limit, mode, parameters, applyStableHorizon);
+            var allSql = BuildEventsScan(qTable, qRegistry, tenantKey is not null, fromSequencePosition, toSequencePosition, toTimestamp, limit, mode, parameters, applyStableHorizon);
             return new Result(allSql, parameters);
         }
 
@@ -90,7 +102,7 @@ internal static class DcbQuerySql
         {
             var source = BuildItemSource(
                 qTable, qTags, items[i], i, resolveTypeId, resolveTagId,
-                tenantId is not null, fromSequencePosition, toSequencePosition, toTimestamp, parameters, applyStableHorizon);
+                tenantKey is not null, fromSequencePosition, toSequencePosition, toTimestamp, parameters, applyStableHorizon);
             if (source is { } built)
                 sources.Add(built);
         }
@@ -142,7 +154,7 @@ internal static class DcbQuerySql
         if (mode == Mode.MaxSequence)
         {
             return $"""
-                SELECT ISNULL(MAX(e.SequencePosition), 0)
+                SELECT ISNULL(MAX(e.global_position), 0)
                 FROM {qTable} e{readPast}
                 {where}
                 """;
@@ -151,9 +163,9 @@ internal static class DcbQuerySql
         var sql = $"""
             SELECT {EventColumns}
             FROM {qTable} e{readPast}
-            {StreamJoin(qRegistry)}
+            {StreamJoin(qRegistry, !applyStableHorizon)}
             {where}
-            ORDER BY e.SequencePosition
+            ORDER BY e.global_position
             """;
         return AppendFetch(sql, limit, parameters);
     }
@@ -235,44 +247,44 @@ internal static class DcbQuerySql
                 // Point seek on (tag id, position). A hash of every row for the tag
                 // would read the whole tag before the page limit stops it.
                 from.Append(" INNER LOOP JOIN ").Append(qTags).Append(' ').Append(alias).Append(tagHint)
-                    .Append(" ON ").Append(alias).Append(".TagId = ").Append(paramName)
-                    .Append(" AND ").Append(alias).Append(".GlobalSequencePosition = et").Append(itemIndex)
-                    .Append("_0.GlobalSequencePosition");
+                    .Append(" ON ").Append(alias).Append(".tag_id = ").Append(paramName)
+                    .Append(" AND ").Append(alias).Append(".global_position = et").Append(itemIndex)
+                    .Append("_0.global_position");
                 parameters.Add(new SqlParameter(paramName, tagIds[j]));
             }
 
             var tag0 = $"@Tag{itemIndex}_0";
-            where.Append(" AND et").Append(itemIndex).Append("_0.TagId = ").Append(tag0);
+            where.Append(" AND et").Append(itemIndex).Append("_0.tag_id = ").Append(tag0);
             parameters.Add(new SqlParameter(tag0, tagIds[0]));
-            AppendSequenceWindow(where, $"et{itemIndex}_0.GlobalSequencePosition", fromSequencePosition, toSequencePosition);
-            AppendTypeIn(where, $"et{itemIndex}_0.EventTypeId", typeIds, itemIndex, parameters);
-            seqColumn = $"et{itemIndex}_0.GlobalSequencePosition";
+            AppendSequenceWindow(where, $"et{itemIndex}_0.global_position", fromSequencePosition, toSequencePosition);
+            AppendTypeIn(where, $"et{itemIndex}_0.event_type_id", typeIds, itemIndex, parameters);
+            seqColumn = $"et{itemIndex}_0.global_position";
 
             if (needsEvents)
             {
                 from.Append(" INNER LOOP JOIN ").Append(qTable).Append(" e").Append(EventsLookupHint(applyStableHorizon))
-                    .Append(" ON e.SequencePosition = et")
-                    .Append(itemIndex).Append("_0.GlobalSequencePosition");
+                    .Append(" ON e.global_position = et")
+                    .Append(itemIndex).Append("_0.global_position");
                 if (filterTenant)
-                    where.Append(" AND e.TenantId = @TenantId");
+                    where.Append(" AND e.tenant_key = @TenantKey");
                 if (toTimestamp.HasValue)
-                    where.Append(" AND e.Timestamp <= @ToTimestamp");
+                    where.Append(" AND e.recorded_at <= @ToTimestamp");
                 AppendPartition(where, item, itemIndex, parameters);
-                seqColumn = "e.SequencePosition";
+                seqColumn = "e.global_position";
             }
         }
         else
         {
             from.Append(qTable).Append(" e").Append(readPast);
             if (filterTenant)
-                where.Append(" AND e.TenantId = @TenantId");
-            AppendSequenceWindow(where, "e.SequencePosition", fromSequencePosition, toSequencePosition);
+                where.Append(" AND e.tenant_key = @TenantKey");
+            AppendSequenceWindow(where, "e.global_position", fromSequencePosition, toSequencePosition);
             if (toTimestamp.HasValue)
-                where.Append(" AND e.Timestamp <= @ToTimestamp");
+                where.Append(" AND e.recorded_at <= @ToTimestamp");
 
-            AppendTypeIn(where, "e.EventTypeId", typeIds, itemIndex, parameters);
+            AppendTypeIn(where, "e.event_type_id", typeIds, itemIndex, parameters);
             AppendPartition(where, item, itemIndex, parameters);
-            seqColumn = "e.SequencePosition";
+            seqColumn = "e.global_position";
         }
 
         if (applyStableHorizon && needsEvents)
@@ -303,7 +315,7 @@ internal static class DcbQuerySql
                       AND EXISTS (
                         SELECT 1
                         FROM {qTable} e{lookup}
-                        WHERE e.SequencePosition = {source.SequenceColumn}
+                        WHERE e.global_position = {source.SequenceColumn}
                           {horizonAnd}
                       )
                     """;
@@ -322,7 +334,7 @@ internal static class DcbQuerySql
             sql = $"""
                 SELECT {EventColumns}
                 FROM {source.FromClause}
-                {StreamJoin(qRegistry)}
+                {StreamJoin(qRegistry, !applyStableHorizon)}
                 {source.WhereClause}
                 ORDER BY {source.SequenceColumn}
                 """;
@@ -332,8 +344,8 @@ internal static class DcbQuerySql
             sql = $"""
                 SELECT {EventColumns}
                 FROM {source.FromClause}
-                INNER LOOP JOIN {qTable} e{lookup} ON e.SequencePosition = {source.SequenceColumn}
-                {StreamJoin(qRegistry)}
+                INNER LOOP JOIN {qTable} e{lookup} ON e.global_position = {source.SequenceColumn}
+                {StreamJoin(qRegistry, !applyStableHorizon)}
                 {source.WhereClause}
                   {horizonAnd}
                 ORDER BY {source.SequenceColumn}
@@ -368,11 +380,11 @@ internal static class DcbQuerySql
         if (mode == Mode.MaxSequence)
         {
             return $"""
-                SELECT ISNULL(MAX(e.SequencePosition), 0)
+                SELECT ISNULL(MAX(e.global_position), 0)
                 FROM (
                 {union}
                 ) m
-                INNER LOOP JOIN {qTable} e{lookup} ON e.SequencePosition = m.SequencePosition
+                INNER LOOP JOIN {qTable} e{lookup} ON e.global_position = m.SequencePosition
                 WHERE 1 = 1
                   {horizonAnd}
                 """;
@@ -383,11 +395,11 @@ internal static class DcbQuerySql
             FROM (
             {union}
             ) m
-            INNER LOOP JOIN {qTable} e{lookup} ON e.SequencePosition = m.SequencePosition
-            {StreamJoin(qRegistry)}
+            INNER LOOP JOIN {qTable} e{lookup} ON e.global_position = m.SequencePosition
+            {StreamJoin(qRegistry, !applyStableHorizon)}
             WHERE 1 = 1
               {horizonAnd}
-            ORDER BY e.SequencePosition
+            ORDER BY e.global_position
             """;
         return AppendFetch(sql, limit, parameters);
     }
@@ -414,12 +426,12 @@ internal static class DcbQuerySql
     {
         var where = new StringBuilder("WHERE 1=1");
         if (filterTenant)
-            where.Append(" AND ").Append(alias).Append(".TenantId = @TenantId");
-        AppendSequenceWindow(where, $"{alias}.SequencePosition", fromSequencePosition, toSequencePosition);
+            where.Append(" AND ").Append(alias).Append(".tenant_key = @TenantKey");
+        AppendSequenceWindow(where, $"{alias}.global_position", fromSequencePosition, toSequencePosition);
         if (toTimestamp.HasValue)
-            where.Append(" AND ").Append(alias).Append(".Timestamp <= @ToTimestamp");
+            where.Append(" AND ").Append(alias).Append(".recorded_at <= @ToTimestamp");
         if (applyStableHorizon)
-            where.Append(" AND ").Append(alias).Append(".[RowVersion] < MIN_ACTIVE_ROWVERSION()");
+            where.Append(" AND ").Append(alias).Append(".[row_version] < MIN_ACTIVE_ROWVERSION()");
         return where.ToString();
     }
 
@@ -453,7 +465,7 @@ internal static class DcbQuerySql
         if (item.PartitionFilter is not { } pf)
             return;
 
-        where.Append(" AND (e.PartitionHash % @TotalInstances").Append(itemIndex)
+        where.Append(" AND (e.partition_hash % @TotalInstances").Append(itemIndex)
             .Append(") = @NodeInstance").Append(itemIndex);
         parameters.Add(new SqlParameter($"@TotalInstances{itemIndex}", pf.TotalInstances));
         parameters.Add(new SqlParameter($"@NodeInstance{itemIndex}", pf.NodeInstance));

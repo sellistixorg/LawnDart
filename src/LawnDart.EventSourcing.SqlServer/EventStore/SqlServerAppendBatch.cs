@@ -18,32 +18,17 @@ public partial class SqlServerEventStore
 
     private readonly record struct AppendBatchOutcome(
         AppendResult Result,
-        string? TenantId,
+        int TenantKey,
+        string TenantText,
         IReadOnlyList<(string Tag, int Id)> LearnedTags);
 
     private readonly record struct WrittenTag(string Text, string Expression, bool Learned);
-
-    /// <summary>
-    /// Status of the registry row that holds the key of a dynamic consistency boundary stream.
-    /// Listings read only <c>Active</c> rows, so this row stays out of them.
-    /// </summary>
-    internal const string DcbStreamStatus = "Dcb";
 
     /// <summary>Raised when a tag id cannot be stored. The append wrote nothing.</summary>
     internal const int AppendTagRegistrationError = 51209;
 
     /// <summary>
-    /// Raised when the registry row of a dynamic consistency boundary stream is missing.
-    /// The append wrote nothing. The caller creates the row and tries again.
-    /// </summary>
-    internal const int DcbStreamRowMissingError = 51210;
-
-    /// <summary>Clears the flag that tells the stream-tag trigger to return. Run before a batch abort.</summary>
-    private const string ClearStreamTagSkipSql =
-        "EXEC sp_set_session_context @key = N'LawnDart.SkipStreamTags', @value = NULL;";
-
-    /// <summary>
-    /// One round trip. Locks, the condition or version check, one position range,
+    /// One round trip. Locks, the tenant key, the condition or version check, one position range,
     /// and the inserts all run in this command. Commit is a later call.
     /// A rejected check does not reserve positions.
     /// </summary>
@@ -59,35 +44,28 @@ public partial class SqlServerEventStore
         bool isDcb,
         CancellationToken cancellationToken)
     {
+        var tenantText = TenantKey.ForStream(streamId, _options.Tenancy, _options.SingleTenantId);
         var parameters = new List<SqlParameter>();
         var sql = new StringBuilder();
         sql.AppendLine("SET NOCOUNT ON;");
-        // The stream-tag trigger reads this and returns. The batch inserts those rows from the ids it already holds.
-        sql.AppendLine("EXEC sp_set_session_context @key = N'LawnDart.SkipStreamTags', @value = 1;");
         AppendLockStatements(sql, parameters, AppendLockPlan(envelopes, condition));
+        AppendTenantKeyLookup(sql, parameters, tenantText);
         if (condition is not null)
             AppendConditionCheck(sql, parameters, condition, conditionTenant);
 
         var writtenTags = AppendWrittenTagRegistration(sql, parameters, envelopes);
 
         if (isDcb)
-            AppendDcbStreamRow(sql);
+            AppendDcbStreamKey(sql);
         else
             AppendStreamRowLock(sql);
 
         sql.AppendLine(
             $"""
-            IF @streamKey IS NULL
-            BEGIN
-                {ClearStreamTagSkipSql}
-                THROW 51208, N'The stream row could not be locked.', 1;
-            END
-
             IF @HasExpected = 1 AND @current <> @Expected
             BEGIN
                 DECLARE @versionMessage nvarchar(200) =
                     CONCAT(N'Expected version ', @Expected, N' but current version is ', @current);
-                {ClearStreamTagSkipSql}
                 THROW {AppendVersionConflictError}, @versionMessage, 1;
             END
 
@@ -124,22 +102,19 @@ public partial class SqlServerEventStore
             AppendOutboxRows(sql, parameters, envelopes, eventIds);
 
         // Stream appends store the last event version. A dynamic consistency boundary
-        // append leaves its stream row alone.
-        // Tags are rewritten only when this append adds one. The stream-tag
-        // trigger then stays out of the hot path.
+        // append has no stream row.
         if (!isDcb)
             AppendStreamRowUpdate(sql, writtenTags);
 
         sql.AppendLine(
             $"""
-            DELETE FROM {_qFence} WHERE Id = @fenceId;
-            EXEC sp_set_session_context @key = N'LawnDart.SkipStreamTags', @value = NULL;
+            DELETE FROM {_qFence} WHERE id = @fenceId;
 
             SELECT
                 @first AS FirstPosition,
                 @increment AS Increment,
                 @start AS StartVersion,
-                @eventTenant AS EventTenant;
+                @tenantKey AS TenantKey;
             """);
 
         if (learnedTags.Count > 0)
@@ -156,9 +131,7 @@ public partial class SqlServerEventStore
             sql.AppendLine(") AS v(Ord, TagId) ORDER BY Ord;");
         }
 
-        var tenantId = AppendTenantRules.ResolveStreamStorageTenant(streamId, _options.Tenancy, _options.SingleTenantId);
         parameters.Add(new SqlParameter("@StreamId", SqlDbType.NVarChar, 255) { Value = streamId });
-        parameters.Add(new SqlParameter("@TenantId", SqlDbType.NVarChar, 100) { Value = (object?)tenantId ?? DBNull.Value });
         parameters.Add(new SqlParameter("@AggregateType", SqlDbType.NVarChar, 100) { Value = ExtractAggregateType(streamId) });
         parameters.Add(new SqlParameter("@AggregateId", SqlDbType.UniqueIdentifier)
         {
@@ -173,13 +146,6 @@ public partial class SqlServerEventStore
         {
             Value = PartitionHashUtility.GetDeterministicHashCode(streamId)
         });
-        if (!isDcb)
-        {
-            parameters.Add(new SqlParameter("@NewTags", SqlDbType.NVarChar, -1)
-            {
-                Value = JsonSerializer.Serialize(UnionTags(envelopes), _jsonOptions)
-            });
-        }
 
         var command = new SqlCommand(sql.ToString(), connection, transaction);
         await using var commandDisposal = command.ConfigureAwait(false);
@@ -192,9 +158,7 @@ public partial class SqlServerEventStore
         var first = reader.GetInt64(reader.GetOrdinal("FirstPosition"));
         var increment = reader.GetInt64(reader.GetOrdinal("Increment"));
         var start = reader.GetInt64(reader.GetOrdinal("StartVersion"));
-        var eventTenant = reader.IsDBNull(reader.GetOrdinal("EventTenant"))
-            ? null
-            : reader.GetString(reader.GetOrdinal("EventTenant"));
+        var tenantKey = reader.GetInt32(reader.GetOrdinal("TenantKey"));
         if (increment < 1)
             throw new InvalidOperationException("The event sequence increment must be a positive whole number.");
 
@@ -224,68 +188,51 @@ public partial class SqlServerEventStore
         var result = isDcb
             ? new AppendResult(positions)
             : new AppendResult(positions, null, start + envelopes.Count - 1);
-        return new AppendBatchOutcome(result, eventTenant, learned);
+        return new AppendBatchOutcome(result, tenantKey, tenantText, learned);
     }
 
     /// <summary>
-    /// Updates the stream row after a stream append: last version, last position, count,
-    /// and the tag list when this append adds a tag. Then writes the new stream tag rows.
+    /// Reads the tenant key of the tenant text, and adds the tenants row when it is missing.
+    /// The insert runs under an exclusive lock held to the end of the transaction, so two
+    /// appends for a new tenant do not collide.
+    /// </summary>
+    private void AppendTenantKeyLookup(StringBuilder sql, List<SqlParameter> parameters, string tenantText)
+    {
+        var gate = "LawnDart.tenant:" + _schemaName + ":" + tenantText;
+        if (gate.Length > 255)
+            gate = gate[..255];
+        parameters.Add(new SqlParameter("@TenantText", SqlDbType.NVarChar, 100) { Value = tenantText });
+        parameters.Add(new SqlParameter("@TenantGate", SqlDbType.NVarChar, 255) { Value = gate });
+        sql.AppendLine(
+            $"""
+            DECLARE @tenantKey int = (SELECT tenant_key FROM {_qTenants} WHERE tenant_id = @TenantText);
+            IF @tenantKey IS NULL
+            BEGIN
+                EXEC @lockCode = sp_getapplock @Resource = @TenantGate, @LockMode = N'Exclusive', @LockOwner = N'Transaction';
+                IF @lockCode < 0 BEGIN SET @lockMessage = CONCAT(N'Append lock not granted, code ', @lockCode); THROW {AppendLockNotGrantedError}, @lockMessage, 1; END
+                SET @tenantKey = (SELECT tenant_key FROM {_qTenants} WHERE tenant_id = @TenantText);
+                IF @tenantKey IS NULL
+                BEGIN
+                    INSERT INTO {_qTenants} (tenant_id) VALUES (@TenantText);
+                    SET @tenantKey = CONVERT(int, SCOPE_IDENTITY());
+                END
+            END
+            """);
+    }
+
+    /// <summary>
+    /// Updates the stream row after a stream append: last version, last position and count.
+    /// Then writes the stream tag rows this stream does not have yet.
     /// </summary>
     private void AppendStreamRowUpdate(StringBuilder sql, IReadOnlyList<WrittenTag> writtenTags)
         => sql.AppendLine(
             $"""
-            DECLARE @registryVersion bigint = @start + @EventCount - 1;
-            DECLARE @lastPosition bigint = @first + (CONVERT(bigint, @EventCount) - 1) * @increment;
-            IF EXISTS (
-                SELECT 1
-                FROM OPENJSON(@NewTags) AS n
-                WHERE NOT EXISTS (
-                    SELECT 1
-                    FROM OPENJSON(CASE WHEN ISJSON(@existingTags) = 1 THEN @existingTags ELSE N'[]' END) AS e
-                    WHERE e.[value] COLLATE {TagCollation} = n.[value] COLLATE {TagCollation}
-                )
-            )
-            BEGIN
-                DECLARE @merged nvarchar(max);
-                ;WITH src AS (
-                    SELECT CONVERT(nvarchar(4000), j.[value]) AS tag, CONVERT(int, j.[key]) AS pos
-                    FROM OPENJSON(CASE WHEN ISJSON(@existingTags) = 1 THEN @existingTags ELSE N'[]' END) AS j
-                    UNION ALL
-                    SELECT CONVERT(nvarchar(4000), j.[value]) AS tag, 1000000 + CONVERT(int, j.[key]) AS pos
-                    FROM OPENJSON(@NewTags) AS j
-                ),
-                ranked AS (
-                    SELECT tag, pos,
-                           ROW_NUMBER() OVER (
-                               PARTITION BY tag COLLATE {TagCollation}
-                               ORDER BY pos) AS rn
-                    FROM src
-                    WHERE tag IS NOT NULL AND tag <> N''
-                )
-                SELECT @merged = N'[' + ISNULL(STUFF((
-                    SELECT N',"' + STRING_ESCAPE(tag, 'json') + N'"'
-                    FROM ranked
-                    WHERE rn = 1
-                    ORDER BY pos
-                    FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)'), 1, 1, N''), N'') + N']';
-
-                UPDATE {_qRegistry}
-                SET CurrentVersion = @registryVersion,
-                    LastSequencePosition = @lastPosition,
-                    LastEventAt = @Now,
-                    EventCount = EventCount + @EventCount,
-                    Tags = @merged
-                WHERE StreamId = @StreamId;
-            END
-            ELSE
-            BEGIN
-                UPDATE {_qRegistry}
-                SET CurrentVersion = @registryVersion,
-                    LastSequencePosition = @lastPosition,
-                    LastEventAt = @Now,
-                    EventCount = EventCount + @EventCount
-                WHERE StreamId = @StreamId;
-            END
+            UPDATE {_qRegistry}
+            SET current_version = @start + @EventCount - 1,
+                last_global_position = @first + (CONVERT(bigint, @EventCount) - 1) * @increment,
+                last_event_at = @Now,
+                event_count = event_count + @EventCount
+            WHERE stream_key = @streamKey;
 
             {BuildStreamTagInsert(writtenTags)}
             """);
@@ -299,122 +246,50 @@ public partial class SqlServerEventStore
             $"""
             DECLARE @streamKey bigint;
             DECLARE @current bigint;
-            DECLARE @eventTenant nvarchar(100);
-            DECLARE @existingTags nvarchar(max);
 
             -- One read of the stream version. The check and the insert both use @current.
-            SELECT
-                @streamKey = StreamKey,
-                @current = CurrentVersion,
-                @eventTenant = TenantId,
-                @existingTags = Tags
+            SELECT @streamKey = stream_key, @current = current_version
             FROM {_qRegistry} WITH (UPDLOCK, ROWLOCK)
-            WHERE StreamId = @StreamId;
+            WHERE tenant_key = @tenantKey AND stream_id = @StreamId;
 
             IF @streamKey IS NULL
             BEGIN
                 BEGIN TRY
+                    SET @streamKey = NEXT VALUE FOR {_qStreamKeySequence};
                     INSERT INTO {_qRegistry}
-                        (StreamKey, StreamId, TenantId, AggregateType, AggregateId, CurrentVersion, LastSequencePosition,
-                         CreatedAt, LastEventAt, EventCount, Tags, Status)
+                        (stream_key, tenant_key, stream_id, aggregate_type, aggregate_id, current_version, last_global_position,
+                         created_at, last_event_at, event_count, status)
                     VALUES
-                        (NEXT VALUE FOR {_qStreamKeySequence}, @StreamId, @TenantId, @AggregateType, @AggregateId, -1, 0,
-                         @Now, @Now, 0, N'[]', N'Active');
-                    SELECT
-                        @streamKey = StreamKey,
-                        @current = -1,
-                        @existingTags = N'[]',
-                        @eventTenant = @TenantId
-                    FROM {_qRegistry} WITH (UPDLOCK, ROWLOCK)
-                    WHERE StreamId = @StreamId;
+                        (@streamKey, @tenantKey, @StreamId, @AggregateType, @AggregateId, -1, 0,
+                         @Now, @Now, 0, N'Active');
+                    SET @current = -1;
                 END TRY
                 BEGIN CATCH
                     IF ERROR_NUMBER() IN (2601, 2627)
                     BEGIN
-                        SELECT
-                            @streamKey = StreamKey,
-                            @current = CurrentVersion,
-                            @eventTenant = TenantId,
-                            @existingTags = Tags
+                        SELECT @streamKey = stream_key, @current = current_version
                         FROM {_qRegistry} WITH (UPDLOCK, ROWLOCK)
-                        WHERE StreamId = @StreamId;
+                        WHERE tenant_key = @tenantKey AND stream_id = @StreamId;
                     END
                     ELSE
                         THROW;
                 END CATCH
             END
-            """);
-
-    /// <summary>
-    /// Finds the row of the dynamic consistency boundary stream, creating it once. The row is
-    /// not locked and not updated by the append, so concurrent appends do not queue on it.
-    /// Its status keeps it out of stream listings.
-    /// </summary>
-    /// <summary>
-    /// Reads the key of the dynamic consistency boundary stream. The row is made before the
-    /// append transaction (<see cref="EnsureDcbStreamRowAsync"/>) and is never locked or
-    /// updated here, so concurrent appends do not wait on it.
-    /// </summary>
-    private void AppendDcbStreamRow(StringBuilder sql)
-        => sql.AppendLine(
-            $"""
-            DECLARE @streamKey bigint;
-            DECLARE @current bigint = -1;
-            DECLARE @eventTenant nvarchar(100) = @TenantId;
-
-            SELECT @streamKey = StreamKey
-            FROM {_qRegistry}
-            WHERE StreamId = @StreamId;
 
             IF @streamKey IS NULL
-            BEGIN
-                {ClearStreamTagSkipSql}
-                THROW {DcbStreamRowMissingError}, N'The dynamic consistency boundary stream row is missing.', 1;
-            END
+                THROW 51208, N'The stream row could not be locked.', 1;
             """);
 
     /// <summary>
-    /// Makes the registry row of a dynamic consistency boundary stream in its own short
-    /// transaction, before an append opens its transaction. The row has status
-    /// <see cref="DcbStreamStatus"/> and only holds the stream key.
+    /// A dynamic consistency boundary event uses stream key <see cref="DcbStreamKey"/>. No
+    /// <c>streams</c> row exists for it, so there is nothing to read or lock.
     /// </summary>
-    private async Task EnsureDcbStreamRowAsync(string streamId, CancellationToken cancellationToken)
-    {
-        if (_dcbStreamRows.ContainsKey(streamId))
-            return;
-
-        var tenantId = AppendTenantRules.ResolveStreamStorageTenant(streamId, _options.Tenancy, _options.SingleTenantId);
-        var connection = new SqlConnection(_connectionString);
-        await using var connectionDisposal = connection.ConfigureAwait(false);
-        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-        var command = new SqlCommand(
+    private static void AppendDcbStreamKey(StringBuilder sql)
+        => sql.AppendLine(
             $"""
-            SET NOCOUNT ON;
-            IF NOT EXISTS (SELECT 1 FROM {_qRegistry} WHERE StreamId = @StreamId)
-            BEGIN
-                BEGIN TRY
-                    INSERT INTO {_qRegistry}
-                        (StreamKey, StreamId, TenantId, AggregateType, AggregateId, CurrentVersion, LastSequencePosition,
-                         CreatedAt, LastEventAt, EventCount, Tags, Status)
-                    VALUES
-                        (NEXT VALUE FOR {_qStreamKeySequence}, @StreamId, @TenantId, @AggregateType, NULL, -1, 0,
-                         @Now, @Now, 0, N'[]', N'{DcbStreamStatus}');
-                END TRY
-                BEGIN CATCH
-                    IF ERROR_NUMBER() NOT IN (2601, 2627)
-                        THROW;
-                END CATCH
-            END
-            """,
-            connection);
-        await using var commandDisposal = command.ConfigureAwait(false);
-        command.Parameters.Add(new SqlParameter("@StreamId", SqlDbType.NVarChar, 255) { Value = streamId });
-        command.Parameters.Add(new SqlParameter("@TenantId", SqlDbType.NVarChar, 100) { Value = (object?)tenantId ?? DBNull.Value });
-        command.Parameters.Add(new SqlParameter("@AggregateType", SqlDbType.NVarChar, 100) { Value = StreamId.DcbType });
-        command.Parameters.Add(new SqlParameter("@Now", SqlDbType.DateTime2) { Value = DateTime.UtcNow });
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        _dcbStreamRows.TryAdd(streamId, 0);
-    }
+            DECLARE @streamKey bigint = {DcbStreamKey};
+            DECLARE @current bigint = -1;
+            """);
 
     private static void AppendLockStatements(
         StringBuilder sql,
@@ -455,7 +330,7 @@ public partial class SqlServerEventStore
         {
             var count = Math.Min(eventsPerInsert, envelopes.Count - start);
             sql.Append("INSERT INTO ").Append(_qTable).AppendLine(
-                " (StreamKey, TenantId, Version, SequencePosition, EventTypeId, EventData, SchemaVersion, CodecId, Tags, Metadata, Timestamp, PartitionHash, EventId) VALUES");
+                " (stream_key, tenant_key, version, global_position, event_type_id, payload, schema_version, codec_id, tags, metadata, recorded_at, partition_hash, event_id) VALUES");
             for (var n = 0; n < count; n++)
             {
                 var i = start + n;
@@ -470,7 +345,7 @@ public partial class SqlServerEventStore
                 var index = i.ToString(CultureInfo.InvariantCulture);
                 if (n > 0)
                     sql.AppendLine(",");
-                sql.Append("(@StreamKey, @eventTenant, ").Append(versionBase).Append(index).Append(versionStep)
+                sql.Append("(@streamKey, @tenantKey, ").Append(versionBase).Append(index).Append(versionStep)
                     .Append(", @first + ").Append(index).Append(" * @increment, @EvType").Append(index)
                     .Append(", @EvPayload").Append(index)
                     .Append(", @EvSchema").Append(index)
@@ -482,15 +357,15 @@ public partial class SqlServerEventStore
                 parameters.Add(BinaryParameter("@EvPayload" + index, envelope.Payload));
                 parameters.Add(new SqlParameter("@EvSchema" + index, SqlDbType.Int) { Value = envelope.SchemaVersion });
                 parameters.Add(new SqlParameter("@EvCodec" + index, SqlDbType.TinyInt) { Value = envelope.CodecId });
-                parameters.Add(new SqlParameter("@EvTags" + index, SqlDbType.NVarChar, 4000)
+                parameters.Add(new SqlParameter("@EvTags" + index, SqlDbType.NVarChar, -1)
                 {
                     Value = JsonSerializer.Serialize(envelope.Tags, _jsonOptions)
                 });
-                parameters.Add(new SqlParameter("@EvMeta" + index, SqlDbType.NVarChar, -1)
+                parameters.Add(new SqlParameter("@EvMeta" + index, SqlDbType.VarBinary, -1)
                 {
                     Value = envelope.Metadata.IsEmpty
                         ? DBNull.Value
-                        : Encoding.UTF8.GetString(envelope.Metadata.Span)
+                        : envelope.Metadata.ToArray()
                 });
                 parameters.Add(new SqlParameter("@EvId" + index, SqlDbType.UniqueIdentifier) { Value = eventIds[i] });
             }
@@ -519,7 +394,7 @@ public partial class SqlServerEventStore
         while (tagStart < pending.Count)
         {
             var count = Math.Min(400, pending.Count - tagStart);
-            sql.Append("INSERT INTO ").Append(_qTags).AppendLine(" (TagId, GlobalSequencePosition, EventTypeId) VALUES");
+            sql.Append("INSERT INTO ").Append(_qTags).AppendLine(" (tag_id, global_position, event_type_id) VALUES");
             for (var n = 0; n < count; n++)
             {
                 var row = pending[tagStart + n];
@@ -571,8 +446,8 @@ public partial class SqlServerEventStore
                 {
                     Value = "LawnDart.tagid:" + TagLockName(AppendLockScope, tag.ToString())
                 });
-                sql.Append("DECLARE ").Append(variable).Append(" int = (SELECT Id FROM ").Append(_qTagRegistry)
-                    .Append(" WHERE Tag = ").Append(param).Append(" COLLATE ").Append(TagCollation).AppendLine(");");
+                sql.Append("DECLARE ").Append(variable).Append(" int = (SELECT tag_id FROM ").Append(_qTagRegistry)
+                    .Append(" WHERE tag = ").Append(param).Append(" COLLATE ").Append(TagCollation).AppendLine(");");
                 // The insert runs only for a tag that is not stored yet. The exclusive lock
                 // keeps two such inserts from colliding, so this batch has no TRY/CATCH.
                 sql.Append("IF ").Append(variable).AppendLine(" IS NULL");
@@ -581,11 +456,11 @@ public partial class SqlServerEventStore
                     .AppendLine(", @LockMode = N'Exclusive', @LockOwner = N'Transaction';");
                 sql.AppendLine("    IF @lockCode < 0 BEGIN SET @lockMessage = CONCAT(N'Append lock not granted, code ', @lockCode); THROW ")
                     .Append(AppendLockNotGrantedError).AppendLine(", @lockMessage, 1; END");
-                sql.Append("    SET ").Append(variable).Append(" = (SELECT Id FROM ").Append(_qTagRegistry)
-                    .Append(" WHERE Tag = ").Append(param).Append(" COLLATE ").Append(TagCollation).AppendLine(");");
+                sql.Append("    SET ").Append(variable).Append(" = (SELECT tag_id FROM ").Append(_qTagRegistry)
+                    .Append(" WHERE tag = ").Append(param).Append(" COLLATE ").Append(TagCollation).AppendLine(");");
                 sql.Append("    IF ").Append(variable).AppendLine(" IS NULL");
                 sql.AppendLine("    BEGIN");
-                sql.Append("        INSERT INTO ").Append(_qTagRegistry).Append(" (Tag) VALUES (").Append(param).AppendLine(");");
+                sql.Append("        INSERT INTO ").Append(_qTagRegistry).Append(" (tag) VALUES (").Append(param).AppendLine(");");
                 sql.Append("        SET ").Append(variable).AppendLine(" = CONVERT(int, SCOPE_IDENTITY());");
                 sql.AppendLine("    END");
                 sql.AppendLine("END");
@@ -662,8 +537,7 @@ public partial class SqlServerEventStore
     }
 
     /// <summary>
-    /// Inserts stream tag ids the batch already resolved. The trigger sees
-    /// session context <c>LawnDart.SkipStreamTags</c> and does not look the text up again.
+    /// Inserts the stream tag rows this stream does not have yet, from the tag ids the batch already holds.
     /// </summary>
     private string BuildStreamTagInsert(IReadOnlyList<WrittenTag> writtenTags)
     {
@@ -671,8 +545,8 @@ public partial class SqlServerEventStore
             return string.Empty;
 
         var sql = new StringBuilder();
-        sql.Append("INSERT INTO ").Append(_qStreamTags).AppendLine(" (TagId, StreamKey)");
-        sql.AppendLine("SELECT v.TagId, @streamKey FROM (VALUES");
+        sql.Append("INSERT INTO ").Append(_qStreamTags).AppendLine(" (tag_id, stream_key)");
+        sql.AppendLine("SELECT v.tag_id, @streamKey FROM (VALUES");
         for (var i = 0; i < writtenTags.Count; i++)
         {
             if (i > 0)
@@ -680,16 +554,21 @@ public partial class SqlServerEventStore
             sql.Append('(').Append(writtenTags[i].Expression).Append(')');
         }
 
-        sql.AppendLine(") AS v(TagId)");
-        sql.Append("WHERE v.TagId IS NOT NULL AND NOT EXISTS (SELECT 1 FROM ").Append(_qStreamTags)
-            .AppendLine(" AS t WHERE t.TagId = v.TagId AND t.StreamKey = @streamKey);");
+        sql.AppendLine(") AS v(tag_id)");
+        sql.Append("WHERE v.tag_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM ").Append(_qStreamTags)
+            .AppendLine(" AS t WHERE t.tag_id = v.tag_id AND t.stream_key = @streamKey);");
         return sql.ToString();
     }
 
     private void AppendConditionCheck(StringBuilder sql, List<SqlParameter> parameters, AppendCondition condition, string? conditionTenant)
     {
         if (conditionTenant is not null)
+        {
             parameters.Add(new SqlParameter("@CondTenant", SqlDbType.NVarChar, 100) { Value = conditionTenant });
+            // A tenant that has no row matches nothing. Key -1 is never stored.
+            sql.Append("DECLARE @condTenantKey int = ISNULL((SELECT tenant_key FROM ").Append(_qTenants)
+                .AppendLine(" WHERE tenant_id = @CondTenant), -1);");
+        }
         var items = condition.FailIfEventsMatch.Items;
         var tagVars = new Dictionary<string, string>(StringComparer.Ordinal);
         var nextTag = 0;
@@ -714,8 +593,8 @@ public partial class SqlServerEventStore
 
                 var param = "@CTag" + (nextTag - 1).ToString(CultureInfo.InvariantCulture);
                 parameters.Add(new SqlParameter(param, SqlDbType.NVarChar, 256) { Value = text });
-                sql.Append("DECLARE ").Append(variable).Append(" int = (SELECT Id FROM ").Append(_qTagRegistry)
-                    .Append(" WHERE Tag = ").Append(param).Append(" COLLATE ").Append(TagCollation).AppendLine(");");
+                sql.Append("DECLARE ").Append(variable).Append(" int = (SELECT tag_id FROM ").Append(_qTagRegistry)
+                    .Append(" WHERE tag = ").Append(param).Append(" COLLATE ").Append(TagCollation).AppendLine(");");
             }
         }
 
@@ -734,9 +613,9 @@ public partial class SqlServerEventStore
         {
             sql.Append("IF EXISTS (SELECT TOP 1 1 FROM ").Append(_qTable).Append(" AS e WHERE 1 = 1");
             if (conditionTenant is not null)
-                sql.Append(" AND e.TenantId = @CondTenant");
+                sql.Append(" AND e.tenant_key = @condTenantKey");
             if (condition.After.HasValue)
-                sql.Append(" AND e.SequencePosition > @After");
+                sql.Append(" AND e.global_position > @After");
             sql.AppendLine(")");
         }
         else
@@ -744,8 +623,7 @@ public partial class SqlServerEventStore
             sql.Append("IF ").Append(string.Join(" OR ", branches)).AppendLine();
         }
 
-        sql.Append("BEGIN ").Append(ClearStreamTagSkipSql)
-            .Append("DECLARE @conditionMessage nvarchar(200) = N'Append condition failed: matching events exist'; THROW ")
+        sql.Append("BEGIN DECLARE @conditionMessage nvarchar(200) = N'Append condition failed: matching events exist'; THROW ")
             .Append(AppendConditionConflictError)
             .AppendLine(", @conditionMessage, 1; END");
     }
@@ -775,23 +653,23 @@ public partial class SqlServerEventStore
                 var alias = "et" + j.ToString(CultureInfo.InvariantCulture);
                 var tagVar = tagVars[item.Tags[j].ToString()];
                 sql.Append(" INNER LOOP JOIN ").Append(_qTags).Append(" AS ").Append(alias).Append(" WITH (FORCESEEK)")
-                    .Append(" ON ").Append(alias).Append(".TagId = ").Append(tagVar)
-                    .Append(" AND ").Append(alias).Append(".GlobalSequencePosition = et0.GlobalSequencePosition");
+                    .Append(" ON ").Append(alias).Append(".tag_id = ").Append(tagVar)
+                    .Append(" AND ").Append(alias).Append(".global_position = et0.global_position");
             }
 
             if (filterTenant)
             {
                 sql.Append(" INNER LOOP JOIN ").Append(_qTable).Append(" AS e WITH (FORCESEEK)")
-                    .Append(" ON e.SequencePosition = et0.GlobalSequencePosition");
+                    .Append(" ON e.global_position = et0.global_position");
             }
 
-            sql.Append(" WHERE et0.TagId = ").Append(tagVars[item.Tags[0].ToString()]);
+            sql.Append(" WHERE et0.tag_id = ").Append(tagVars[item.Tags[0].ToString()]);
             if (filterTenant)
-                sql.Append(" AND e.TenantId = @CondTenant");
+                sql.Append(" AND e.tenant_key = @condTenantKey");
             if (hasAfter)
-                sql.Append(" AND et0.GlobalSequencePosition > @After");
+                sql.Append(" AND et0.global_position > @After");
             if (hasTypes)
-                AppendConditionTypeIn(sql, "et0.EventTypeId", item, itemIndex, parameters);
+                AppendConditionTypeIn(sql, "et0.event_type_id", item, itemIndex, parameters);
             sql.Append("))");
             return sql.ToString();
         }
@@ -799,10 +677,10 @@ public partial class SqlServerEventStore
         var events = new StringBuilder();
         events.Append("(EXISTS (SELECT 1 FROM ").Append(_qTable).Append(" AS e WHERE 1 = 1");
         if (filterTenant)
-            events.Append(" AND e.TenantId = @CondTenant");
+            events.Append(" AND e.tenant_key = @condTenantKey");
         if (hasAfter)
-            events.Append(" AND e.SequencePosition > @After");
-        AppendConditionTypeIn(events, "e.EventTypeId", item, itemIndex, parameters);
+            events.Append(" AND e.global_position > @After");
+        AppendConditionTypeIn(events, "e.event_type_id", item, itemIndex, parameters);
         events.Append("))");
         return events.ToString();
     }
@@ -828,8 +706,8 @@ public partial class SqlServerEventStore
         if (names.Count == 0)
             sql.Append(" AND 1 = 0");
         else
-            sql.Append(" AND ").Append(column).Append(" IN (SELECT Id FROM ").Append(_qTypes)
-                .Append(" WHERE Token IN (").Append(string.Join(", ", names)).Append("))");
+            sql.Append(" AND ").Append(column).Append(" IN (SELECT id FROM ").Append(_qTypes)
+                .Append(" WHERE token IN (").Append(string.Join(", ", names)).Append("))");
     }
 
 

@@ -391,7 +391,7 @@ public sealed class PostgresOutboxInboxTests
     }
 
     [Fact]
-    public async Task SameEventId_OnTwoTenants_WithOutbox_ThrowsEventAlreadyAppended()
+    public async Task SameEventId_OnTwoTenants_WithOutbox_IsRefusedAndNothingIsAppended()
     {
         var opened = await _fixture.Backend.OpenEventStoreAsync(Publishing());
         var id = Guid.NewGuid();
@@ -402,10 +402,10 @@ public sealed class PostgresOutboxInboxTests
         var notice = new OutboundEvent("contract.outbox.same-id", payload, metadata);
         await opened.Log.AppendAsync(StreamId.Parse(first), [new AppendEvent("contract.outbox.same-id", payload, metadata, outbound: notice)]);
 
-        var ex = await Assert.ThrowsAsync<EventAlreadyAppendedException>(() =>
+        var ex = await Assert.ThrowsAnyAsync<InvalidOperationException>(() =>
             opened.Log.AppendAsync(StreamId.Parse(second), [new AppendEvent("contract.outbox.same-id", payload, metadata, outbound: notice)]));
 
-        Assert.Equal(id, ex.EventId);
+        Assert.Contains(id.ToString(), ex.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Single(await opened.Log.ReadStreamAsync(StreamId.Parse(first)));
         Assert.Empty(await opened.Log.ReadStreamAsync(StreamId.Parse(second)));
         Assert.Single(await opened.RequireOutbox().GetUnprocessedAsync(10));

@@ -20,7 +20,6 @@ public sealed class InMemoryContractBackend : IFullContractBackend
     public ContractCapabilities Capabilities { get; } = new()
     {
         CanTurnOffNewEventsSignal = true,
-        EnforcesEventIdAcrossTenants = true,
         StreamIdsCaseInsensitive = false,
         AppendWritesOutboxRows = true,
         SecondInstanceSeesCommittedEvents = false,

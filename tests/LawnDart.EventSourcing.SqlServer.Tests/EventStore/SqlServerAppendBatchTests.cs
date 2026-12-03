@@ -69,8 +69,7 @@ public sealed class SqlServerAppendBatchTests : IAsyncLifetime
     {
         var store = await OpenAsync("batchdcb");
         await store.AppendAsync(StreamId.For("warm", Guid.NewGuid().ToString("N")), [Event("warmup")]);
-        // The first dynamic consistency boundary append makes the stream's registry row
-        // in its own short command. Later appends are one batch.
+        // A dynamic consistency boundary append has no stream row, so every append is one batch.
         await store.AppendAsync(
             [Event("warmup", "warm:" + Guid.NewGuid().ToString("N"))],
             AppendCondition.FailIfMatches(Query.FromItems(QueryItem.ByTags(LawnDart.EventStore.Tag.Parse("warm:absent")))));
@@ -94,8 +93,9 @@ public sealed class SqlServerAppendBatchTests : IAsyncLifetime
             batch.IndexOf("THROW " + SqlServerEventStore.AppendConditionConflictError, StringComparison.Ordinal)
             < batch.IndexOf("sp_sequence_get_range", StringComparison.OrdinalIgnoreCase));
         // The dynamic consistency boundary stream is not in the registry, so its tags are not copied there.
-        Assert.DoesNotContain("INSERT INTO [batchdcb].[StreamTags]", batch, StringComparison.Ordinal);
-        Assert.DoesNotContain("UPDATE [batchdcb].[Streams]", batch, StringComparison.Ordinal);
+        Assert.DoesNotContain("INSERT INTO [batchdcb].[stream_tags]", batch, StringComparison.Ordinal);
+        Assert.DoesNotContain("UPDATE [batchdcb].[streams]", batch, StringComparison.Ordinal);
+        Assert.DoesNotContain("INSERT INTO [batchdcb].[streams]", batch, StringComparison.Ordinal);
 
         await using (var connection = new SqlConnection(_connectionString))
         {
@@ -103,9 +103,9 @@ public sealed class SqlServerAppendBatchTests : IAsyncLifetime
             await using var command = new SqlCommand(
                 """
                 SELECT COUNT(*)
-                FROM [batchdcb].[StreamTags] AS t
-                INNER JOIN [batchdcb].[TagRegistry] AS r ON r.Id = t.TagId
-                WHERE r.Tag = @Tag
+                FROM [batchdcb].[stream_tags] AS t
+                INNER JOIN [batchdcb].[tags] AS r ON r.tag_id = t.tag_id
+                WHERE r.tag = @Tag
                 """,
                 connection);
             command.Parameters.AddWithValue("@Tag", tag.ToString());
@@ -125,33 +125,24 @@ public sealed class SqlServerAppendBatchTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task DcbAppend_MakesTheStreamRowOnce_AndMakesItAgainWhenItIsGone()
+    public async Task DcbAppend_UsesStreamKeyZero_AndWritesNoStreamRow()
     {
         var store = await OpenAsync("batchdcbrow");
         var condition = AppendCondition.FailIfMatches(Query.FromItems(QueryItem.ByTags(Tag.Parse("row:absent"))));
         await store.AppendAsync([Event("warmup", "row:a")], condition);
         await store.AppendAsync([Event("warmup", "row:b")], condition);
-        Assert.Equal(1, await DcbRowCountAsync("batchdcbrow"));
 
-        await using (var connection = new SqlConnection(_connectionString))
-        {
-            await connection.OpenAsync();
-            await using var delete = new SqlCommand(
-                "DELETE FROM [batchdcbrow].[Streams] WHERE [Status] = N'Dcb'", connection);
-            await delete.ExecuteNonQueryAsync();
-        }
-
-        await store.AppendAsync([Event("warmup", "row:c")], condition);
-        Assert.Equal(1, await DcbRowCountAsync("batchdcbrow"));
-    }
-
-    private async Task<int> DcbRowCountAsync(string schema)
-    {
         await using var connection = new SqlConnection(_connectionString);
         await connection.OpenAsync();
-        await using var command = new SqlCommand(
-            $"SELECT COUNT(*) FROM [{schema}].[Streams] WHERE [StreamId] = N'dcb' AND [Status] = N'Dcb'", connection);
-        return Convert.ToInt32(await command.ExecuteScalarAsync());
+        await using var streams = new SqlCommand("SELECT COUNT(*) FROM [batchdcbrow].[streams]", connection);
+        Assert.Equal(0, Convert.ToInt32(await streams.ExecuteScalarAsync()));
+        await using var events = new SqlCommand(
+            "SELECT COUNT(*) FROM [batchdcbrow].[events] WHERE [stream_key] = 0", connection);
+        Assert.Equal(2, Convert.ToInt32(await events.ExecuteScalarAsync()));
+
+        var stored = (await ((IEventLog)store).ReadByQueryAsync(Query.ForAllTenants())).Events;
+        Assert.Equal(2, stored.Count);
+        Assert.All(stored, e => Assert.True(e.StreamId.IsDcb));
     }
 
     [Fact]
@@ -187,7 +178,7 @@ public sealed class SqlServerAppendBatchTests : IAsyncLifetime
             FROM sys.dm_exec_query_stats AS qs
             CROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) AS st
             CROSS APPLY sys.dm_exec_query_plan(qs.plan_handle) AS qp
-            WHERE st.text LIKE N'%EventTags%'
+            WHERE st.text LIKE N'%event_tags%'
               AND st.text LIKE N'%Append condition failed%'
             ORDER BY qs.last_execution_time DESC
             """,
@@ -195,8 +186,8 @@ public sealed class SqlServerAppendBatchTests : IAsyncLifetime
         var plan = Convert.ToString(await planCommand.ExecuteScalarAsync()) ?? "";
         Directory.CreateDirectory("/tmp/lawndart-tag-plans");
         await File.WriteAllTextAsync("/tmp/lawndart-tag-plans/empty-after-condition.xml", plan);
-        Assert.Contains("EventTags", plan, StringComparison.Ordinal);
-        Assert.DoesNotContain("Table=\"[Events]\"", plan, StringComparison.Ordinal);
+        Assert.Contains("event_tags", plan, StringComparison.Ordinal);
+        Assert.DoesNotContain("Table=\"[events]\"", plan, StringComparison.Ordinal);
     }
 
     [Fact]

@@ -170,7 +170,7 @@ public sealed partial class PostgresEventStore
                 || string.Equals(exception.TableName, tagsTable, StringComparison.Ordinal));
 
     private static bool IsConflictAfterRetry(Exception exception)
-        => exception is ConcurrencyException or EventAlreadyAppendedException;
+        => exception is ConcurrencyException or OutboxEventIdInUseException;
 
     private async Task<AppendResult> ReturnSavedOrRethrowAsync(
         string streamId,
@@ -517,7 +517,7 @@ public sealed partial class PostgresEventStore
         if (exception.SqlState == "23505"
             && OutboxKeyViolation(exception, outboxTable)
             && TryReadDuplicateKey(exception.Detail, out var duplicateId))
-            return new EventAlreadyAppendedException(duplicateId);
+            return new OutboxEventIdInUseException(duplicateId);
 
         if (exception.MessageText == "condition")
         {

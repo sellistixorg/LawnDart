@@ -11,10 +11,10 @@ public class SqlServerTagConditionSqlTests
         var (sql, _) = Store().PreviewAppendCondition(
             AppendCondition.FailIfMatches(Query.FromItems(QueryItem.ByTags(Tag.Parse("course:1")))));
 
-        Assert.Contains("EventTags", sql, StringComparison.Ordinal);
-        Assert.Contains("TagId", sql, StringComparison.Ordinal);
-        Assert.DoesNotContain("GlobalSequencePosition >", sql, StringComparison.Ordinal);
-        Assert.DoesNotContain("[Events]", sql, StringComparison.Ordinal);
+        Assert.Contains("event_tags", sql, StringComparison.Ordinal);
+        Assert.Contains("tag_id", sql, StringComparison.Ordinal);
+        Assert.DoesNotContain("global_position >", sql, StringComparison.Ordinal);
+        Assert.DoesNotContain("[events]", sql, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -24,9 +24,9 @@ public class SqlServerTagConditionSqlTests
             AppendCondition.FailIfMatches(Query.FromItems(
                 QueryItem.ByTypeAndTags(["note-added"], [Tag.Parse("course:1")]))));
 
-        Assert.Contains("et0.EventTypeId IN", sql, StringComparison.Ordinal);
-        Assert.Contains("TagRegistry", sql, StringComparison.Ordinal);
-        Assert.DoesNotContain("[Events]", sql, StringComparison.Ordinal);
+        Assert.Contains("et0.event_type_id IN", sql, StringComparison.Ordinal);
+        Assert.Contains("[tags]", sql, StringComparison.Ordinal);
+        Assert.DoesNotContain("[events]", sql, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -37,9 +37,9 @@ public class SqlServerTagConditionSqlTests
                 QueryItem.ByTags(Tag.Parse("course:1"), Tag.Parse("student:1")),
                 QueryItem.ByTags(Tag.Parse("course:2")))));
 
-        Assert.Contains("et1.TagId", sql, StringComparison.Ordinal);
+        Assert.Contains("et1.tag_id", sql, StringComparison.Ordinal);
         Assert.Contains(" OR ", sql, StringComparison.Ordinal);
-        Assert.DoesNotContain("[Events]", sql, StringComparison.Ordinal);
+        Assert.DoesNotContain("[events]", sql, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -48,8 +48,8 @@ public class SqlServerTagConditionSqlTests
         var (sql, _) = Store().PreviewAppendCondition(
             AppendCondition.FailIfMatches(Query.FromItems(QueryItem.ByTags(Tag.Parse("course:1"))), after: 40));
 
-        Assert.Contains("et0.GlobalSequencePosition > @After", sql, StringComparison.Ordinal);
-        Assert.DoesNotContain("[Events]", sql, StringComparison.Ordinal);
+        Assert.Contains("et0.global_position > @After", sql, StringComparison.Ordinal);
+        Assert.DoesNotContain("[events]", sql, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -58,8 +58,8 @@ public class SqlServerTagConditionSqlTests
         var (sql, _) = Store().PreviewAppendCondition(
             AppendCondition.FailIfMatches(Query.FromItems(QueryItem.ByType("note-added"))));
 
-        Assert.Contains("[Events]", sql, StringComparison.Ordinal);
-        Assert.Contains("e.EventTypeId IN", sql, StringComparison.Ordinal);
+        Assert.Contains("[events]", sql, StringComparison.Ordinal);
+        Assert.Contains("e.event_type_id IN", sql, StringComparison.Ordinal);
     }
 
     private static SqlServerEventStore Store()

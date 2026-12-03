@@ -19,7 +19,7 @@ namespace LawnDart.EventSourcing.SqlServer.Snapshots;
 /// SQL Server implementation of <see cref="ISnapshotStore"/>, <see cref="IDcbSnapshotStore"/>,
 /// and <see cref="ISnapshotAdmin"/>. DCB rows are keyed by the 64-character SHA-256 hex from
 /// <see cref="DcbSnapshotId.FromQuery"/>; a plaintext description of the query is stored beside the hash
-/// for operations. Stream rows are keyed by <c>Streams.StreamKey</c>.
+/// for operations. Stream rows are keyed by <c>streams.stream_key</c>.
 /// </summary>
 /// <remarks>
 /// Latest snapshot per key is upserted (one row). A missing, corrupt, or bad-checksum
@@ -43,6 +43,7 @@ public sealed class SqlServerSnapshotStore : ISnapshotStore, IDcbSnapshotStore, 
     private readonly string _qEvent;
     private readonly string _qRegistry;
     private readonly string _qStreamKeySequence;
+    private readonly string _qTenants;
     private readonly Tenancy _tenancy;
     private readonly string? _singleTenantId;
     private readonly ILogger<SqlServerSnapshotStore>? _logger;
@@ -62,9 +63,9 @@ public sealed class SqlServerSnapshotStore : ISnapshotStore, IDcbSnapshotStore, 
             throw new ArgumentException("ConnectionString must be set.", nameof(options));
 
         _connectionString = options.ConnectionString;
-        _schemaName = string.IsNullOrWhiteSpace(options.SchemaName) ? "dbo" : options.SchemaName;
+        _schemaName = string.IsNullOrWhiteSpace(options.SchemaName) ? "lawndart" : options.SchemaName;
         var eventsTable = eventsTableName
-            ?? (string.IsNullOrWhiteSpace(options.EventStoreTableName) ? "Events" : options.EventStoreTableName);
+            ?? (string.IsNullOrWhiteSpace(options.EventStoreTableName) ? "events" : options.EventStoreTableName);
         _dcbTableName = SqlServerSnapshotSchema.ResolveTableName(
             options.DcbSnapshotsTableName, SqlServerSnapshotSchema.DefaultDcbTable, eventsTable);
         _eventTableName = SqlServerSnapshotSchema.ResolveTableName(
@@ -72,10 +73,11 @@ public sealed class SqlServerSnapshotStore : ISnapshotStore, IDcbSnapshotStore, 
         _qDcb = SqlServerSnapshotSchema.Qualify(_schemaName, _dcbTableName);
         _qEvent = SqlServerSnapshotSchema.Qualify(_schemaName, _eventTableName);
         var registry = string.IsNullOrWhiteSpace(options.StreamRegistryTableName)
-            ? "Streams"
+            ? "streams"
             : options.StreamRegistryTableName;
         _qRegistry = SqlServerSnapshotSchema.Qualify(_schemaName, registry);
-        _qStreamKeySequence = SqlIdentifier.Qualify(_schemaName, "StreamKeySequence");
+        _qStreamKeySequence = SqlIdentifier.Qualify(_schemaName, "stream_key_sequence");
+        _qTenants = SqlIdentifier.Qualify(_schemaName, "tenants");
         _tenancy = options.Tenancy;
         _singleTenantId = options.SingleTenantId;
         _logger = logger;
@@ -88,7 +90,7 @@ public sealed class SqlServerSnapshotStore : ISnapshotStore, IDcbSnapshotStore, 
     public string QualifiedEventTable => _qEvent;
 
     /// <summary>
-    /// Creates <c>DcbSnapshots</c> and <c>EventSnapshots</c> if they do not exist.
+    /// Creates <c>dcb_snapshots</c> and <c>event_snapshots</c> if they do not exist.
     /// Idempotent. The event store's <c>InitializeSchemaAsync</c> also creates these tables.
     /// </summary>
     /// <remarks>
@@ -114,7 +116,7 @@ public sealed class SqlServerSnapshotStore : ISnapshotStore, IDcbSnapshotStore, 
     }
 
     /// <summary>
-    /// Reads whether <c>EventSnapshots</c> and <c>DcbSnapshots</c> are present.
+    /// Reads whether <c>event_snapshots</c> and <c>dcb_snapshots</c> are present.
     /// </summary>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>A match when both tables exist. This store has no format stamp.</returns>
@@ -147,7 +149,7 @@ public sealed class SqlServerSnapshotStore : ISnapshotStore, IDcbSnapshotStore, 
         await using var connectionDisposal = connection.ConfigureAwait(false);
         await connection.OpenAsync(ct).ConfigureAwait(false);
         var command = new SqlCommand(
-            $"SELECT [Tags] FROM {_qDcb} WHERE [DcbId] = @DcbId", connection);
+            $"SELECT [tags] FROM {_qDcb} WHERE [dcb_id] = @DcbId", connection);
         await using var commandDisposal = command.ConfigureAwait(false);
         AddChar64(command, "@DcbId", dcbId);
         var result = await command.ExecuteScalarAsync(ct).ConfigureAwait(false);
@@ -169,8 +171,8 @@ public sealed class SqlServerSnapshotStore : ISnapshotStore, IDcbSnapshotStore, 
             await using var connectionDisposal = connection.ConfigureAwait(false);
             await connection.OpenAsync(ct).ConfigureAwait(false);
             var command = new SqlCommand(
-                $@"SELECT [GlobalSequence], [TakenAtUtc], [StateData], [Checksum]
-                   FROM {_qDcb} WHERE [DcbId] = @DcbId",
+                $@"SELECT [global_position], [taken_at], [state_data], [checksum]
+                   FROM {_qDcb} WHERE [dcb_id] = @DcbId",
                 connection);
             await using var commandDisposal = command.ConfigureAwait(false);
             AddChar64(command, "@DcbId", dcbId);
@@ -182,7 +184,7 @@ public sealed class SqlServerSnapshotStore : ISnapshotStore, IDcbSnapshotStore, 
 
             var seq = reader.GetInt64(0);
             var taken = DateTime.SpecifyKind(reader.GetDateTime(1), DateTimeKind.Utc);
-            var data = reader.GetString(2);
+            var data = ReadState(reader, 2);
             var checksum = reader.GetString(3).Trim();
 
             if (!ChecksumMatches(data, checksum))
@@ -233,18 +235,18 @@ public sealed class SqlServerSnapshotStore : ISnapshotStore, IDcbSnapshotStore, 
         var command = new SqlCommand(
             $@"
             UPDATE {_qDcb}
-            SET [GlobalSequence] = @Seq,
-                [TakenAtUtc] = @Taken,
-                [StateType] = @StateType,
-                [StateData] = @StateData,
-                [Tags] = @Tags,
-                [ConsistencyMarker] = @Marker,
-                [Checksum] = @Checksum
-            WHERE [DcbId] = @DcbId;
+            SET [global_position] = @Seq,
+                [taken_at] = @Taken,
+                [state_type] = @StateType,
+                [state_data] = @StateData,
+                [tags] = @Tags,
+                [consistency_marker] = @Marker,
+                [checksum] = @Checksum
+            WHERE [dcb_id] = @DcbId;
             IF @@ROWCOUNT = 0
             BEGIN
                 INSERT INTO {_qDcb}
-                    ([DcbId], [GlobalSequence], [TakenAtUtc], [StateType], [StateData], [Tags], [ConsistencyMarker], [Checksum])
+                    ([dcb_id], [global_position], [taken_at], [state_type], [state_data], [tags], [consistency_marker], [checksum])
                 VALUES
                     (@DcbId, @Seq, @Taken, @StateType, @StateData, @Tags, @Marker, @Checksum);
             END",
@@ -254,7 +256,7 @@ public sealed class SqlServerSnapshotStore : ISnapshotStore, IDcbSnapshotStore, 
         command.Parameters.AddWithValue("@Seq", globalSequence);
         command.Parameters.AddWithValue("@Taken", taken);
         command.Parameters.AddWithValue("@StateType", stateType);
-        command.Parameters.AddWithValue("@StateData", data);
+        command.Parameters.Add(StateParameter(data));
         var tagsParam = command.Parameters.Add("@Tags", SqlDbType.NVarChar, -1);
         tagsParam.Value = loadTags is null ? DBNull.Value : JsonSerializer.Serialize(loadTags, JsonOptions);
         var markerParam = command.Parameters.Add("@Marker", SqlDbType.VarBinary, 512);
@@ -279,10 +281,10 @@ public sealed class SqlServerSnapshotStore : ISnapshotStore, IDcbSnapshotStore, 
             await using var connectionDisposal = connection.ConfigureAwait(false);
             await connection.OpenAsync(ct).ConfigureAwait(false);
             var command = new SqlCommand(
-                $@"SELECT e.[Version], e.[GlobalSequence], e.[TakenAtUtc], e.[StateData], e.[Checksum]
+                $@"SELECT e.[version], e.[global_position], e.[taken_at], e.[state_data], e.[checksum]
                    FROM {_qEvent} e
-                   INNER JOIN {_qRegistry} s ON s.[StreamKey] = e.[StreamKey]
-                   WHERE s.[StreamId] = @StreamId",
+                   INNER JOIN {_qRegistry} s ON s.[stream_key] = e.[stream_key]
+                   WHERE s.[stream_id] = @StreamId",
                 connection);
             await using var commandDisposal = command.ConfigureAwait(false);
             command.Parameters.AddWithValue("@StreamId", streamId);
@@ -295,7 +297,7 @@ public sealed class SqlServerSnapshotStore : ISnapshotStore, IDcbSnapshotStore, 
             var version = reader.GetInt64(0);
             var seq = reader.GetInt64(1);
             var taken = DateTime.SpecifyKind(reader.GetDateTime(2), DateTimeKind.Utc);
-            var data = reader.GetString(3);
+            var data = ReadState(reader, 3);
             var checksum = reader.GetString(4).Trim();
 
             if (!ChecksumMatches(data, checksum))
@@ -347,17 +349,17 @@ public sealed class SqlServerSnapshotStore : ISnapshotStore, IDcbSnapshotStore, 
         var command = new SqlCommand(
             $@"
             UPDATE {_qEvent}
-            SET [Version] = @Version,
-                [GlobalSequence] = @Seq,
-                [TakenAtUtc] = @Taken,
-                [StateType] = @StateType,
-                [StateData] = @StateData,
-                [Checksum] = @Checksum
-            WHERE [StreamKey] = @StreamKey;
+            SET [version] = @Version,
+                [global_position] = @Seq,
+                [taken_at] = @Taken,
+                [state_type] = @StateType,
+                [state_data] = @StateData,
+                [checksum] = @Checksum
+            WHERE [stream_key] = @StreamKey;
             IF @@ROWCOUNT = 0
             BEGIN
                 INSERT INTO {_qEvent}
-                    ([StreamKey], [Version], [GlobalSequence], [TakenAtUtc], [StateType], [StateData], [Checksum])
+                    ([stream_key], [version], [global_position], [taken_at], [state_type], [state_data], [checksum])
                 VALUES
                     (@StreamKey, @Version, @Seq, @Taken, @StateType, @StateData, @Checksum);
             END",
@@ -368,7 +370,7 @@ public sealed class SqlServerSnapshotStore : ISnapshotStore, IDcbSnapshotStore, 
         command.Parameters.AddWithValue("@Seq", globalSequence);
         command.Parameters.AddWithValue("@Taken", taken);
         command.Parameters.AddWithValue("@StateType", stateType);
-        command.Parameters.AddWithValue("@StateData", data);
+        command.Parameters.Add(StateParameter(data));
         AddChar64(command, "@Checksum", checksum);
         await command.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
 
@@ -388,9 +390,9 @@ public sealed class SqlServerSnapshotStore : ISnapshotStore, IDcbSnapshotStore, 
             $@"
             DELETE e
             FROM {_qEvent} e
-            INNER JOIN {_qRegistry} s ON s.[StreamKey] = e.[StreamKey]
-            WHERE s.[StreamId] = @Id;
-            DELETE FROM {_qDcb} WHERE [DcbId] = @Id;",
+            INNER JOIN {_qRegistry} s ON s.[stream_key] = e.[stream_key]
+            WHERE s.[stream_id] = @Id;
+            DELETE FROM {_qDcb} WHERE [dcb_id] = @Id;",
             connection);
         await using var commandDisposal = command.ConfigureAwait(false);
         command.Parameters.AddWithValue("@Id", streamId);
@@ -419,12 +421,12 @@ public sealed class SqlServerSnapshotStore : ISnapshotStore, IDcbSnapshotStore, 
         await connection.OpenAsync(ct).ConfigureAwait(false);
         var command = new SqlCommand(
             $@"
-            SELECT e.[Version], e.[GlobalSequence], e.[TakenAtUtc]
+            SELECT e.[version], e.[global_position], e.[taken_at]
             FROM {_qEvent} e
-            INNER JOIN {_qRegistry} s ON s.[StreamKey] = e.[StreamKey]
-            WHERE s.[StreamId] = @Id
+            INNER JOIN {_qRegistry} s ON s.[stream_key] = e.[stream_key]
+            WHERE s.[stream_id] = @Id
             UNION ALL
-            SELECT CAST(0 AS BIGINT), [GlobalSequence], [TakenAtUtc] FROM {_qDcb} WHERE [DcbId] = @Id",
+            SELECT CAST(0 AS BIGINT), [global_position], [taken_at] FROM {_qDcb} WHERE [dcb_id] = @Id",
             connection);
         await using var commandDisposal = command.ConfigureAwait(false);
         command.Parameters.AddWithValue("@Id", streamId);
@@ -447,11 +449,11 @@ public sealed class SqlServerSnapshotStore : ISnapshotStore, IDcbSnapshotStore, 
         await connection.OpenAsync(ct).ConfigureAwait(false);
         var command = new SqlCommand(
             $@"
-            SELECT s.[StreamId]
+            SELECT s.[stream_id]
             FROM {_qEvent} e
-            INNER JOIN {_qRegistry} s ON s.[StreamKey] = e.[StreamKey]
+            INNER JOIN {_qRegistry} s ON s.[stream_key] = e.[stream_key]
             UNION ALL
-            SELECT [DcbId] FROM {_qDcb}",
+            SELECT [dcb_id] FROM {_qDcb}",
             connection);
         await using var commandDisposal = command.ConfigureAwait(false);
         var reader = (await command.ExecuteReaderAsync(ct).ConfigureAwait(false));
@@ -470,27 +472,33 @@ public sealed class SqlServerSnapshotStore : ISnapshotStore, IDcbSnapshotStore, 
         var key = await ReadStreamKeyAsync(connection, transaction, streamId, lockRow: true, cancellationToken).ConfigureAwait(false);
         if (key is null)
         {
-            var tenantId = AppendTenantRules.ResolveStreamStorageTenant(streamId, _tenancy, _singleTenantId);
+            var tenantId = TenantKey.ForStream(streamId, _tenancy, _singleTenantId);
             var aggregateType = StreamIdText.AggregateType(streamId);
             var aggregateId = StreamIdText.AggregateId(streamId);
             var now = DateTime.UtcNow;
             var insert = new SqlCommand(
                 $"""
-                DECLARE @keys TABLE (StreamKey BIGINT NOT NULL);
+                DECLARE @tenantKey int = (SELECT tenant_key FROM {_qTenants} WITH (UPDLOCK, HOLDLOCK) WHERE tenant_id = @TenantId);
+                IF @tenantKey IS NULL
+                BEGIN
+                    INSERT INTO {_qTenants} (tenant_id) VALUES (@TenantId);
+                    SET @tenantKey = CONVERT(int, SCOPE_IDENTITY());
+                END
+                DECLARE @keys TABLE (stream_key BIGINT NOT NULL);
                 INSERT INTO {_qRegistry}
-                (StreamKey, StreamId, TenantId, AggregateType, AggregateId, CurrentVersion, LastSequencePosition,
-                 CreatedAt, LastEventAt, EventCount, Tags, Status)
-                OUTPUT INSERTED.StreamKey INTO @keys
+                (stream_key, tenant_key, stream_id, aggregate_type, aggregate_id, current_version, last_global_position,
+                 created_at, last_event_at, event_count, status)
+                OUTPUT INSERTED.stream_key INTO @keys
                 VALUES
-                (NEXT VALUE FOR {_qStreamKeySequence}, @StreamId, @TenantId, @AggregateType, @AggregateId, -1, 0,
-                 @CreatedAt, @LastEventAt, 0, N'[]', N'Active');
-                SELECT StreamKey FROM @keys;
+                (NEXT VALUE FOR {_qStreamKeySequence}, @tenantKey, @StreamId, @AggregateType, @AggregateId, -1, 0,
+                 @CreatedAt, @LastEventAt, 0, N'Active');
+                SELECT stream_key FROM @keys;
                 """,
                 connection,
                 transaction);
             await using var insertDisposal = insert.ConfigureAwait(false);
-            insert.Parameters.Add(new SqlParameter("@StreamId", streamId));
-            insert.Parameters.Add(new SqlParameter("@TenantId", SqlDbType.NVarChar, 100) { Value = (object?)tenantId ?? DBNull.Value });
+            insert.Parameters.Add(new SqlParameter("@StreamId", SqlDbType.NVarChar, 255) { Value = streamId });
+            insert.Parameters.Add(new SqlParameter("@TenantId", SqlDbType.NVarChar, 100) { Value = tenantId });
             insert.Parameters.Add(new SqlParameter("@AggregateType", aggregateType));
             insert.Parameters.Add(new SqlParameter("@AggregateId", SqlDbType.UniqueIdentifier) { Value = aggregateId.HasValue ? aggregateId.Value : DBNull.Value });
             insert.Parameters.Add(new SqlParameter("@CreatedAt", now));
@@ -521,14 +529,28 @@ public sealed class SqlServerSnapshotStore : ISnapshotStore, IDcbSnapshotStore, 
     {
         var hint = lockRow ? " WITH (UPDLOCK, ROWLOCK)" : "";
         var command = new SqlCommand(
-            $"SELECT StreamKey FROM {_qRegistry}{hint} WHERE StreamId = @StreamId",
+            $"""
+            SELECT stream_key FROM {_qRegistry}{hint}
+            WHERE tenant_key = (SELECT tenant_key FROM {_qTenants} WHERE tenant_id = @TenantId)
+              AND stream_id = @StreamId
+            """,
             connection,
             transaction);
         await using var commandDisposal = command.ConfigureAwait(false);
-        command.Parameters.Add(new SqlParameter("@StreamId", streamId));
+        command.Parameters.Add(new SqlParameter("@StreamId", SqlDbType.NVarChar, 255) { Value = streamId });
+        command.Parameters.Add(new SqlParameter("@TenantId", SqlDbType.NVarChar, 100)
+        {
+            Value = TenantKey.ForStream(streamId, _tenancy, _singleTenantId)
+        });
         var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
         return result is null or DBNull ? null : Convert.ToInt64(result);
     }
+
+    private static SqlParameter StateParameter(string data)
+        => new("@StateData", SqlDbType.VarBinary, -1) { Value = Encoding.UTF8.GetBytes(data) };
+
+    private static string ReadState(SqlDataReader reader, int ordinal)
+        => Encoding.UTF8.GetString((byte[])reader.GetValue(ordinal));
 
     private static void AddChar64(SqlCommand command, string name, string value)
     {

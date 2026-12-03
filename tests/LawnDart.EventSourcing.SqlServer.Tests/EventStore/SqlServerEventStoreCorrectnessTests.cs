@@ -55,7 +55,7 @@ public sealed class SqlServerEventStoreCorrectnessTests : IAsyncLifetime
             await connection.OpenAsync();
             await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
             await using (var fence = new SqlCommand(
-                "INSERT INTO [gaproll].[AppendFence] OUTPUT INSERTED.[Id] DEFAULT VALUES",
+                "INSERT INTO [gaproll].[append_fence] OUTPUT INSERTED.[id] DEFAULT VALUES",
                 connection,
                 transaction))
             {
@@ -63,7 +63,7 @@ public sealed class SqlServerEventStoreCorrectnessTests : IAsyncLifetime
             }
 
             await using (var next = new SqlCommand(
-                "SELECT NEXT VALUE FOR [gaproll].[EventSequencePosition]",
+                "SELECT NEXT VALUE FOR [gaproll].[event_position]",
                 connection,
                 transaction))
             {
@@ -142,9 +142,8 @@ public sealed class SqlServerEventStoreCorrectnessTests : IAsyncLifetime
         return new SqlServerEventStore(
             connectionString,
             serializer: null,
-            tableName: "Events",
-            registryTableName: "Streams",
-            enableRegistry: true,
+            tableName: "events",
+            registryTableName: "streams",
             options: options,
             outboxWriter: null,
             logger: logger);

@@ -18,7 +18,7 @@ public class SqlServerEventStoreTests : IAsyncLifetime
     private MsSqlContainer? _sqlContainer;
     private SqlServerEventStore? _eventStore;
     private string? _connectionString;
-    private readonly string _tableName = $"Events_{Guid.NewGuid():N}";
+    private readonly string _tableName = $"events_{Guid.NewGuid():N}";
 
     public async Task InitializeAsync()
     {
@@ -31,7 +31,7 @@ public class SqlServerEventStoreTests : IAsyncLifetime
         var loggerFactory = LoggerFactory.Create(builder => builder.AddConsole().SetMinimumLevel(LogLevel.Warning));
         var logger = loggerFactory.CreateLogger<SqlServerEventStore>();
         
-        _eventStore = new SqlServerEventStore(_connectionString, null, _tableName, "Streams", true, new SqlServerEventStoreOptions { Tenancy = Tenancy.Shared }, null, logger);
+        _eventStore = new SqlServerEventStore(_connectionString, null, _tableName, "streams", new SqlServerEventStoreOptions { Tenancy = Tenancy.Shared }, null, logger);
         await _eventStore.InitializeSchemaAsync();
     }
 
@@ -86,7 +86,7 @@ public class SqlServerEventStoreTests : IAsyncLifetime
                 DECLARE @i INT = 0;
                 WHILE @i < 1000
                 BEGIN
-                    SELECT NEXT VALUE FOR [dbo].[EventSequencePosition];
+                    SELECT NEXT VALUE FOR [lawndart].[event_position];
                     SET @i = @i + 1;
                 END
                 """,
@@ -112,7 +112,7 @@ public class SqlServerEventStoreTests : IAsyncLifetime
                 """
                 SELECT CAST(current_value AS BIGINT)
                 FROM sys.sequences
-                WHERE name = 'EventSequencePosition' AND schema_id = SCHEMA_ID('dbo')
+                WHERE name = 'event_position' AND schema_id = SCHEMA_ID('lawndart')
                 """,
                 connection);
             var allocatorHead = Convert.ToInt64(await seqCmd.ExecuteScalarAsync());
@@ -136,20 +136,20 @@ public class SqlServerEventStoreTests : IAsyncLifetime
         await connection.OpenAsync();
         await using var command = new SqlCommand(
             $"""
-            SELECT e.EventData, e.SchemaVersion, e.CodecId
-            FROM [dbo].[{_tableName}] e
-            INNER JOIN [dbo].[Streams] s ON s.StreamKey = e.StreamKey
-            WHERE s.StreamId = @StreamId
+            SELECT e.payload, e.schema_version, e.codec_id
+            FROM [lawndart].[{_tableName}] e
+            INNER JOIN [lawndart].[streams] s ON s.stream_key = e.stream_key
+            WHERE s.stream_id = @StreamId
             """,
             connection);
         command.Parameters.AddWithValue("@StreamId", streamId.ToString());
 
         await using var reader = await command.ExecuteReaderAsync();
         Assert.True(await reader.ReadAsync());
-        Assert.False(reader.IsDBNull("EventData"));
-        Assert.IsType<byte[]>(reader.GetValue("EventData"));
-        Assert.Equal(1, reader.GetInt32("SchemaVersion"));
-        Assert.Equal(EventCodec.Json, reader.GetByte("CodecId"));
+        Assert.False(reader.IsDBNull("payload"));
+        Assert.IsType<byte[]>(reader.GetValue("payload"));
+        Assert.Equal(1, reader.GetInt32("schema_version"));
+        Assert.Equal(EventCodec.Json, reader.GetByte("codec_id"));
 
         var stored = Assert.Single(await _eventStore!.ReadStreamAsync(StreamId.Parse(streamId)));
         Assert.NotNull(stored.Metadata.CommitTimestamp);
@@ -159,7 +159,7 @@ public class SqlServerEventStoreTests : IAsyncLifetime
     [Fact]
     public async Task Events_table_layout_is_varbinary_codec_id_no_defaults()
     {
-        var qTable = $"[dbo].[{_tableName}]";
+        var qTable = $"[lawndart].[{_tableName}]";
         await using var connection = new SqlConnection(_connectionString);
         await connection.OpenAsync();
 
@@ -181,14 +181,18 @@ public class SqlServerEventStoreTests : IAsyncLifetime
 
         Assert.False(columns.ContainsKey("EventPayload"));
         Assert.False(columns.ContainsKey("ContentType"));
-        Assert.False(columns.ContainsKey("EventType"));
-        Assert.False(columns.ContainsKey("StreamId"));
-        Assert.Equal("bigint", columns["StreamKey"].Type);
-        Assert.Equal("nvarchar", columns["TenantId"].Type);
-        Assert.Equal("varbinary", columns["EventData"].Type);
-        Assert.Equal("tinyint", columns["CodecId"].Type);
-        Assert.Equal("int", columns["SchemaVersion"].Type);
-        Assert.Equal("int", columns["EventTypeId"].Type);
+        Assert.False(columns.ContainsKey("event_type"));
+        Assert.False(columns.ContainsKey("stream_id"));
+        Assert.Equal("bigint", columns["global_position"].Type);
+        Assert.Equal("bigint", columns["stream_key"].Type);
+        Assert.Equal("int", columns["tenant_key"].Type);
+        Assert.Equal("varbinary", columns["payload"].Type);
+        Assert.Equal("varbinary", columns["metadata"].Type);
+        Assert.Equal("nvarchar", columns["tags"].Type);
+        Assert.Equal("tinyint", columns["codec_id"].Type);
+        Assert.Equal("int", columns["schema_version"].Type);
+        Assert.Equal("int", columns["event_type_id"].Type);
+        Assert.Equal("uniqueidentifier", columns["event_id"].Type);
 
         await using (var cmd = new SqlCommand(
             """
@@ -197,7 +201,7 @@ public class SqlServerEventStoreTests : IAsyncLifetime
             JOIN sys.columns c
                 ON c.object_id = dc.parent_object_id AND c.column_id = dc.parent_column_id
             WHERE dc.parent_object_id = OBJECT_ID(@Table)
-              AND c.name IN (N'SchemaVersion', N'CodecId', N'EventTypeId')
+              AND c.name IN (N'schema_version', N'codec_id', N'event_type_id')
             """,
             connection))
         {
@@ -210,28 +214,21 @@ public class SqlServerEventStoreTests : IAsyncLifetime
         }
 
         await using (var cmd = new SqlCommand(
-            """
-            SELECT CAST(value AS nvarchar(128))
-            FROM sys.extended_properties
-            WHERE major_id = OBJECT_ID(@Table)
-              AND name = @Name
-              AND minor_id = 0
-            """,
+            "SELECT [format] FROM [lawndart].[schema_info] WHERE [component] = @Component",
             connection))
         {
-            cmd.Parameters.AddWithValue("@Table", qTable);
-            cmd.Parameters.AddWithValue("@Name", SqlServerEventStore.SchemaFormatPropertyName);
-            Assert.Equal(SqlServerEventStore.CurrentSchemaFormat, (string)(await cmd.ExecuteScalarAsync())!);
+            cmd.Parameters.AddWithValue("@Component", _tableName);
+            Assert.Equal(SqlServerEventStore.CurrentSchemaFormat, Convert.ToString(await cmd.ExecuteScalarAsync()));
         }
 
-        Assert.True(await ObjectExistsAsync(connection, $"[dbo].[{_tableName}_Readable]", "V"));
-        Assert.True(await ObjectExistsAsync(connection, $"[dbo].[{_eventStore!.EventTypesTableName}]", "U"));
+        Assert.True(await ObjectExistsAsync(connection, $"[lawndart].[{_tableName}_readable]", "V"));
+        Assert.True(await ObjectExistsAsync(connection, $"[lawndart].[{_eventStore!.EventTypesTableName}]", "U"));
     }
 
     [Fact]
-    public async Task Partition_covering_index_includes_codec_id_and_no_max_column()
+    public async Task Stream_index_covers_the_event_header_and_no_max_column()
     {
-        var qTable = $"[dbo].[{_tableName}]";
+        var qTable = $"[lawndart].[{_tableName}]";
         await using var connection = new SqlConnection(_connectionString);
         await connection.OpenAsync();
         await using var cmd = new SqlCommand(
@@ -246,20 +243,20 @@ public class SqlServerEventStoreTests : IAsyncLifetime
             """,
             connection);
         cmd.Parameters.AddWithValue("@Table", qTable);
-        cmd.Parameters.AddWithValue("@IndexName", SqlServerEventStore.PartitionHashIndexName);
+        cmd.Parameters.AddWithValue("@IndexName", SqlServerEventStore.StreamKeyIndexName);
 
         var included = new Dictionary<string, short>(StringComparer.OrdinalIgnoreCase);
         await using var reader = await cmd.ExecuteReaderAsync();
         while (await reader.ReadAsync())
             included[reader.GetString(0)] = reader.GetInt16(1);
 
-        Assert.Contains("CodecId", included.Keys);
-        Assert.Contains("SchemaVersion", included.Keys);
-        Assert.Contains("EventTypeId", included.Keys);
-        Assert.DoesNotContain("EventType", included.Keys);
-        Assert.DoesNotContain("EventData", included.Keys);
-        Assert.DoesNotContain("Tags", included.Keys);
-        Assert.DoesNotContain("Metadata", included.Keys);
+        Assert.Contains("codec_id", included.Keys);
+        Assert.Contains("schema_version", included.Keys);
+        Assert.Contains("event_type_id", included.Keys);
+        Assert.Contains("recorded_at", included.Keys);
+        Assert.DoesNotContain("payload", included.Keys);
+        Assert.DoesNotContain("tags", included.Keys);
+        Assert.DoesNotContain("metadata", included.Keys);
         Assert.All(included.Values, maxLength => Assert.NotEqual((short)-1, maxLength));
     }
 
@@ -274,20 +271,20 @@ public class SqlServerEventStoreTests : IAsyncLifetime
 
         await using (var cmd = new SqlCommand(
             $"""
-            SELECT e.EventTypeId, e.Tags, e.Metadata, e.CodecId
-            FROM [dbo].[{_tableName}] e
-            INNER JOIN [dbo].[Streams] s ON s.StreamKey = e.StreamKey
-            WHERE s.StreamId = @StreamId
+            SELECT e.event_type_id, e.tags, e.metadata, e.codec_id
+            FROM [lawndart].[{_tableName}] e
+            INNER JOIN [lawndart].[streams] s ON s.stream_key = e.stream_key
+            WHERE s.stream_id = @StreamId
             """,
             connection))
         {
             cmd.Parameters.AddWithValue("@StreamId", streamId.ToString());
             await using var reader = await cmd.ExecuteReaderAsync();
             Assert.True(await reader.ReadAsync());
-            Assert.Equal(EventCodec.Json, reader.GetByte("CodecId"));
-            Assert.True(reader.GetInt32("EventTypeId") > 0);
-            Assert.DoesNotContain(EventCodec.JsonMime, reader.GetString("Tags"));
-            var metadata = reader.IsDBNull("Metadata") ? string.Empty : reader.GetString("Metadata");
+            Assert.Equal(EventCodec.Json, reader.GetByte("codec_id"));
+            Assert.True(reader.GetInt32("event_type_id") > 0);
+            Assert.DoesNotContain(EventCodec.JsonMime, reader.GetString("tags"));
+            var metadata = reader.IsDBNull("metadata") ? string.Empty : Encoding.UTF8.GetString((byte[])reader.GetValue("metadata"));
             Assert.DoesNotContain(EventCodec.JsonMime, metadata);
             Assert.DoesNotContain(EventCodec.MemoryPackMime, metadata);
         }
@@ -300,7 +297,7 @@ public class SqlServerEventStoreTests : IAsyncLifetime
             """,
             connection))
         {
-            cmd.Parameters.AddWithValue("@Table", $"[dbo].[{_tableName}]");
+            cmd.Parameters.AddWithValue("@Table", $"[lawndart].[{_tableName}]");
             Assert.Equal(0, (int)(await cmd.ExecuteScalarAsync())!);
         }
     }
@@ -327,8 +324,8 @@ public class SqlServerEventStoreTests : IAsyncLifetime
         var store = new SqlServerEventStore(
             _connectionString!,
             tableName: tableName,
-            registryTableName: $"Streams_{tableName}",
-            options: new SqlServerEventStoreOptions { Tenancy = Tenancy.Shared });
+            registryTableName: $"streams_{tableName}",
+            options: new SqlServerEventStoreOptions { Tenancy = Tenancy.Shared, SchemaName = "dbo" });
 
         var ex = await Assert.ThrowsAsync<IncompatibleEventStoreSchemaException>(
             () => store.InitializeSchemaAsync());
@@ -363,7 +360,7 @@ public class SqlServerEventStoreTests : IAsyncLifetime
                 PRIMARY KEY (StreamId, Version)
             );
             EXEC sys.sp_addextendedproperty
-                @name = N'{SqlServerEventStore.SchemaFormatPropertyName}',
+                @name = N'{SqlServerEventStore.LegacySchemaFormatPropertyName}',
                 @value = N'1',
                 @level0type = N'SCHEMA', @level0name = N'dbo',
                 @level1type = N'TABLE',  @level1name = N'{tableName}';
@@ -376,8 +373,8 @@ public class SqlServerEventStoreTests : IAsyncLifetime
         var store = new SqlServerEventStore(
             _connectionString!,
             tableName: tableName,
-            registryTableName: $"Streams_{tableName}",
-            options: new SqlServerEventStoreOptions { Tenancy = Tenancy.Shared });
+            registryTableName: $"streams_{tableName}",
+            options: new SqlServerEventStoreOptions { Tenancy = Tenancy.Shared, SchemaName = "dbo" });
 
         var ex = await Assert.ThrowsAsync<IncompatibleEventStoreSchemaException>(
             () => store.InitializeSchemaAsync());
@@ -415,7 +412,7 @@ public class SqlServerEventStoreTests : IAsyncLifetime
         await connection.OpenAsync();
         await using var cmd = new SqlCommand(
             $"""
-            SELECT COUNT(*) FROM [dbo].[{_eventStore!.EventTypesTableName}] WHERE Token = @Token
+            SELECT COUNT(*) FROM [lawndart].[{_eventStore!.EventTypesTableName}] WHERE token = @Token
             """,
             connection);
         cmd.Parameters.AddWithValue("@Token", token);
@@ -439,7 +436,7 @@ public class SqlServerEventStoreTests : IAsyncLifetime
         await connection.OpenAsync();
         await using var cmd = new SqlCommand(
             $"""
-            SELECT Token FROM [dbo].[{store.EventTypesTableName}] ORDER BY Token
+            SELECT token FROM [lawndart].[{store.EventTypesTableName}] ORDER BY Token
             """,
             connection);
         var tokens = new List<string>();
@@ -455,9 +452,9 @@ public class SqlServerEventStoreTests : IAsyncLifetime
     public async Task Unknown_token_query_returns_empty_without_sql()
     {
         var built = DcbQuerySql.Build(
-            "[dbo].[Events]",
-            "[dbo].[EventTags]",
-            "[dbo].[Streams]",
+            "[lawndart].[events]",
+            "[lawndart].[event_tags]",
+            "[lawndart].[streams]",
             Query.FromItems(QueryItem.ByType("no-such-family")),
             _ => null,
             _ => null,
@@ -506,14 +503,185 @@ public class SqlServerEventStoreTests : IAsyncLifetime
         await connection.OpenAsync();
         await using var command = new SqlCommand(
             $"""
-            SELECT e.SchemaVersion
-            FROM [dbo].[{_tableName}] e
-            INNER JOIN [dbo].[Streams] s ON s.StreamKey = e.StreamKey
-            WHERE s.StreamId = @StreamId
+            SELECT e.schema_version
+            FROM [lawndart].[{_tableName}] e
+            INNER JOIN [lawndart].[streams] s ON s.stream_key = e.stream_key
+            WHERE s.stream_id = @StreamId
             """,
             connection);
         command.Parameters.AddWithValue("@StreamId", streamV2.ToString());
         Assert.Equal(2, (int)(await command.ExecuteScalarAsync())!);
+    }
+
+    private SqlServerEventStore StoreIn(string schema, string tableName, Tenancy tenancy = Tenancy.Single)
+        => new(
+            _connectionString!,
+            tableName: tableName,
+            options: new SqlServerEventStoreOptions { Tenancy = tenancy, SchemaName = schema });
+
+    private async Task ExecAsync(string sql)
+    {
+        await using var connection = new SqlConnection(_connectionString);
+        await connection.OpenAsync();
+        await using var command = new SqlCommand(sql, connection);
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private async Task<object?> ScalarAsync(string sql)
+    {
+        await using var connection = new SqlConnection(_connectionString);
+        await connection.OpenAsync();
+        await using var command = new SqlCommand(sql, connection);
+        return await command.ExecuteScalarAsync();
+    }
+
+    [Fact]
+    public async Task Init_stamps_format_7_in_schema_info_and_a_second_call_returns()
+    {
+        var table = $"events_{Guid.NewGuid():N}";
+        var store = StoreIn("fmt7ok", table);
+        await store.InitializeSchemaAsync();
+        await store.InitializeSchemaAsync();
+
+        Assert.Equal("7", SqlServerEventStore.CurrentSchemaFormat);
+        Assert.Equal(7, Convert.ToInt32(await ScalarAsync($"SELECT [format] FROM [fmt7ok].[schema_info] WHERE [component] = N'{table}'")));
+        Assert.Equal(1, Convert.ToInt32(await ScalarAsync("SELECT COUNT(*) FROM [fmt7ok].[schema_info]")));
+        Assert.True((await store.VerifySchemaAsync()).Matches);
+    }
+
+    [Fact]
+    public async Task Another_stamp_is_refused_and_the_schema_is_not_altered()
+    {
+        var table = $"events_{Guid.NewGuid():N}";
+        var store = StoreIn("fmt6", table);
+        await store.InitializeSchemaAsync();
+        await ExecAsync($"UPDATE [fmt6].[schema_info] SET [format] = 6 WHERE [component] = N'{table}'");
+
+        var ex = await Assert.ThrowsAsync<IncompatibleEventStoreSchemaException>(
+            () => StoreIn("fmt6", table).InitializeSchemaAsync());
+
+        Assert.Equal("6", ex.FoundFormat);
+        Assert.Equal("7", ex.RequiredFormat);
+        Assert.Contains("Drop and recreate", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(6, Convert.ToInt32(await ScalarAsync($"SELECT [format] FROM [fmt6].[schema_info] WHERE [component] = N'{table}'")));
+        var check = await StoreIn("fmt6", table).VerifySchemaAsync();
+        Assert.False(check.Matches);
+        Assert.Equal("6", check.FoundFormat);
+    }
+
+    [Fact]
+    public async Task Format_7_stamp_on_an_earlier_layout_is_refused()
+    {
+        var table = $"events_{Guid.NewGuid():N}";
+        var store = StoreIn("fmt7old", table);
+        await store.InitializeSchemaAsync();
+        await ExecAsync("ALTER TABLE [fmt7old].[streams] ADD [tags] NVARCHAR(MAX) NULL");
+
+        var ex = await Assert.ThrowsAsync<IncompatibleEventStoreSchemaException>(
+            () => StoreIn("fmt7old", table).InitializeSchemaAsync());
+
+        Assert.Equal("7", ex.FoundFormat);
+        Assert.Contains("earlier table layout", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("Drop and recreate", ex.Message, StringComparison.Ordinal);
+        Assert.False((await StoreIn("fmt7old", table).VerifySchemaAsync()).Matches);
+        Assert.Equal(1, Convert.ToInt32(await ScalarAsync(
+            "SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID(N'[fmt7old].[streams]') AND name = N'tags'")));
+    }
+
+    [Fact]
+    public async Task Tables_without_a_stamp_are_refused_and_the_stamp_is_not_written()
+    {
+        var table = $"events_{Guid.NewGuid():N}";
+        await ExecAsync("IF SCHEMA_ID(N'nostamp') IS NULL EXEC('CREATE SCHEMA [nostamp]')");
+        await ExecAsync($"CREATE TABLE [nostamp].[{table}] (global_position BIGINT NOT NULL PRIMARY KEY)");
+
+        var ex = await Assert.ThrowsAsync<IncompatibleEventStoreSchemaException>(
+            () => StoreIn("nostamp", table).InitializeSchemaAsync());
+
+        Assert.Null(ex.FoundFormat);
+        Assert.Equal(0, Convert.ToInt32(await ScalarAsync("SELECT CASE WHEN OBJECT_ID(N'[nostamp].[schema_info]', N'U') IS NULL THEN 0 ELSE 1 END")));
+        Assert.Equal(0, Convert.ToInt32(await ScalarAsync("SELECT CASE WHEN OBJECT_ID(N'[nostamp].[tenants]', N'U') IS NULL THEN 0 ELSE 1 END")));
+    }
+
+    [Fact]
+    public void Default_schema_is_lawndart_for_the_default_context_and_the_context_name_otherwise()
+    {
+        var defaultStore = new SqlServerEventStore(_connectionString!, options: new SqlServerEventStoreOptions());
+        var named = new SqlServerEventStore(_connectionString!, options: new SqlServerEventStoreOptions { ContextName = "ordering" });
+        var explicitDbo = new SqlServerEventStore(_connectionString!, options: new SqlServerEventStoreOptions { SchemaName = "dbo" });
+
+        Assert.StartsWith("[lawndart].", defaultStore.QualifiedEventsTable, StringComparison.Ordinal);
+        Assert.StartsWith("[ordering].", named.QualifiedEventsTable, StringComparison.Ordinal);
+        Assert.StartsWith("[dbo].", explicitDbo.QualifiedEventsTable, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Default_schema_guard_refuses_when_dbo_holds_an_earlier_store()
+    {
+        var table = $"events_{Guid.NewGuid():N}";
+        await ExecAsync($"""
+            CREATE TABLE [dbo].[{table}] (StreamId NVARCHAR(255) NOT NULL, Version BIGINT NOT NULL, PRIMARY KEY (StreamId, Version));
+            EXEC sys.sp_addextendedproperty
+                @name = N'{SqlServerEventStore.LegacySchemaFormatPropertyName}', @value = N'6',
+                @level0type = N'SCHEMA', @level0name = N'dbo',
+                @level1type = N'TABLE', @level1name = N'{table}';
+            """);
+        var store = new SqlServerEventStore(
+            _connectionString!, tableName: table, options: new SqlServerEventStoreOptions { Tenancy = Tenancy.Single });
+
+        var init = await Assert.ThrowsAsync<InvalidOperationException>(() => store.InitializeSchemaAsync());
+        var verify = await Assert.ThrowsAsync<InvalidOperationException>(() => store.VerifySchemaAsync());
+
+        Assert.Contains("SchemaName", init.Message, StringComparison.Ordinal);
+        Assert.Contains("\"dbo\"", init.Message, StringComparison.Ordinal);
+        Assert.Contains("\"dbo\"", verify.Message, StringComparison.Ordinal);
+        Assert.Equal(0, Convert.ToInt32(await ScalarAsync(
+            $"SELECT CASE WHEN OBJECT_ID(N'[lawndart].[{table}]', N'U') IS NULL THEN 0 ELSE 1 END")));
+    }
+
+    [Fact]
+    public async Task Keys_a_stream_row_per_tenant_and_stream_with_binary_ids_and_no_row_for_dcb()
+    {
+        var table = $"events_{Guid.NewGuid():N}";
+        var store = StoreIn("keys7", table, Tenancy.Shared);
+        await store.InitializeSchemaAsync();
+
+        await store.AppendAsync(StreamId.Parse("acme:order:1"), [new TestEvent(Guid.NewGuid(), DateTime.UtcNow)]);
+        await store.AppendAsync(StreamId.Parse("acme:Order:1"), [new TestEvent(Guid.NewGuid(), DateTime.UtcNow)]);
+        await store.AppendAsync(StreamId.Parse("Acme:order:1"), [new TestEvent(Guid.NewGuid(), DateTime.UtcNow)]);
+        await store.AppendAsync(StreamId.Dcb("acme"), [new TestEvent(Guid.NewGuid(), DateTime.UtcNow)]);
+
+        Assert.Equal("default", await ScalarAsync("SELECT tenant_id FROM [keys7].[tenants] WHERE tenant_key = 0"));
+        Assert.Equal(3, Convert.ToInt32(await ScalarAsync("SELECT COUNT(*) FROM [keys7].[tenants]")));
+        Assert.Equal(3, Convert.ToInt32(await ScalarAsync("SELECT COUNT(*) FROM [keys7].[streams]")));
+        Assert.Equal(1, Convert.ToInt32(await ScalarAsync($"SELECT COUNT(*) FROM [keys7].[{table}] WHERE stream_key = 0")));
+        Assert.Equal(0, Convert.ToInt32(await ScalarAsync("SELECT COUNT(*) FROM [keys7].[streams] WHERE stream_key = 0")));
+        Assert.Equal(1, Convert.ToInt32(await ScalarAsync(
+            "SELECT COUNT(*) FROM sys.indexes WHERE object_id = OBJECT_ID(N'[keys7].[streams]') AND is_unique = 1 AND is_primary_key = 0")));
+        Assert.Equal(1, Convert.ToInt32(await ScalarAsync(
+            "SELECT COUNT(*) FROM sys.indexes WHERE object_id = OBJECT_ID(N'[keys7].[streams]') AND is_primary_key = 1 AND type = 1")));
+
+        Assert.Single(await store.ReadStreamAsync(StreamId.Parse("acme:order:1")));
+        Assert.Single(await store.ReadStreamAsync(StreamId.Parse("acme:Order:1")));
+        Assert.Single(await store.ReadStreamAsync(StreamId.Parse("Acme:order:1")));
+    }
+
+    [Fact]
+    public async Task Event_ids_are_not_unique_and_no_trigger_exists()
+    {
+        var table = $"events_{Guid.NewGuid():N}";
+        var store = StoreIn("ids7", table);
+        await store.InitializeSchemaAsync();
+        var id = Guid.NewGuid();
+
+        await store.AppendAsync(StreamId.Parse("ids:s1"), [new TestEvent(id, DateTime.UtcNow)]);
+        await store.AppendAsync(StreamId.Parse("ids:s2"), [new TestEvent(id, DateTime.UtcNow)]);
+
+        Assert.Equal(2, Convert.ToInt32(await ScalarAsync($"SELECT COUNT(*) FROM [ids7].[{table}] WHERE event_id = '{id}'")));
+        Assert.Equal(0, Convert.ToInt32(await ScalarAsync(
+            $"SELECT COUNT(*) FROM sys.indexes WHERE object_id = OBJECT_ID(N'[ids7].[{table}]') AND is_unique = 1 AND is_primary_key = 0")));
+        Assert.Equal(0, Convert.ToInt32(await ScalarAsync(
+            "SELECT COUNT(*) FROM sys.triggers WHERE parent_id = OBJECT_ID(N'[ids7].[streams]')")));
     }
 
     private static async Task<bool> ObjectExistsAsync(SqlConnection connection, string qualifiedName, string type)

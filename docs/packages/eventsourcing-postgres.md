@@ -144,7 +144,7 @@ boundary append are what stop a repeat. An unconditional append retried after
 a lost reply can be saved twice. Use an expected version or a condition to make
 retries safe. See [Postgres partitions and tenants](../POSTGRES_PARTITIONS.md#event-ids-and-retried-appends).
 With the outbox on, a published event id is unique in the schema, and a repeat
-throws `EventAlreadyAppendedException`. See [Outbox](#outbox).
+throws `InvalidOperationException` that names the outbox table. See [Outbox](#outbox).
 
 One sequence, `event_position`, numbers every event in the schema. A losing
 version check does not take a number.
@@ -300,7 +300,7 @@ as jsonb. See [Outbox pattern](../OUTBOX_PATTERN.md).
 
 With the outbox on, that source event id is unique in the whole schema. A
 repeat of a published event id, on any stream or tenant, throws
-`EventAlreadyAppendedException`. With the outbox off, event ids are not unique.
+`InvalidOperationException`. With the outbox off, event ids are not unique.
 
 `GetUnprocessedAsync` claims rows in position order. It sets `claimed_until`
 to the current time plus `OutboxClaimLease` (default 30 seconds) and skips a

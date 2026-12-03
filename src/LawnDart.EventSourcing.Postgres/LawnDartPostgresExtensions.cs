@@ -61,6 +61,14 @@ public static class LawnDartPostgresExtensions
         configure(options);
         options.EnsureValid();
 
+        LawnDart.Sql.ContextSchemaClaims.Claim(
+            services,
+            "Postgres",
+            DatabaseKey(options.ConnectionString),
+            options.SchemaName,
+            contextName,
+            ignoreCase: false);
+
         services.AddKeyedSingleton(contextName, LawnDart.EventSourcing.Context.EventStoreContextMarker.Instance);
         services.TryAddSingleton<IEventSerializer, JsonEventSerializer>();
 
@@ -202,6 +210,21 @@ public static class LawnDartPostgresExtensions
         }
 
         return builder;
+    }
+
+    /// <summary>Host, port, and database of a connection string, for the shared-schema check.</summary>
+    private static string DatabaseKey(string? connectionString)
+    {
+        try
+        {
+            var builder = new Npgsql.NpgsqlConnectionStringBuilder(connectionString);
+            return (builder.Host ?? "").Trim().ToLowerInvariant() + ":" + builder.Port.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                + "/" + (builder.Database ?? "").Trim();
+        }
+        catch (ArgumentException)
+        {
+            return connectionString ?? "";
+        }
     }
 }
 

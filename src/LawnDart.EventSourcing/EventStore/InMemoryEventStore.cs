@@ -22,7 +22,6 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
     private readonly EventStoreAdapter _adapter;
     private readonly Dictionary<StreamId, List<RecordedEvent>> _streams = new();
     private readonly List<RecordedEvent> _allEvents = new();
-    private readonly HashSet<Guid> _eventIds = [];
     private readonly List<Guid> _eventIdsInOrder = [];
     private readonly Dictionary<StreamId, StreamMetadata> _streamRegistry = new();
     private readonly ConcurrentDictionary<InMemorySubscriptionHandle, byte> _subscriptions = new();
@@ -429,7 +428,6 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
         lock (_lock)
         {
             _streams.Clear();
-            _eventIds.Clear();
             _eventIdsInOrder.Clear();
             _allEvents.Clear();
             _streamRegistry.Clear();
@@ -817,14 +815,6 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
     private List<Guid> ReserveEventIds(IReadOnlyList<AppendEvent> envelopes)
     {
         var ids = EventIdResolver.ResolveBatch(envelopes.Select(e => e.Metadata).ToList());
-        foreach (var id in ids)
-        {
-            if (_eventIds.Contains(id))
-                throw new EventAlreadyAppendedException(id);
-        }
-
-        foreach (var id in ids)
-            _eventIds.Add(id);
         _eventIdsInOrder.AddRange(ids);
         return ids;
     }

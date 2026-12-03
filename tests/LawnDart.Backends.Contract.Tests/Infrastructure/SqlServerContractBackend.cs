@@ -25,8 +25,8 @@ public sealed class SqlServerContractBackend : IFullContractBackend
     public ContractCapabilities Capabilities { get; } = new()
     {
         CanTurnOffNewEventsSignal = true,
-        EnforcesEventIdAcrossTenants = false,
-        StreamIdsCaseInsensitive = true,
+        StreamIdsCaseInsensitive = false,
+        StreamIdPrefixCaseInsensitive = false,
         AppendWritesOutboxRows = true,
         SecondInstanceSeesCommittedEvents = true,
         InboxMarksSurviveASecondInstance = true,
@@ -34,7 +34,7 @@ public sealed class SqlServerContractBackend : IFullContractBackend
         CanPurgeExpiredInboxRows = true,
         StoresDcbSnapshotLoadTags = true,
         ParallelAppendCanConflict = false,
-        DuplicateStreamVersionIncludesDatabaseError = true,
+        DuplicateStreamVersionIncludesDatabaseError = false,
         IsDatabaseDuplicateKeyError = static ex => ex is SqlException { Number: 2627 or 2601 },
         CanPauseBeforeCommit = true,
         AppendLocksPerTag = true,
@@ -89,9 +89,8 @@ public sealed class SqlServerContractBackend : IFullContractBackend
         var store = new SqlServerEventStore(
             connectionString,
             serializer: null,
-            tableName: "Events",
-            registryTableName: "Streams",
-            enableRegistry: options.EnableRegistry,
+            tableName: "events",
+            registryTableName: "streams",
             options: storeOptions,
             outboxWriter: options.EnableOutbox ? outbox : null,
             logger: logger,
@@ -128,7 +127,7 @@ public sealed class SqlServerContractBackend : IFullContractBackend
         await using var connection = new SqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var command = new SqlCommand(
-            $"SELECT [EventId] FROM {store.QualifiedEventsTable} ORDER BY [SequencePosition]",
+            $"SELECT [event_id] FROM {store.QualifiedEventsTable} ORDER BY [global_position]",
             connection);
         var ids = new List<Guid>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -146,7 +145,7 @@ public sealed class SqlServerContractBackend : IFullContractBackend
         await using var connection = new SqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var command = new SqlCommand(
-            $"UPDATE {store.QualifiedRegistryTable} SET Status = N'Archived' WHERE StreamId = @StreamId",
+            $"UPDATE {store.QualifiedRegistryTable} SET status = N'Archived' WHERE stream_id = @StreamId",
             connection);
         command.Parameters.AddWithValue("@StreamId", streamId.ToString());
         Assert.Equal(1, await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false));
@@ -291,7 +290,7 @@ public sealed class SqlServerContractBackend : IFullContractBackend
         await using var connection = new SqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
         await using var command = new SqlCommand(
-            $"UPDATE {qualifiedTable} SET [StateData] = N'not-json' WHERE [DcbId] = @Id",
+            $"UPDATE {qualifiedTable} SET [state_data] = CONVERT(varbinary(max), 'not-json') WHERE [dcb_id] = @Id",
             connection);
         var parameter = command.Parameters.Add("@Id", System.Data.SqlDbType.Char, 64);
         parameter.Value = dcbId;
@@ -395,7 +394,7 @@ sealed class SqlServerContractHooks : IContractHooks
         await using var rename = new SqlCommand(
             $"""
             SET LOCK_TIMEOUT 3000;
-            EXEC sp_rename '{_schema}.Events.EventData', 'EventData_x', 'COLUMN';
+            EXEC sp_rename '{_schema}.events.payload', 'payload_x', 'COLUMN';
             """,
             connection)
         {

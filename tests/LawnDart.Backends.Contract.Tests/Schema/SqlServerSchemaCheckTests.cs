@@ -43,14 +43,14 @@ public sealed class SqlServerSchemaCheckTests(SqlServerSchemaCheckFixture fixtur
     public async Task VerifySchemaAsync_MismatchesWhenATableIsMissing()
     {
         var bundle = await fixture.CreateAsync("chk_miss");
-        await fixture.ExecuteAsync($"DROP TABLE {Qualify(bundle.Schema, "EventTags")}");
+        await fixture.ExecuteAsync($"DROP TABLE {Qualify(bundle.Schema, "event_tags")}");
 
         var result = await bundle.Store.VerifySchemaAsync();
 
         Assert.False(result.Matches);
         Assert.Equal(SqlServerEventStore.CurrentSchemaFormat, result.ExpectedFormat);
         Assert.Equal(SqlServerEventStore.CurrentSchemaFormat, result.FoundFormat);
-        Assert.Contains("EventTags", result.Missing);
+        Assert.Contains("event_tags", result.Missing);
         Assert.Throws<SchemaMismatchException>(result.ThrowIfMismatch);
     }
 
@@ -58,35 +58,27 @@ public sealed class SqlServerSchemaCheckTests(SqlServerSchemaCheckFixture fixtur
     public async Task VerifySchemaAsync_MismatchesWhenAKeyIndexOrColumnIsMissing()
     {
         var bundle = await fixture.CreateAsync("chk_idx");
-        var events = Qualify(bundle.Schema, "Events");
-        var streams = Qualify(bundle.Schema, "Streams");
-        var tags = Qualify(bundle.Schema, "EventTags");
+        var events = Qualify(bundle.Schema, "events");
+        var streams = Qualify(bundle.Schema, "streams");
+        var streamTags = Qualify(bundle.Schema, "stream_tags");
         await fixture.ExecuteAsync($"""
-            ALTER TABLE {tags} DROP CONSTRAINT [FK_EventTags_Events];
-            ALTER TABLE {events} DROP CONSTRAINT [PK_Events];
-            DROP INDEX [IX_Events_StreamKey_Version] ON {events};
-            DROP INDEX [UX_TenantId_EventId] ON {events};
-            DROP INDEX [UX_StreamIdBin] ON {streams};
-            ALTER TABLE {streams} DROP CONSTRAINT [UX_Streams_StreamKey];
-            IF EXISTS (
-                SELECT 1
-                FROM sys.indexes i
-                INNER JOIN sys.tables t ON t.object_id = i.object_id
-                INNER JOIN sys.schemas s ON s.schema_id = t.schema_id
-                WHERE i.name = N'IX_AggregateType' AND s.name = N'{bundle.Schema}' AND t.name = N'Streams')
-                DROP INDEX [IX_AggregateType] ON {streams};
-            ALTER TABLE {streams} DROP COLUMN [StreamIdBin];
+            DROP INDEX [ix_events_stream] ON {events};
+            DROP INDEX [ix_events_type] ON {events};
+            ALTER TABLE {events} DROP CONSTRAINT [pk_events];
+            DROP INDEX [ix_streams_stream_id] ON {streams};
+            DROP INDEX [ix_streams_aggregate_type] ON {streams};
+            DROP INDEX [ix_stream_tags_stream] ON {streamTags};
             """);
 
         var result = await bundle.Store.VerifySchemaAsync();
 
         Assert.False(result.Matches);
-        Assert.Contains("PK_Events", result.Missing);
-        Assert.Contains("IX_Events_StreamKey_Version", result.Missing);
-        Assert.Contains("UX_TenantId_EventId", result.Missing);
-        Assert.Contains("UX_StreamIdBin", result.Missing);
-        Assert.Contains("UX_Streams_StreamKey", result.Missing);
-        Assert.Contains("StreamIdBin", result.Missing);
+        Assert.Contains("pk_events", result.Missing);
+        Assert.Contains("ix_events_stream", result.Missing);
+        Assert.Contains("ix_events_type", result.Missing);
+        Assert.Contains("ix_streams_stream_id", result.Missing);
+        Assert.Contains("ix_streams_aggregate_type", result.Missing);
+        Assert.Contains("ix_stream_tags_stream", result.Missing);
     }
 
     [Fact]
@@ -113,7 +105,7 @@ public sealed class SqlServerSchemaCheckTests(SqlServerSchemaCheckFixture fixtur
 
         Assert.Contains("lacks permission to read the schema definition", noneError.Message, StringComparison.Ordinal);
         Assert.Contains("lacks permission to read the schema definition", selectError.Message, StringComparison.Ordinal);
-        Assert.DoesNotContain("EventSequencePosition", selectError.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("event_position", selectError.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -131,10 +123,7 @@ public sealed class SqlServerSchemaCheckTests(SqlServerSchemaCheckFixture fixtur
     {
         var bundle = await fixture.CreateAsync("chk_stamp");
         await fixture.ExecuteAsync($"""
-            EXEC sys.sp_updateextendedproperty
-                @name = N'LawnDart_SchemaFormat', @value = N'2',
-                @level0type = N'SCHEMA', @level0name = N'{bundle.Schema}',
-                @level1type = N'TABLE', @level1name = N'Events';
+            UPDATE {Qualify(bundle.Schema, "schema_info")} SET [format] = 6;
             EXEC sys.sp_updateextendedproperty
                 @name = N'LawnDart_OutboxSchemaFormat', @value = N'1',
                 @level0type = N'SCHEMA', @level0name = N'{bundle.Schema}',
@@ -151,7 +140,7 @@ public sealed class SqlServerSchemaCheckTests(SqlServerSchemaCheckFixture fixtur
 
         Assert.False(events.Matches);
         Assert.Equal(SqlServerEventStore.CurrentSchemaFormat, events.ExpectedFormat);
-        Assert.Equal("2", events.FoundFormat);
+        Assert.Equal("6", events.FoundFormat);
         Assert.False(outbox.Matches);
         Assert.Equal("3", outbox.ExpectedFormat);
         Assert.Equal("1", outbox.FoundFormat);
@@ -198,7 +187,7 @@ public sealed class SqlServerSchemaCheckTests(SqlServerSchemaCheckFixture fixtur
         await using var connection = new SqlConnection(reader);
         await connection.OpenAsync();
         await using var write = new SqlCommand(
-            $"UPDATE {Qualify(bundle.Schema, "Events")} SET [SequencePosition] = [SequencePosition]",
+            $"UPDATE {Qualify(bundle.Schema, "events")} SET [global_position] = [global_position]",
             connection);
         await Assert.ThrowsAsync<SqlException>(() => write.ExecuteNonQueryAsync());
     }
@@ -286,6 +275,7 @@ public sealed class SqlServerSchemaCheckFixture : IAsyncLifetime
     {
         var escaped = schema.Replace("]", "]]", StringComparison.Ordinal);
         await ExecuteAsync($"GRANT VIEW DEFINITION ON SCHEMA::[{escaped}] TO lawndart_schema_reader;");
+        await ExecuteAsync($"IF OBJECT_ID(N'[{escaped}].[schema_info]', N'U') IS NOT NULL GRANT SELECT ON [{escaped}].[schema_info] TO lawndart_schema_reader;");
         return ConnectionFor("lawndart_schema_reader", "LawnDart_Reader1a");
     }
 

@@ -22,7 +22,7 @@ internal static class PostgresConnectionClosure
         {
             if (current is AppendOutcomeUnknownException
                 or ConcurrencyException
-                or EventAlreadyAppendedException
+                or OutboxEventIdInUseException
                 or OperationCanceledException)
                 return false;
 
@@ -42,7 +42,7 @@ internal static class PostgresConnectionClosure
         {
             if (current is AppendOutcomeUnknownException
                 or ConcurrencyException
-                or EventAlreadyAppendedException
+                or OutboxEventIdInUseException
                 or OperationCanceledException)
                 return false;
 
