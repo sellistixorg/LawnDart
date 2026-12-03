@@ -16,25 +16,41 @@ public class SqlServerEventStoreOptions : EventSourcingOptions
     /// <remarks>
     /// This is the logical identifier consumed by <c>BoundedContextBuilder</c> and
     /// <see cref="Microsoft.Extensions.DependencyInjection.IKeyedServiceProvider"/>.
-    /// It does not need to match <see cref="SchemaName"/>; for example, you can use
-    /// <c>ContextName = "ordering"</c> with <c>SchemaName = "ordering"</c> for a clean
-    /// one-to-one mapping, or keep <c>SchemaName = "dbo"</c> for backward-compatible
-    /// migration of an existing single-context schema.
+    /// It also names the default <see cref="SchemaName"/> for every context except <c>default</c>.
     /// </remarks>
     public string ContextName { get; set; } = "default";
 
+    private string? _schemaName;
+
     /// <summary>
     /// The SQL Server schema that contains all tables and sequences for this context.
-    /// Defaults to <c>"dbo"</c> for backward compatibility.
+    /// When it is not set, the <c>default</c> context uses <c>lawndart</c> and any other
+    /// context uses its <see cref="ContextName"/>.
     /// </summary>
     /// <remarks>
-    /// Each bounded context should use a distinct schema (e.g., <c>"ordering"</c>,
-    /// <c>"catalog"</c>) to achieve physical SQL-level isolation, independent SEQUENCE
-    /// objects, and clean DDL separation — even within the same database.
-    /// The schema is created automatically during <c>InitializeSchemaAsync</c> if it
-    /// does not yet exist.
+    /// Each bounded context needs its own schema. Two contexts on one database that resolve
+    /// to the same schema are refused when the second one is registered.
+    /// The schema is created by <c>InitializeSchemaAsync</c> if it does not yet exist.
+    /// Earlier releases used <c>dbo</c>. A store in <c>dbo</c> is not opened by default.
+    /// Set <c>SchemaName</c> to <c>dbo</c> to keep using it, or recreate the database.
+    /// <c>InitializeSchemaAsync</c> and <c>VerifySchemaAsync</c> refuse to run when this value
+    /// is not set, the default schema holds no store, and <c>dbo</c> holds one.
     /// </remarks>
-    public string SchemaName { get; set; } = "dbo";
+    public string SchemaName
+    {
+        get => _schemaName ?? DefaultSchemaFor(ContextName);
+        set => _schemaName = value;
+    }
+
+    /// <summary>True when <see cref="SchemaName"/> was never assigned.</summary>
+    internal bool SchemaNameIsDefault => _schemaName is null;
+
+    /// <summary>The schema a context uses when <see cref="SchemaName"/> is not set.</summary>
+    internal static string DefaultSchemaFor(string? contextName)
+        => string.IsNullOrWhiteSpace(contextName)
+            || string.Equals(contextName, LawnDart.LawnDartNames.DefaultContextName, StringComparison.Ordinal)
+                ? "lawndart"
+                : contextName;
 
     /// <summary>
     /// SQL Server connection string.
@@ -43,33 +59,21 @@ public class SqlServerEventStoreOptions : EventSourcingOptions
 
     /// <summary>
     /// Event store table name.
-    /// Default: "Events"
+    /// Default: "events"
     /// </summary>
-    public string EventStoreTableName { get; set; } = "Events";
+    public string EventStoreTableName { get; set; } = "events";
 
     /// <summary>
     /// Normalized event tags table name. Used for indexed tag lookups.
-    /// Default: "EventTags"
+    /// Default: "event_tags"
     /// </summary>
-    public string EventTagsTableName { get; set; } = "EventTags";
+    public string EventTagsTableName { get; set; } = "event_tags";
 
     /// <summary>
     /// Stream registry table name.
-    /// Default: "Streams"
+    /// Default: "streams"
     /// </summary>
-    public string StreamRegistryTableName { get; set; } = "Streams";
-
-    /// <summary>
-    /// Accepted for existing callers. The stream registry is always maintained.
-    /// Default: true
-    /// </summary>
-    public bool EnableStreamRegistry { get; set; } = true;
-
-    /// <summary>
-    /// Accepted for existing callers. The stream registry is always maintained.
-    /// Default: true
-    /// </summary>
-    public bool AutoMaintainRegistry { get; set; } = true;
+    public string StreamRegistryTableName { get; set; } = "streams";
 
     /// <summary>
     /// Controls how tenants share the store. Defaults to <see cref="LawnDart.Tenancy.Shared"/>.
@@ -113,15 +117,15 @@ public class SqlServerEventStoreOptions : EventSourcingOptions
     /// <summary>
     /// DCB snapshot table name. Primary key is a 64-character SHA-256 hex
     /// (<see cref="LawnDart.Dcb.DcbSnapshotId"/>), not plaintext tags.
-    /// Default: "DcbSnapshots"
+    /// Default: "dcb_snapshots"
     /// </summary>
-    public string DcbSnapshotsTableName { get; set; } = "DcbSnapshots";
+    public string DcbSnapshotsTableName { get; set; } = "dcb_snapshots";
 
     /// <summary>
     /// Stream (aggregate) snapshot table name.
-    /// Default: "EventSnapshots"
+    /// Default: "event_snapshots"
     /// </summary>
-    public string EventSnapshotsTableName { get; set; } = "EventSnapshots";
+    public string EventSnapshotsTableName { get; set; } = "event_snapshots";
 
     /// <summary>
     /// Maximum number of retry attempts for transient SQL errors (e.g. deadlocks, timeouts).

@@ -47,9 +47,8 @@ public sealed class DcbSqlServerSnapshotTests : IAsyncLifetime
         _eventStore = new SqlServerEventStore(
             _connectionString,
             serializer: null,
-            tableName: "Events",
-            registryTableName: "Streams",
-            enableRegistry: true,
+            tableName: "events",
+            registryTableName: "streams",
             _options,
             outboxWriter: null,
             logger: null);

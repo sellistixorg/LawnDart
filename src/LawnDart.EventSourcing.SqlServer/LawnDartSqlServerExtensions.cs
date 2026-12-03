@@ -17,6 +17,7 @@ using LawnDart.EventStore;
 using LawnDart.Metadata;
 using LawnDart.Outbox;
 using LawnDart.Publishing;
+using LawnDart.Sql;
 using LawnDart.Serialization;
 using LawnDart.EventSourcing.Serialization;
 using LawnDart.Snapshots;
@@ -36,8 +37,9 @@ public static class LawnDartSqlServerExtensions
 
     /// <summary>
     /// Configures this bounded context to use the SQL Server event store.
-    /// Tables and sequences are created in the schema specified by
-    /// <see cref="SqlServerEventStoreOptions.SchemaName"/> (defaults to <c>"dbo"</c>).
+    /// Tables and sequences are created in <see cref="SqlServerEventStoreOptions.SchemaName"/>.
+    /// The <c>default</c> context uses <c>lawndart</c>. Any other context uses its own name.
+    /// Two contexts on one database that resolve to the same schema are refused here.
     /// </summary>
     /// <remarks>
     /// All context-specific services (<see cref="IEventStore"/>,
@@ -86,6 +88,14 @@ public static class LawnDartSqlServerExtensions
                 $"ConnectionString must be set in the SqlServerEventStoreOptions configure action " +
                 $"for bounded context '{contextName}'.");
 
+        ContextSchemaClaims.Claim(
+            services,
+            "SQL Server",
+            DatabaseKey(options.ConnectionString),
+            options.SchemaName,
+            contextName,
+            ignoreCase: true);
+
         services.AddKeyedSingleton(contextName, LawnDart.EventSourcing.Context.EventStoreContextMarker.Instance);
 
         // Ensure a JSON serializer is available
@@ -126,7 +136,6 @@ public static class LawnDartSqlServerExtensions
                 serializer,
                 options.EventStoreTableName,
                 options.StreamRegistryTableName,
-                true,
                 options,
                 outbox,
                 logger,
@@ -203,6 +212,20 @@ public static class LawnDartSqlServerExtensions
         });
 
         return builder;
+    }
+
+    /// <summary>Server and database of a connection string, for the shared-schema check.</summary>
+    private static string DatabaseKey(string? connectionString)
+    {
+        try
+        {
+            var builder = new Microsoft.Data.SqlClient.SqlConnectionStringBuilder(connectionString);
+            return builder.DataSource.Trim().ToUpperInvariant() + "|" + builder.InitialCatalog.Trim().ToUpperInvariant();
+        }
+        catch (ArgumentException)
+        {
+            return connectionString ?? "";
+        }
     }
 
     /// <summary>

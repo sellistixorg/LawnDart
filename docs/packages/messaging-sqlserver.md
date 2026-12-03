@@ -60,9 +60,9 @@ Format 1 is upgraded in place by `InitializeSqlInboxStoreAsync`. It makes
 2. A missing stamp, or any stamp other than 1 or 2, throws
 `IncompatibleInboxSchemaException` and names drop and recreate. Back up
 first. The events and outbox stamps are on
-[Upgrading from 0.6.0-alpha.2](eventsourcing-sqlserver.md#upgrading-from-060-alpha2).
+[Upgrading](eventsourcing-sqlserver.md#upgrading-from-an-earlier-release).
 
-Defaults are schema `dbo` and table `Inbox`. Pass a configure delegate to
+Defaults are table `Inbox` and, for the schema, `lawndart` for the default context and the context name otherwise, the same rule as the event store. Set `ContextName` or `SchemaName` on the options to choose. Pass a configure delegate to
 `AddSqlInboxStore` to change them.
 
 ## Related
@@ -74,5 +74,5 @@ Defaults are schema `dbo` and table `Inbox`. Pass a configure delegate to
 - [RabbitMQ](messaging-rabbitmq.md)
 - [Azure Service Bus](messaging-azureservicebus.md)
 - [Outbox](../OUTBOX_PATTERN.md)
-- [Upgrading from 0.6.0-alpha.2](eventsourcing-sqlserver.md#upgrading-from-060-alpha2)
+- [Upgrading](eventsourcing-sqlserver.md#upgrading-from-an-earlier-release)
 - [EDA patterns](../EDA-Patterns.md)

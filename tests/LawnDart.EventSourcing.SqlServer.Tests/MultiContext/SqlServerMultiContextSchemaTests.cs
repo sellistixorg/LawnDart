@@ -105,8 +105,8 @@ public class SqlServerMultiContextSchemaTests : IAsyncLifetime
         var store = CreateStore($"Events_{Guid.NewGuid():N}", options);
         await store.InitializeSchemaAsync();
 
-        Assert.True(await SequenceExistsAsync(schema, "EventSequencePosition"));
-        Assert.False(await SequenceExistsAsync("dbo", $"inventory_EventSequencePosition"));
+        Assert.True(await SequenceExistsAsync(schema, "event_position"));
+        Assert.False(await SequenceExistsAsync("dbo", $"inventory_event_position"));
     }
 
     [Fact]
@@ -124,8 +124,8 @@ public class SqlServerMultiContextSchemaTests : IAsyncLifetime
         await store.InitializeSchemaAsync();
         await store.InitializeSchemaAsync();
 
-        Assert.True(await TableExistsAsync(schema, $"DcbSnapshots_{eventsTable}"));
-        Assert.True(await TableExistsAsync(schema, $"EventSnapshots_{eventsTable}"));
+        Assert.True(await TableExistsAsync(schema, $"dcb_snapshots_{eventsTable}"));
+        Assert.True(await TableExistsAsync(schema, $"event_snapshots_{eventsTable}"));
     }
 
     [Fact]
@@ -148,7 +148,7 @@ public class SqlServerMultiContextSchemaTests : IAsyncLifetime
     // -------------------------------------------------------------------------
 
     private SqlServerEventStore CreateStore(string tableName, SqlServerEventStoreOptions options) =>
-        new(_connectionString, null, tableName, $"Streams_{Guid.NewGuid():N}", false, options, null, null);
+        new(_connectionString, null, tableName, $"streams_{Guid.NewGuid():N}", options, null, null);
 
     private async Task<bool> SchemaExistsAsync(string schemaName)
     {

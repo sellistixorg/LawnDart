@@ -4,14 +4,14 @@ using LawnDart.Sql;
 namespace LawnDart.EventSourcing.SqlServer.Snapshots;
 
 /// <summary>
-/// Idempotent DDL for <c>DcbSnapshots</c> (hashed DCB id) and <c>EventSnapshots</c>
-/// (traditional stream id). Shared by <see cref="EventStore.SqlServerEventStore.InitializeSchemaAsync"/>
+/// Idempotent DDL for <c>dcb_snapshots</c> (hashed DCB id) and <c>event_snapshots</c>
+/// (stream key). State is stored as UTF-8 bytes. Shared by <see cref="EventStore.SqlServerEventStore.InitializeSchemaAsync"/>
 /// and <see cref="SqlServerSnapshotStore.InitializeSchemaAsync"/>.
 /// </summary>
 internal static class SqlServerSnapshotSchema
 {
-    internal const string DefaultDcbTable = "DcbSnapshots";
-    internal const string DefaultEventTable = "EventSnapshots";
+    internal const string DefaultDcbTable = "dcb_snapshots";
+    internal const string DefaultEventTable = "event_snapshots";
 
     internal static string Quote(string identifier)
         => SqlIdentifier.Escape(identifier);
@@ -26,7 +26,7 @@ internal static class SqlServerSnapshotSchema
     internal static string ResolveTableName(string configured, string defaultName, string eventsTable)
     {
         if (string.Equals(configured, defaultName, StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(eventsTable, "Events", StringComparison.OrdinalIgnoreCase))
+            !string.Equals(eventsTable, "events", StringComparison.OrdinalIgnoreCase))
         {
             return $"{defaultName}_{eventsTable}";
         }
@@ -43,36 +43,36 @@ internal static class SqlServerSnapshotSchema
     {
         var qDcb = Qualify(schemaName, dcbTableName);
         var qEvent = Qualify(schemaName, eventTableName);
-        var pkDcb = Quote($"PK_{dcbTableName}");
-        var pkEvent = Quote($"PK_{eventTableName}");
+        var pkDcb = Quote($"pk_{dcbTableName}");
+        var pkEvent = Quote($"pk_{eventTableName}");
 
         var sql = $@"
             IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'{SqlIdentifier.Literal(qDcb)}') AND type in (N'U'))
             BEGIN
                 CREATE TABLE {qDcb} (
-                    [DcbId] CHAR(64) COLLATE Latin1_General_BIN NOT NULL,
-                    [GlobalSequence] BIGINT NOT NULL,
-                    [TakenAtUtc] DATETIME2 NOT NULL,
-                    [StateType] NVARCHAR(512) NOT NULL,
-                    [StateData] NVARCHAR(MAX) NOT NULL,
-                    [Tags] NVARCHAR(MAX) NULL,
-                    [ConsistencyMarker] VARBINARY(512) NULL,
-                    [Checksum] CHAR(64) COLLATE Latin1_General_BIN NOT NULL,
-                    CONSTRAINT [{pkDcb}] PRIMARY KEY CLUSTERED ([DcbId])
+                    [dcb_id] CHAR(64) COLLATE Latin1_General_BIN NOT NULL,
+                    [global_position] BIGINT NOT NULL,
+                    [taken_at] DATETIME2 NOT NULL,
+                    [state_type] NVARCHAR(512) NOT NULL,
+                    [state_data] VARBINARY(MAX) NOT NULL,
+                    [tags] NVARCHAR(MAX) NULL,
+                    [consistency_marker] VARBINARY(512) NULL,
+                    [checksum] CHAR(64) COLLATE Latin1_General_BIN NOT NULL,
+                    CONSTRAINT [{pkDcb}] PRIMARY KEY CLUSTERED ([dcb_id])
                 );
             END
 
             IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'{SqlIdentifier.Literal(qEvent)}') AND type in (N'U'))
             BEGIN
                 CREATE TABLE {qEvent} (
-                    [StreamKey] BIGINT NOT NULL,
-                    [Version] BIGINT NOT NULL,
-                    [GlobalSequence] BIGINT NOT NULL,
-                    [TakenAtUtc] DATETIME2 NOT NULL,
-                    [StateType] NVARCHAR(512) NOT NULL,
-                    [StateData] NVARCHAR(MAX) NOT NULL,
-                    [Checksum] CHAR(64) COLLATE Latin1_General_BIN NOT NULL,
-                    CONSTRAINT [{pkEvent}] PRIMARY KEY CLUSTERED ([StreamKey])
+                    [stream_key] BIGINT NOT NULL,
+                    [version] BIGINT NOT NULL,
+                    [global_position] BIGINT NOT NULL,
+                    [taken_at] DATETIME2 NOT NULL,
+                    [state_type] NVARCHAR(512) NOT NULL,
+                    [state_data] VARBINARY(MAX) NOT NULL,
+                    [checksum] CHAR(64) COLLATE Latin1_General_BIN NOT NULL,
+                    CONSTRAINT [{pkEvent}] PRIMARY KEY CLUSTERED ([stream_key])
                 );
             END";
 

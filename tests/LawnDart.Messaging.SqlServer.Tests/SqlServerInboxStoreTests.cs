@@ -48,7 +48,14 @@ public class SqlServerInboxStoreTests
             await create.ExecuteNonQueryAsync();
         }
 
-        var store = CreateStore(table);
+        var store = new SqlServerInboxStore(
+            Options.Create(new SqlServerInboxStoreOptions
+            {
+                ConnectionString = _fixture.ConnectionString,
+                SchemaName = "dbo",
+                TableName = table
+            }),
+            Options.Create(new MessagingOptions()));
         var ex = await Assert.ThrowsAsync<IncompatibleInboxSchemaException>(() => store.InitializeSchemaAsync());
         Assert.Null(ex.FoundFormat);
         Assert.Equal(SqlServerInboxStore.CurrentSchemaFormat, ex.RequiredFormat);

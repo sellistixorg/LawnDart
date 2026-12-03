@@ -31,8 +31,6 @@ public sealed class PostgresContractBackend : IFullContractBackend
         Capabilities = new ContractCapabilities
         {
             CanTurnOffNewEventsSignal = true,
-            AllowsDuplicateEventIds = true,
-            EnforcesEventIdAcrossTenants = false,
             StreamIdsCaseInsensitive = false,
             StreamIdPrefixCaseInsensitive = false,
             AppendWritesOutboxRows = true,

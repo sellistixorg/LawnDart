@@ -54,7 +54,7 @@ public sealed class SqlServerInboxStore : IInboxStore
             throw new ArgumentException("Connection string must not be null or whitespace.", nameof(options));
 
         _connectionString = inbox.ConnectionString;
-        _schemaName = string.IsNullOrWhiteSpace(inbox.SchemaName) ? "dbo" : inbox.SchemaName;
+        _schemaName = string.IsNullOrWhiteSpace(inbox.SchemaName) ? "lawndart" : inbox.SchemaName;
         _tableName = string.IsNullOrWhiteSpace(inbox.TableName) ? "Inbox" : inbox.TableName;
         _qualifiedTableName = SqlIdentifier.Qualify(_schemaName, _tableName);
         _messagingOptions = messagingOptions.Value;

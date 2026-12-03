@@ -55,7 +55,7 @@ internal static class StoreFactory
 
     public static async Task<SqlServerEventStore> OpenSqlAsync(string connectionString, CancellationToken cancellationToken)
     {
-        var store = new SqlServerEventStore(connectionString, options: SqlOptions(connectionString), enableRegistry: true);
+        var store = new SqlServerEventStore(connectionString, options: SqlOptions(connectionString));
         await store.InitializeSchemaAsync(cancellationToken).ConfigureAwait(false);
         return store;
     }
@@ -425,31 +425,33 @@ internal static class Loader
         var generator = new EventGenerator(plan);
         var streamKeys = new Dictionary<string, long>(StringComparer.Ordinal);
         var tagIds = new Dictionary<string, int>(StringComparer.Ordinal);
+        var tenantKeys = new Dictionary<string, int>(StringComparer.Ordinal) { ["default"] = 0 };
         long nextStreamKey = 1;
         long loaded = 0;
         foreach (var batch in generator.Batches(4000))
         {
-            nextStreamKey = await CopySqlAsync(connection, batch, types, streamKeys, tagIds, nextStreamKey, cancellationToken).ConfigureAwait(false);
+            await EnsureSqlTenantsAsync(connection, batch.Events.Select(row => row.Tenant), tenantKeys, cancellationToken).ConfigureAwait(false);
+            nextStreamKey = await CopySqlAsync(connection, batch, types, streamKeys, tagIds, tenantKeys, nextStreamKey, cancellationToken).ConfigureAwait(false);
             loaded += batch.Events.Count;
             if (plan.Size > DatasetPlan.OneMillion && (loaded % 1_000_000 == 0 || loaded == plan.Size))
                 Console.WriteLine("sqlserver loaded " + loaded.ToString(CultureInfo.InvariantCulture) + " of " + plan.Size.ToString(CultureInfo.InvariantCulture));
         }
 
         var next = (plan.Size + 1).ToString(CultureInfo.InvariantCulture);
-        await ExecSqlAsync(connection, "ALTER SEQUENCE dbo.EventSequencePosition RESTART WITH " + next, cancellationToken).ConfigureAwait(false);
+        await ExecSqlAsync(connection, "ALTER SEQUENCE dbo.event_position RESTART WITH " + next, cancellationToken).ConfigureAwait(false);
         await ExecSqlAsync(
             connection,
-            "ALTER SEQUENCE dbo.StreamKeySequence RESTART WITH " + nextStreamKey.ToString(CultureInfo.InvariantCulture),
+            "ALTER SEQUENCE dbo.stream_key_sequence RESTART WITH " + nextStreamKey.ToString(CultureInfo.InvariantCulture),
             cancellationToken).ConfigureAwait(false);
         await ExecSqlAsync(connection, """
-            UPDATE STATISTICS dbo.Events;
-            UPDATE STATISTICS dbo.EventTags;
-            UPDATE STATISTICS dbo.TagRegistry;
-            UPDATE STATISTICS dbo.Streams;
-            UPDATE STATISTICS dbo.StreamTags;
-            UPDATE STATISTICS dbo.EventSnapshots;
+            UPDATE STATISTICS dbo.events;
+            UPDATE STATISTICS dbo.event_tags;
+            UPDATE STATISTICS dbo.tags;
+            UPDATE STATISTICS dbo.streams;
+            UPDATE STATISTICS dbo.stream_tags;
+            UPDATE STATISTICS dbo.event_snapshots;
             """, cancellationToken).ConfigureAwait(false);
-        var count = await ScalarSqlAsync(connection, "SELECT COUNT_BIG(*) FROM dbo.Events", cancellationToken).ConfigureAwait(false);
+        var count = await ScalarSqlAsync(connection, "SELECT COUNT_BIG(*) FROM dbo.events", cancellationToken).ConfigureAwait(false);
         if (count != plan.Size)
             throw new InvalidOperationException("The loaded event count does not match the requested size.");
 
@@ -464,6 +466,7 @@ internal static class Loader
         Dictionary<string, int> types,
         Dictionary<string, long> streamKeys,
         Dictionary<string, int> tagIds,
+        Dictionary<string, int> tenantKeys,
         long nextStreamKey,
         CancellationToken cancellationToken)
     {
@@ -486,36 +489,22 @@ internal static class Loader
         var seenStreamTags = new HashSet<(int TagId, long StreamKey)>();
         foreach (var row in batch.Events)
         {
-            if (!streamKeys.TryGetValue(row.StreamId, out var streamKey))
+            long streamKey;
+            if (row.IsDcb)
+            {
+                // A dynamic consistency boundary event has stream key 0 and no streams row.
+                streamKey = 0;
+            }
+            else if (!streamKeys.TryGetValue(row.StreamId, out streamKey))
             {
                 streamKey = nextStreamKey++;
                 streamKeys[row.StreamId] = streamKey;
-                if (row.IsDcb)
-                {
-                    // The store keeps one hidden row per dynamic consistency boundary stream
-                    // for its key. It is never updated by an append.
-                    streams.Add(
-                    [
-                        streamKey,
-                        row.StreamId,
-                        row.Tenant,
-                        row.AggregateType,
-                        null,
-                        -1L,
-                        0L,
-                        row.Timestamp,
-                        row.Timestamp,
-                        0L,
-                        "[]",
-                        "Dcb"
-                    ]);
-                }
             }
 
             events.Add(
             [
                 streamKey,
-                row.Tenant,
+                tenantKeys[row.Tenant],
                 row.Version,
                 row.Position,
                 types[row.EventType],
@@ -523,7 +512,7 @@ internal static class Loader
                 row.SchemaVersion,
                 row.CodecId,
                 row.TagsJson,
-                row.MetadataJson,
+                string.IsNullOrEmpty(row.MetadataJson) ? null : Encoding.UTF8.GetBytes(row.MetadataJson),
                 row.Timestamp,
                 row.PartitionHash,
                 row.EventId
@@ -547,7 +536,7 @@ internal static class Loader
                     row.Position,
                     row.Timestamp,
                     typeof(BenchState).FullName ?? "BenchState",
-                    state.Json,
+                    state.Bytes,
                     state.Checksum
                 ]);
             }
@@ -557,8 +546,8 @@ internal static class Loader
             streams.Add(
             [
                 streamKey,
+                tenantKeys[row.Tenant],
                 row.StreamId,
-                row.Tenant,
                 row.AggregateType,
                 row.AggregateId,
                 row.StreamVersion,
@@ -566,7 +555,6 @@ internal static class Loader
                 row.StreamOpenedAt,
                 row.Timestamp,
                 row.StreamEventCount,
-                row.StreamTagsJson,
                 "Active"
             ]);
             foreach (var tag in row.StreamTags)
@@ -582,25 +570,25 @@ internal static class Loader
             streamKeys.Remove(row.StreamId);
         }
 
-        await BulkAsync(connection, "dbo.Events",
-            ["StreamKey", "TenantId", "Version", "SequencePosition", "EventTypeId", "EventData", "SchemaVersion", "CodecId", "Tags", "Metadata", "Timestamp", "PartitionHash", "EventId"],
-            [typeof(long), typeof(string), typeof(long), typeof(long), typeof(int), typeof(byte[]), typeof(int), typeof(byte), typeof(string), typeof(string), typeof(DateTime), typeof(int), typeof(Guid)],
+        await BulkAsync(connection, "dbo.events",
+            ["stream_key", "tenant_key", "version", "global_position", "event_type_id", "payload", "schema_version", "codec_id", "tags", "metadata", "recorded_at", "partition_hash", "event_id"],
+            [typeof(long), typeof(int), typeof(long), typeof(long), typeof(int), typeof(byte[]), typeof(int), typeof(byte), typeof(string), typeof(byte[]), typeof(DateTime), typeof(int), typeof(Guid)],
             events, cancellationToken).ConfigureAwait(false);
-        await BulkAsync(connection, "dbo.EventTags",
-            ["TagId", "GlobalSequencePosition", "EventTypeId"],
+        await BulkAsync(connection, "dbo.event_tags",
+            ["tag_id", "global_position", "event_type_id"],
             [typeof(int), typeof(long), typeof(int)],
             tags, cancellationToken).ConfigureAwait(false);
-        await BulkAsync(connection, "dbo.Streams",
-            ["StreamKey", "StreamId", "TenantId", "AggregateType", "AggregateId", "CurrentVersion", "LastSequencePosition", "CreatedAt", "LastEventAt", "EventCount", "Tags", "Status"],
-            [typeof(long), typeof(string), typeof(string), typeof(string), typeof(Guid), typeof(long), typeof(long), typeof(DateTime), typeof(DateTime), typeof(long), typeof(string), typeof(string)],
+        await BulkAsync(connection, "dbo.streams",
+            ["stream_key", "tenant_key", "stream_id", "aggregate_type", "aggregate_id", "current_version", "last_global_position", "created_at", "last_event_at", "event_count", "status"],
+            [typeof(long), typeof(int), typeof(string), typeof(string), typeof(Guid), typeof(long), typeof(long), typeof(DateTime), typeof(DateTime), typeof(long), typeof(string)],
             streams, cancellationToken).ConfigureAwait(false);
-        await BulkAsync(connection, "dbo.StreamTags",
-            ["TagId", "StreamKey"],
+        await BulkAsync(connection, "dbo.stream_tags",
+            ["tag_id", "stream_key"],
             [typeof(int), typeof(long)],
             streamTags, cancellationToken).ConfigureAwait(false);
-        await BulkAsync(connection, "dbo.EventSnapshots",
-            ["StreamKey", "Version", "GlobalSequence", "TakenAtUtc", "StateType", "StateData", "Checksum"],
-            [typeof(long), typeof(long), typeof(long), typeof(DateTime), typeof(string), typeof(string), typeof(string)],
+        await BulkAsync(connection, "dbo.event_snapshots",
+            ["stream_key", "version", "global_position", "taken_at", "state_type", "state_data", "checksum"],
+            [typeof(long), typeof(long), typeof(long), typeof(DateTime), typeof(string), typeof(byte[]), typeof(string)],
             snaps, cancellationToken).ConfigureAwait(false);
         return nextStreamKey;
     }
@@ -641,6 +629,22 @@ internal static class Loader
         await writer.WriteAsync(text, cancellationToken).ConfigureAwait(false);
     }
 
+    private static async Task EnsureSqlTenantsAsync(
+        SqlConnection connection,
+        IEnumerable<string> tenants,
+        Dictionary<string, int> tenantKeys,
+        CancellationToken cancellationToken)
+    {
+        foreach (var tenant in tenants.Where(tenant => !tenantKeys.ContainsKey(tenant)).Distinct(StringComparer.Ordinal).ToList())
+        {
+            await using var command = new SqlCommand("""
+                INSERT INTO dbo.tenants (tenant_id) OUTPUT INSERTED.tenant_key VALUES (@tenant)
+                """, connection);
+            command.Parameters.Add("@tenant", SqlDbType.NVarChar, 100).Value = tenant;
+            tenantKeys[tenant] = Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false), CultureInfo.InvariantCulture);
+        }
+    }
+
     private static async Task EnsureSqlTagIdsAsync(
         SqlConnection connection,
         IEnumerable<string> tags,
@@ -660,7 +664,7 @@ internal static class Loader
         for (var start = 0; start < missing.Count; start += chunkSize)
         {
             var count = Math.Min(chunkSize, missing.Count - start);
-            var sql = new StringBuilder("INSERT INTO dbo.TagRegistry (Tag) OUTPUT INSERTED.Id, INSERTED.Tag VALUES ");
+            var sql = new StringBuilder("INSERT INTO dbo.tags (tag) OUTPUT INSERTED.tag_id, INSERTED.tag VALUES ");
             await using var command = new SqlCommand { Connection = connection };
             for (var n = 0; n < count; n++)
             {
@@ -724,15 +728,15 @@ internal static class Loader
         foreach (var name in EventGenerator.EventTypeNames)
         {
             await using var command = new SqlCommand("""
-                IF NOT EXISTS (SELECT 1 FROM dbo.EventTypes WHERE Token = @token)
-                    INSERT INTO dbo.EventTypes (Token) VALUES (@token);
+                IF NOT EXISTS (SELECT 1 FROM dbo.event_types WHERE token = @token)
+                    INSERT INTO dbo.event_types (token) VALUES (@token);
                 """, connection);
             command.Parameters.AddWithValue("@token", name);
             await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
 
         var map = new Dictionary<string, int>(StringComparer.Ordinal);
-        await using var read = new SqlCommand("SELECT Id, Token FROM dbo.EventTypes", connection);
+        await using var read = new SqlCommand("SELECT id, token FROM dbo.event_types", connection);
         await using var reader = await read.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             map[reader.GetString(1)] = reader.GetInt32(0);

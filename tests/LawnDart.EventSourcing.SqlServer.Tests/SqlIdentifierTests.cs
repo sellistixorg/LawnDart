@@ -34,12 +34,12 @@ public class SqlIdentifierTests
         var options = new SqlServerEventStoreOptions { SchemaName = "odd]schema" };
         var store = new SqlServerEventStore("Server=localhost;Database=test;", options: options);
 
-        Assert.Equal("[odd]]schema].[Events]", store.QualifiedEventsTable);
-        Assert.Equal("[odd]]schema].[EventTags]", store.QualifiedTagsTable);
-        Assert.Equal("[odd]]schema].[TagRegistry]", store.QualifiedTagRegistryTable);
-        Assert.Equal("[odd]]schema].[EventTypes]", store.QualifiedTypesTable);
-        Assert.Equal("[odd]]schema].[Streams]", store.QualifiedRegistryTable);
-        Assert.Equal("[odd]]schema].[EventSequencePosition]", store.QualifiedSequence);
+        Assert.Equal("[odd]]schema].[events]", store.QualifiedEventsTable);
+        Assert.Equal("[odd]]schema].[event_tags]", store.QualifiedTagsTable);
+        Assert.Equal("[odd]]schema].[tags]", store.QualifiedTagRegistryTable);
+        Assert.Equal("[odd]]schema].[event_types]", store.QualifiedTypesTable);
+        Assert.Equal("[odd]]schema].[streams]", store.QualifiedRegistryTable);
+        Assert.Equal("[odd]]schema].[event_position]", store.QualifiedSequence);
     }
 
     [Fact]

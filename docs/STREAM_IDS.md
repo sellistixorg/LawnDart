@@ -24,7 +24,7 @@ Every store method that takes or returns a stream id uses `LawnDart.EventStore.S
 - `StreamId.Dcb(tenantId)` for the reserved dynamic consistency boundary stream, `dcb` or `{tenantId}:dcb`
 - `StreamId.Parse(text)` or `StreamId.TryParse(text, out var streamId)` for text you already have
 
-`ToString()` returns the canonical text. `TenantId`, `Type`, and `Id` return the parts. `IsDcb` is true for the reserved form. Two values are equal when their text is equal, character by character, with case. SQL Server's `StreamId` column uses a case-insensitive collation, so lookups and prefix filters there still match regardless of case. JSON writes and reads a stream id as its canonical string.
+`ToString()` returns the canonical text. `TenantId`, `Type`, and `Id` return the parts. `IsDcb` is true for the reserved form. Two values are equal when their text is equal, character by character, with case. SQL Server's `stream_id` column uses a binary collation, so lookups and prefix filters there match case, the same as Postgres. JSON writes and reads a stream id as its canonical string.
 
 The rules are the same on every store:
 
@@ -120,12 +120,12 @@ A stream created while you page is included when its id sorts after the last id 
 
 The in-memory store compares a prefix with ordinal ignore-case, and `ListStreamsAsync` orders the page character by character.
 
-`EnumerateStreamIdsAsync` and `GetStreamCountAsync` on SQL Server use the `StreamId` column collation for every prefix. A new database is case-insensitive. A case-sensitive database matches case. `ListStreamsAsync` orders by `StreamIdBin` (`Latin1_General_100_BIN2`). A prefix with no letters matches those exact characters, the same way the in-memory store and Postgres do. A full-width digit (U+FF11) or a superscript (U+00B2) is not a plain digit. That prefix is one range on `StreamIdBin`: the page reads that index from the later of the token and the prefix, and stops at the end of the range. A prefix that contains letters follows the `StreamId` column collation. That prefix is not one range. The first page reads the clustered stream id key for that prefix, then orders those rows by `StreamIdBin`. A later page reads `StreamIdBin` from the token and applies the prefix. That later page has no end bound. A tag page reads `StreamTags` for that tag id, joins the stream on its stream key, and continues from the last stream id. Two stream ids that differ only by case are one stream on a case-insensitive database.
+SQL Server compares a prefix with the binary collation of `stream_id`, so a prefix matches those exact characters, including case, the same way Postgres does. `ListStreamsAsync` orders by `stream_id` in that binary order. A full-width digit (U+FF11) or a superscript (U+00B2) is not a plain digit. A tag page reads `stream_tags` for that tag id, joins the stream on its stream key, and continues from the last stream id. Two stream ids that differ only by case are two streams. This changed in format 7. Earlier SQL Server releases matched case-insensitively on a default database.
 
 Postgres matches a prefix exactly, including case. When the prefix has three or more colon-separated parts, Postgres also limits the match to the tenant in the first part. A tag page reads `stream_tags` from the last stream id, then loads that stream row.
 
 ## Length
 
-SQL Server stores a stream id in `NVARCHAR(255)` on `Streams`. Events and stream snapshots store the registry's `StreamKey` instead. A longer id throws `ArgumentException` before the write.
+SQL Server stores a stream id in `NVARCHAR(255)` on `streams`. Events and stream snapshots store the registry's `stream_key` instead. A longer id throws `ArgumentException` before the write.
 
-`AddSqlProjectionStores` (package `LawnDart.Projections.Lightweight.SqlServer`) uses the context name as the SQL Server schema when you omit the schema. The name rule fits a schema identifier. Pass `schemaName: "dbo"` to keep the `dbo` schema.
+`AddSqlProjectionStores` (package `LawnDart.Projections.Lightweight.SqlServer`) uses the context name as the SQL Server schema when you omit the schema. The name rule fits a schema identifier. Pass `schemaName: "dbo"` to keep the `dbo` schema. The event store and the inbox follow the same rule: `lawndart` for the default context, the context name otherwise.
