@@ -1,6 +1,12 @@
 using System.Collections.Concurrent;
 
+#if LAWN_DART_POSTGRES
 namespace LawnDart.EventSourcing.Postgres.EventStore;
+#elif LAWN_DART_SQLSERVER
+namespace LawnDart.EventSourcing.SqlServer.EventStore;
+#else
+#error TagIdCache is compiled into the Postgres and SQL Server event stores.
+#endif
 
 /// <summary>
 /// Process-local map from (tenant key, tag text) to the id stored in the tag registry.
@@ -15,7 +21,7 @@ namespace LawnDart.EventSourcing.Postgres.EventStore;
 /// </para>
 /// <para>
 /// An id does not change once it is assigned, so a cached id stays correct while
-/// the database exists. The append function checks every id it is passed against
+/// the database exists. The append path checks every id it is passed against
 /// the registry, so a wrong id cannot attach a tag to the wrong text or tenant.
 /// </para>
 /// <para>

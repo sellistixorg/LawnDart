@@ -125,6 +125,39 @@ public sealed class SqlServerAppendBatchTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task SingleTenant_ManyTagCondition_LooksUpIdsForTheAppendTenant()
+    {
+        // Tenancy.Single still stores one tag id per tenant. A condition with no
+        // TenantId must look those ids up for the append tenant, not join tags
+        // across tenants. The across-tenant join does not stop when a tag is
+        // missing and does not finish a many-tag condition in time.
+        var store = await OpenAsync("batchmanycond");
+        await store.AppendAsync(StreamId.For("warm", Guid.NewGuid().ToString("N")), [Event("warmup")]);
+        var tags = Enumerable.Range(0, 70)
+            .Select(static i => Tag.Parse("absent:" + i.ToString("D3")))
+            .ToArray();
+
+        var commands = new List<string>();
+        using (Capture(commands))
+        {
+            await store.AppendAsync(
+                [Event("warmup", "held:1")],
+                AppendCondition.FailIfMatches(Query.FromItems(QueryItem.ByTags(tags))));
+        }
+
+        var batch = Assert.Single(commands);
+        AssertOneAppendBatch(batch);
+        Assert.Contains(
+            "tenant_key = @condTenantKey AND tag = @CTag0 COLLATE Latin1_General_100_BIN2",
+            batch,
+            StringComparison.Ordinal);
+        Assert.Contains("et0.tag_id = @CId0", batch, StringComparison.Ordinal);
+        Assert.Contains("@CId0 IS NOT NULL", batch, StringComparison.Ordinal);
+        Assert.DoesNotContain("et0.tag_id = cg0.tag_id", batch, StringComparison.Ordinal);
+        Assert.DoesNotContain("cg0.tag = @CTag0", batch, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task DcbAppend_UsesStreamKeyZero_AndWritesNoStreamRow()
     {
         var store = await OpenAsync("batchdcbrow");

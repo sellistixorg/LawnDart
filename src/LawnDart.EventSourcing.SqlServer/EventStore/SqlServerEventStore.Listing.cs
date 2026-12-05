@@ -10,6 +10,7 @@ public partial class SqlServerEventStore
     /// <inheritdoc />
     /// <remarks>
     /// Pages are ordered by stream id, compared ordinally. The page token holds the last stream id.
+    /// A tag page joins <c>tags</c> on the text, then <c>stream_tags</c>, then active streams.
     /// </remarks>
     public async Task<StreamPage> ListStreamsAsync(
         StreamListFilter? filter = null,
@@ -29,15 +30,12 @@ public partial class SqlServerEventStore
 
         var sql = new StringBuilder();
         sql.Append("SELECT TOP (@Take) ").Append(StreamSelectList("s")).Append(' ');
-        int? tagId = null;
         if (tag is not null)
         {
-            tagId = await FindTagIdAsync(connection, tag, cancellationToken).ConfigureAwait(false);
-            if (tagId is null)
-                return StreamPageToken.ToPage([], pageSize, filter);
-
-            sql.Append("FROM ").Append(_qStreamTags).Append(" AS t INNER JOIN ").Append(_qRegistry)
-                .Append(" AS s ON s.stream_key = t.stream_key WHERE t.tag_id = @TagId AND s.status = N'Active'");
+            sql.Append("FROM ").Append(_qTagRegistry).Append(" AS g INNER JOIN ").Append(_qStreamTags)
+                .Append(" AS t ON t.tag_id = g.tag_id INNER JOIN ").Append(_qRegistry)
+                .Append(" AS s ON s.stream_key = t.stream_key AND s.status = N'Active'")
+                .Append(" WHERE g.tag = @Tag COLLATE ").Append(TagCollation);
         }
         else
         {
@@ -60,8 +58,8 @@ public partial class SqlServerEventStore
             command.Parameters.Add("@After", SqlDbType.NVarChar, 255).Value = after;
         if (prefix is not null)
             command.Parameters.Add("@Prefix", SqlDbType.NVarChar, 512).Value = StreamIdPrefixSql.LikeParameter(prefix);
-        if (tagId is not null)
-            command.Parameters.Add("@TagId", SqlDbType.Int).Value = tagId.Value;
+        if (tag is not null)
+            command.Parameters.Add("@Tag", SqlDbType.NVarChar, 256).Value = tag;
         if (aggregateType is not null)
             command.Parameters.Add("@AggregateType", SqlDbType.NVarChar, 100).Value = aggregateType;
 

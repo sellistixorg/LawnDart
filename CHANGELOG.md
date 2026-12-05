@@ -37,6 +37,8 @@ changes to the public API.
 - Breaking: stream ids are case sensitive on SQL Server. `streams.stream_id` has a binary collation, so `acme:Order:1` and `acme:order:1` are two streams, and prefix filters match case. Earlier releases followed the database collation, which is case-insensitive by default. Existing data that relies on two spellings of one stream will not match.
 - Breaking: tenant ids are case sensitive on SQL Server. `tenants.tenant_id` has a binary collation, so `Acme` and `acme` are two tenants.
 - SQL Server event store indexes: added `ix_events_type` on (`event_type_id`, `global_position`) and, with `Tenancy.Shared`, `ix_events_tenant` on (`tenant_key`, `global_position`). Removed `IX_Events_Timestamp`, `IX_LastSequencePosition` and `IX_LastEventAt`. `GetStreamsUpdatedAfterAsync` reads the events table.
+- Breaking: the SQL Server event store keeps schema format 7 and changes the tag tables. `tags` stores each text once per tenant with a bigint `tag_id`. The same text in two tenants has two ids. `event_tags` and `stream_tags` store that id. `ix_event_tags_type` is on (`tag_id`, `event_type_id`, `global_position`). Initialize refuses a format 7 database with the earlier tag layout and asks you to recreate the database.
+- An across-tenant SQL Server tag read seeks each tenant's tag id on (`tag_id`, `global_position`).
 
 ### Added
 

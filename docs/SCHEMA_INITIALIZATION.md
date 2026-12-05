@@ -90,9 +90,11 @@ Package: `LawnDart.EventSourcing.SqlServer`.
 
 | Call | What it writes |
 |---|---|
-| `SqlServerEventStore.InitializeSchemaAsync` | Schema, events, streams, tags, and snapshot tables |
+| `SqlServerEventStore.InitializeSchemaAsync` | Schema, events, streams, tags, `ix_event_tags_type`, and snapshot tables |
 | `SqlServerOutboxWriter.InitializeSchemaAsync` | Outbox table |
 | `SqlServerSnapshotStore.InitializeSchemaAsync` | `event_snapshots` and `dcb_snapshots` |
+
+Schema format stays 7. `tags` stores each tag text once per tenant with a bigint `tag_id`. `event_tags` and `stream_tags` store that id. `ix_event_tags_type` is on (`tag_id`, `event_type_id`, `global_position`). A format 7 database whose tag tables still use an int `tag_id` and no `tenant_key` is refused. Drop and recreate.
 
 The event store call also creates the snapshot tables. The outbox writer is
 a separate call. Use a connection that can change the schema.
@@ -231,7 +233,7 @@ need `USAGE` on the schema.
 
 | Call | What it reads |
 |---|---|
-| `SqlServerEventStore.VerifySchemaAsync`, `VerifySqlServerEventStoreAsync` | The `schema_info` stamp, the tables, the sequences, `pk_events`, `ix_events_stream`, `ix_events_type`, `ix_events_tenant` (shared tenancy), `ix_streams_aggregate_type`, `ix_streams_stream_id`, and `ix_stream_tags_stream` |
+| `SqlServerEventStore.VerifySchemaAsync`, `VerifySqlServerEventStoreAsync` | The `schema_info` stamp, the tables, the sequences, `pk_events`, `ix_events_stream`, `ix_events_type`, `ix_events_tenant` (shared tenancy), `ix_streams_aggregate_type`, `ix_streams_stream_id`, `ix_stream_tags_stream`, and `ix_event_tags_type`. A format 7 database whose tag tables still use an int `tag_id` and no `tenant_key` does not match. |
 | `SqlServerOutboxWriter.VerifySchemaAsync` | Outbox stamp `LawnDart_OutboxSchemaFormat` and the outbox table |
 | `SqlServerSnapshotStore.VerifySchemaAsync` | `event_snapshots` and `dcb_snapshots` |
 | `SqlViewStore.VerifySchemaAsync`, `SqlCheckpointStore.VerifySchemaAsync`, `VerifySqlProjectionStoresAsync` | `ProjectionViews` and `ProjectionCheckpoints` |

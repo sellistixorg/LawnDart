@@ -424,7 +424,7 @@ internal static class Loader
         var types = await InsertSqlTypesAsync(connection, cancellationToken).ConfigureAwait(false);
         var generator = new EventGenerator(plan);
         var streamKeys = new Dictionary<string, long>(StringComparer.Ordinal);
-        var tagIds = new Dictionary<string, int>(StringComparer.Ordinal);
+        var tagIds = new Dictionary<(int TenantKey, string Tag), long>();
         var tenantKeys = new Dictionary<string, int>(StringComparer.Ordinal) { ["default"] = 0 };
         long nextStreamKey = 1;
         long loaded = 0;
@@ -465,28 +465,33 @@ internal static class Loader
         LoadBatch batch,
         Dictionary<string, int> types,
         Dictionary<string, long> streamKeys,
-        Dictionary<string, int> tagIds,
+        Dictionary<(int TenantKey, string Tag), long> tagIds,
         Dictionary<string, int> tenantKeys,
         long nextStreamKey,
         CancellationToken cancellationToken)
     {
-        var texts = new List<string>();
+        var pairs = new List<(int TenantKey, string Tag)>();
         foreach (var row in batch.Events)
         {
-            texts.AddRange(row.Tags);
+            var tenant = tenantKeys[row.Tenant];
+            foreach (var tag in row.Tags)
+                pairs.Add((tenant, tag));
             if (row.ClosesStream)
-                texts.AddRange(row.StreamTags);
+            {
+                foreach (var tag in row.StreamTags)
+                    pairs.Add((tenant, tag));
+            }
         }
 
-        await EnsureSqlTagIdsAsync(connection, texts, tagIds, cancellationToken).ConfigureAwait(false);
+        await EnsureSqlTagIdsAsync(connection, pairs, tagIds, cancellationToken).ConfigureAwait(false);
 
         var events = new List<object?[]>(batch.Events.Count);
         var tags = new List<object?[]>();
         var streams = new List<object?[]>();
         var streamTags = new List<object?[]>();
         var snaps = new List<object?[]>();
-        var seenEventTags = new HashSet<(long Position, int TagId)>();
-        var seenStreamTags = new HashSet<(int TagId, long StreamKey)>();
+        var seenEventTags = new HashSet<(long Position, long TagId)>();
+        var seenStreamTags = new HashSet<(long TagId, long StreamKey)>();
         foreach (var row in batch.Events)
         {
             long streamKey;
@@ -521,7 +526,7 @@ internal static class Loader
             {
                 if (string.IsNullOrEmpty(tag))
                     continue;
-                var tagId = tagIds[tag];
+                var tagId = tagIds[(tenantKeys[row.Tenant], tag)];
                 if (!seenEventTags.Add((row.Position, tagId)))
                     continue;
                 tags.Add([tagId, row.Position, types[row.EventType]]);
@@ -561,7 +566,7 @@ internal static class Loader
             {
                 if (string.IsNullOrEmpty(tag))
                     continue;
-                var tagId = tagIds[tag];
+                var tagId = tagIds[(tenantKeys[row.Tenant], tag)];
                 if (!seenStreamTags.Add((tagId, streamKey)))
                     continue;
                 streamTags.Add([tagId, streamKey]);
@@ -576,7 +581,7 @@ internal static class Loader
             events, cancellationToken).ConfigureAwait(false);
         await BulkAsync(connection, "dbo.event_tags",
             ["tag_id", "global_position", "event_type_id"],
-            [typeof(int), typeof(long), typeof(int)],
+            [typeof(long), typeof(long), typeof(int)],
             tags, cancellationToken).ConfigureAwait(false);
         await BulkAsync(connection, "dbo.streams",
             ["stream_key", "tenant_key", "stream_id", "aggregate_type", "aggregate_id", "current_version", "last_global_position", "created_at", "last_event_at", "event_count", "status"],
@@ -584,7 +589,7 @@ internal static class Loader
             streams, cancellationToken).ConfigureAwait(false);
         await BulkAsync(connection, "dbo.stream_tags",
             ["tag_id", "stream_key"],
-            [typeof(int), typeof(long)],
+            [typeof(long), typeof(long)],
             streamTags, cancellationToken).ConfigureAwait(false);
         await BulkAsync(connection, "dbo.event_snapshots",
             ["stream_key", "version", "global_position", "taken_at", "state_type", "state_data", "checksum"],
@@ -647,38 +652,47 @@ internal static class Loader
 
     private static async Task EnsureSqlTagIdsAsync(
         SqlConnection connection,
-        IEnumerable<string> tags,
-        Dictionary<string, int> tagIds,
+        IEnumerable<(int TenantKey, string Tag)> pairs,
+        Dictionary<(int TenantKey, string Tag), long> tagIds,
         CancellationToken cancellationToken)
     {
-        var missing = new List<string>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var tag in tags)
+        var missing = new List<(int TenantKey, string Tag)>();
+        var seen = new HashSet<(int TenantKey, string Tag)>();
+        foreach (var pair in pairs)
         {
-            if (string.IsNullOrEmpty(tag) || tagIds.ContainsKey(tag) || !seen.Add(tag))
+            if (string.IsNullOrEmpty(pair.Tag) || tagIds.ContainsKey(pair) || !seen.Add(pair))
                 continue;
-            missing.Add(tag);
+            missing.Add(pair);
         }
 
-        const int chunkSize = 400;
+        missing.Sort(static (left, right) =>
+        {
+            var text = string.CompareOrdinal(left.Tag, right.Tag);
+            return text != 0 ? text : left.TenantKey.CompareTo(right.TenantKey);
+        });
+
+        const int chunkSize = 200;
         for (var start = 0; start < missing.Count; start += chunkSize)
         {
             var count = Math.Min(chunkSize, missing.Count - start);
-            var sql = new StringBuilder("INSERT INTO dbo.tags (tag) OUTPUT INSERTED.tag_id, INSERTED.tag VALUES ");
+            var sql = new StringBuilder("INSERT INTO dbo.tags (tenant_key, tag) OUTPUT INSERTED.tenant_key, INSERTED.tag, INSERTED.tag_id VALUES ");
             await using var command = new SqlCommand { Connection = connection };
             for (var n = 0; n < count; n++)
             {
                 if (n > 0)
                     sql.Append(',');
-                var name = "@t" + n.ToString(CultureInfo.InvariantCulture);
-                sql.Append('(').Append(name).Append(')');
-                command.Parameters.Add(name, SqlDbType.NVarChar, 256).Value = missing[start + n];
+                var pair = missing[start + n];
+                var keyName = "@k" + n.ToString(CultureInfo.InvariantCulture);
+                var tagName = "@t" + n.ToString(CultureInfo.InvariantCulture);
+                sql.Append('(').Append(keyName).Append(", ").Append(tagName).Append(')');
+                command.Parameters.Add(keyName, SqlDbType.Int).Value = pair.TenantKey;
+                command.Parameters.Add(tagName, SqlDbType.NVarChar, 256).Value = pair.Tag;
             }
 
             command.CommandText = sql.ToString();
             await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-                tagIds[reader.GetString(1)] = reader.GetInt32(0);
+                tagIds[(reader.GetInt32(0), reader.GetString(1))] = reader.GetInt64(2);
         }
     }
 

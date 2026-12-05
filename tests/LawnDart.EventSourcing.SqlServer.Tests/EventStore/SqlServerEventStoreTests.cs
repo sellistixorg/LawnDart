@@ -455,6 +455,7 @@ public class SqlServerEventStoreTests : IAsyncLifetime
             "[lawndart].[events]",
             "[lawndart].[event_tags]",
             "[lawndart].[streams]",
+            "[lawndart].[tags]",
             Query.FromItems(QueryItem.ByType("no-such-family")),
             _ => null,
             _ => null,

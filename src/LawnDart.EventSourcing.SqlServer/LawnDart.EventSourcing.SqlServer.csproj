@@ -2,6 +2,7 @@
 
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
+    <DefineConstants>$(DefineConstants);LAWN_DART_SQLSERVER</DefineConstants>
     <PackageId>LawnDart.EventSourcing.SqlServer</PackageId>
     <Description>SQL Server persistence provider for LawnDart.EventSourcing.</Description>
     <IsPackable>true</IsPackable>
@@ -15,6 +16,7 @@
     <Compile Include="..\Shared\SqlIdentifier.cs" Link="Internal\SqlIdentifier.cs" />
     <Compile Include="..\Shared\SqlSchemaProbe.cs" Link="Internal\SqlSchemaProbe.cs" />
     <Compile Include="..\Shared\ContextSchemaClaims.cs" Link="Internal\ContextSchemaClaims.cs" />
+    <Compile Include="..\Shared\TagIdCache.cs" Link="Internal\TagIdCache.cs" />
   </ItemGroup>
 
   <ItemGroup>
