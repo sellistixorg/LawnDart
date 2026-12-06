@@ -146,7 +146,7 @@ dynamic consistency boundary event has `stream_key` 0 and no row in `streams`.
 `acme:Order:1` and `acme:order:1` are different streams, as on Postgres.
 A stream load is one statement. It finds the stream row, then reads the index
 `ix_events_stream` on (`stream_key`, `version`). That index is not unique and covers the
-event type, schema version, codec and recorded time.
+event type, schema version, codec, and `recorded_at` (the commit time the store writes when the event is committed). `EventMetadata.Timestamp` is a different value. The store leaves it as written.
 
 Tenants are rows in `tenants`. `tenant_key` is an `INT`. Key 0 is the reserved
 `default` tenant. `tenant_id` has a binary collation, so tenant ids are case sensitive.

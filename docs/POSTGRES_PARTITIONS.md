@@ -128,7 +128,7 @@ GRANT EXECUTE ON FUNCTION lawndart.append_to_stream TO app;
   boundary stream, which uses stream key 0 and has no streams row.
 - Event type reads use `(event_type_id, global_position)`.
 - With `Tenancy.Shared`, reads for one tenant use `(tenant_key, global_position)`.
-- A small block range index on `recorded_at` serves time limits.
+- A small block range index on `recorded_at` serves commit-time limits (`toCommitTimestamp`). The store writes `recorded_at` when the event is committed. Postgres cuts that instant to whole microseconds and reuses it for every retry of the same append. `EventMetadata.Timestamp` is a different value. The stores leave it as written.
 - The primary key on `event_tags` is `(tag_id, global_position)` and also
   carries the event type, so a tag and type read does not need to visit
   `events`. The tag id already names the tenant, so `event_tags` has no

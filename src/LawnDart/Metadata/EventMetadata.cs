@@ -6,12 +6,18 @@ namespace LawnDart.Metadata;
 /// <remarks>
 /// Three clocks. Keep them apart:
 /// <list type="bullet">
-/// <item><description><b>Business time</b>: <c>IEvent.Timestamp</c> and
-/// <see cref="Timestamp"/> are the same after enrich. Time-travel
-/// (<c>toTimestamp</c>) uses this value.</description></item>
-/// <item><description><b>Commit time</b>: first-class on the recorded
-/// event; <see cref="CommitTimestamp"/> is a session mirror. Used for lag,
-/// not domain queries.</description></item>
+/// <item><description><b>Event time</b>: <see cref="Timestamp"/> is the time
+/// stored in the metadata. Enrich copies <c>IEvent.Timestamp</c> onto it.
+/// The in-memory, SQL Server, and Postgres stores leave it as written.
+/// Time-travel (<c>toTimestamp</c>) uses this value. Put the business time
+/// on the event.</description></item>
+/// <item><description><b>Commit time</b>: the store assigns this when the
+/// event is committed. In memory it is <see cref="CommitTimestamp"/>
+/// (<see cref="DateTime.UtcNow"/>). SQL Server and Postgres write
+/// <c>recorded_at</c>, and a read copies that column to
+/// <see cref="CommitTimestamp"/>. Postgres cuts <c>recorded_at</c> to whole
+/// microseconds and reuses that instant for every retry of the same
+/// append.</description></item>
 /// <item><description><b>Trace</b>: <see cref="TraceId"/> / <see cref="SpanId"/>
 /// (W3C trace context hex). The Activity clock is not stored as a third <see cref="DateTime"/>.</description></item>
 /// </list>
@@ -86,18 +92,33 @@ public class EventMetadata
 
     // Timing
     /// <summary>
-    /// Business time: when the event occurred.
-    /// Copied from <c>IEvent.Timestamp</c> during enrich. Not overwritten with
-    /// <see cref="DateTime.UtcNow"/>. Time-travel filters use this value.
+    /// Time stored in the metadata.
     /// </summary>
+    /// <remarks>
+    /// Enrich copies <c>IEvent.Timestamp</c> here and does not replace it with
+    /// <see cref="DateTime.UtcNow"/>. A typed append with no metadata does the
+    /// same. The in-memory, SQL Server, and Postgres stores leave this value
+    /// as it was written. <c>toTimestamp</c> uses it.
+    /// The store assigns the commit time when the event is committed. In memory
+    /// that value is <see cref="CommitTimestamp"/>. SQL Server and Postgres write
+    /// it to <c>recorded_at</c>, and a read copies that column to
+    /// <see cref="CommitTimestamp"/>. Put the business time on the event.
+    /// </remarks>
     public DateTime Timestamp { get; set; } = DateTime.UtcNow;
 
     /// <summary>
-    /// When the event was committed (system/infrastructure time).
-    /// Compatibility mirror of <c>RecordedEvent.CommitTimestamp</c> written by
-    /// the typed session when it reads the record. The stored record is authority. Used for lag, not
-    /// domain queries. Stored metadata JSON is not required to contain this.
+    /// Commit time assigned by the store when the event is committed (UTC).
     /// </summary>
+    /// <remarks>
+    /// The in-memory store sets <c>RecordedEvent.CommitTimestamp</c> to
+    /// <see cref="DateTime.UtcNow"/> when it stores the record. SQL Server writes
+    /// <see cref="DateTime.UtcNow"/> to <c>recorded_at</c>. Postgres writes
+    /// <see cref="DateTime.UtcNow"/> cut to whole microseconds, and reuses that
+    /// instant for every retry of the same append. A read copies <c>recorded_at</c>
+    /// to <c>RecordedEvent.CommitTimestamp</c>. The typed session copies that
+    /// value here. The stored record is authority. Metadata JSON does not have
+    /// to contain this field. This value is not written to <see cref="Timestamp"/>.
+    /// </remarks>
     public DateTime? CommitTimestamp { get; set; }
 
     // Schema

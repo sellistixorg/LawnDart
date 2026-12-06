@@ -54,6 +54,15 @@ public sealed class RecordedEvent
     /// Store-assigned commit time (UTC). First-class. Not required to appear in
     /// <see cref="Metadata"/>.
     /// </summary>
+    /// <remarks>
+    /// The store assigns this when the event is committed. The in-memory store
+    /// sets it to <see cref="DateTime.UtcNow"/> when it stores the record.
+    /// SQL Server and Postgres store it in <c>recorded_at</c> and copy that
+    /// column here on read. Postgres cuts the instant to whole microseconds
+    /// and reuses it for every retry of the same append. The typed session
+    /// copies it to <c>EventMetadata.CommitTimestamp</c>. It does not copy it
+    /// to <c>EventMetadata.Timestamp</c>.
+    /// </remarks>
     public DateTime CommitTimestamp { get; }
 
     /// <param name="eventType">Event name.</param>

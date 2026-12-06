@@ -52,14 +52,16 @@ for the session; the log has `IEventLogSubscriptions`.
 
 **`IEventStore`**
 
-- `ReadStreamAsync(StreamId streamId, long fromVersion = 0, long? toVersion = null, DateTime? toTimestamp = null, CancellationToken cancellationToken = default)`. `toTimestamp` is envelope business time (`EventMetadata.Timestamp`), not `CommitTimestamp`.
-- `ReadStreamEnumerableAsync(StreamId streamId, long fromVersion = 0, long? toVersion = null, DateTime? toTimestamp = null, CancellationToken cancellationToken = default)`
-- `ReadByQueryAsync(Query query, long? fromSequencePosition = null, int? limit = null, long? toSequencePosition = null, DateTime? toTimestamp = null, CancellationToken cancellationToken = default)`
-- `ReadByQueryStreamAsync(Query query, long? fromSequencePosition = null, long? toSequencePosition = null, DateTime? toTimestamp = null, CancellationToken cancellationToken = default)`
+- `ReadStreamAsync(StreamId streamId, long fromVersion = 0, long? toVersion = null, DateTime? toTimestamp = null, CancellationToken cancellationToken = default)`. `toTimestamp` filters `EventMetadata.Timestamp`.
+- `ReadStreamEnumerableAsync(StreamId streamId, long fromVersion = 0, long? toVersion = null, DateTime? toTimestamp = null, CancellationToken cancellationToken = default)`. Same `toTimestamp` rule.
+- `ReadByQueryAsync(Query query, long? fromSequencePosition = null, int? limit = null, long? toSequencePosition = null, DateTime? toTimestamp = null, CancellationToken cancellationToken = default)`. Same `toTimestamp` rule.
+- `ReadByQueryStreamAsync(Query query, long? fromSequencePosition = null, long? toSequencePosition = null, DateTime? toTimestamp = null, CancellationToken cancellationToken = default)`. Same `toTimestamp` rule.
 - `AppendAsync(StreamId streamId, IEnumerable<TaggedEvent> events, long? expectedVersion = null, EventMetadata? metadata = null, CancellationToken cancellationToken = default)`. Each `TaggedEvent` is one event and its own tags.
 - `AppendAsync(IEnumerable<TaggedEvent> events, AppendCondition condition, EventMetadata? metadata = null, CancellationToken cancellationToken = default)`
 - `GetCurrentSequenceAsync(CancellationToken cancellationToken = default)`
-- `GetMaxSequencePositionAsync(Query query, long? fromSequencePosition = null, long? toSequencePosition = null, DateTime? toTimestamp = null, CancellationToken cancellationToken = default)`
+- `GetMaxSequencePositionAsync(Query query, long? fromSequencePosition = null, long? toSequencePosition = null, DateTime? toTimestamp = null, CancellationToken cancellationToken = default)`. Same `toTimestamp` rule.
+
+`toTimestamp` filters `EventMetadata.Timestamp`. The in-memory, SQL Server, and Postgres stores leave that value as written. Put the business time on the event. The store assigns the commit time when the event is committed. In memory that is `CommitTimestamp` (`DateTime.UtcNow`). SQL Server and Postgres write `recorded_at`. Postgres cuts that instant to whole microseconds and reuses it for every retry of the same append. A read copies `recorded_at` to `CommitTimestamp`.
 
 `TaggedEvent(IEvent Event, params IReadOnlyList<Tag> Tags)` is one event and the tags written on that event only. A repeated tag is kept once. For events with no tags, `EventStoreAppendExtensions` adds `AppendAsync(streamId, IEnumerable<IEvent> events, ...)` and `AppendAsync(IEnumerable<IEvent> events, condition, ...)`. They wrap each event in a `TaggedEvent` with no tags and call the interface.
 

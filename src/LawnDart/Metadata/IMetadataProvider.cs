@@ -18,6 +18,8 @@ public interface IMetadataProvider
 
     /// <summary>
     /// Enriches event metadata with command metadata, adding event-specific fields.
+    /// Sets <see cref="EventMetadata.Timestamp"/> from <see cref="IEvent.Timestamp"/>.
+    /// The stores leave that value as written and assign the commit time separately.
     /// </summary>
     /// <param name="baseMetadata">Base event metadata (may be empty).</param>
     /// <param name="commandMetadata">Command metadata to inherit from.</param>

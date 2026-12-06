@@ -17,14 +17,16 @@ namespace LawnDart.EventStore;
 /// <para>
 /// <see cref="Id"/> and <see cref="Timestamp"/> come from the caller or from
 /// metadata JSON when present. This type never mints <c>Guid.NewGuid()</c> or
-/// <c>DateTime.UtcNow</c>.
+/// <c>DateTime.UtcNow</c>. The commit time stays on
+/// <see cref="RecordedEvent.CommitTimestamp"/> (<c>recorded_at</c> on SQL Server
+/// and Postgres).
 /// </para>
 /// </remarks>
 public sealed class RawRecordedEvent : IRawEvent
 {
     /// <param name="recorded">Frame to wrap. Payload is snapshotted for <see cref="RawPayload"/>.</param>
     /// <param name="id">Optional event id. Default is <see cref="Guid.Empty"/> (not minted).</param>
-    /// <param name="timestamp">Optional business time. Default is <see cref="DateTime.MinValue"/> (not minted).</param>
+    /// <param name="timestamp">Time stored as metadata <c>Timestamp</c>. Default is <see cref="DateTime.MinValue"/> when the field is missing. The stores leave that value as written.</param>
     public RawRecordedEvent(RecordedEvent recorded, Guid id = default, DateTime timestamp = default)
     {
         Recorded = recorded ?? throw new ArgumentNullException(nameof(recorded));
