@@ -14,7 +14,7 @@ public interface IEventStore : IStreamRegistry
     /// <param name="streamId">The stream identifier.</param>
     /// <param name="fromVersion">Version to start reading from (inclusive). Default is 0.</param>
     /// <param name="toVersion">Optional. Stop reading at this version (inclusive). Null means no upper limit.</param>
-    /// <param name="toTimestamp">Optional. Include only events with <see cref="EventMetadata.Timestamp"/> &lt;= this value (inclusive). Null means no temporal limit.</param>
+    /// <param name="toTimestamp">Optional. Include only events with <see cref="EventMetadata.Timestamp"/> &lt;= this value (inclusive). The stores leave that value as written. It is not the commit time. Null means no temporal limit.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>List of sequenced events in version order.</returns>
     /// <exception cref="ArgumentException">
@@ -35,7 +35,7 @@ public interface IEventStore : IStreamRegistry
     /// <param name="streamId">The stream identifier.</param>
     /// <param name="fromVersion">Version to start reading from (inclusive). Default is 0.</param>
     /// <param name="toVersion">Optional. Stop at this version (inclusive). Null means no upper limit.</param>
-    /// <param name="toTimestamp">Optional. Include only events with <see cref="EventMetadata.Timestamp"/> &lt;= this value (inclusive). Null means no temporal limit.</param>
+    /// <param name="toTimestamp">Optional. Include only events with <see cref="EventMetadata.Timestamp"/> &lt;= this value (inclusive). The stores leave that value as written. It is not the commit time. Null means no temporal limit.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>Async sequence of sequenced events in version order.</returns>
     /// <exception cref="ArgumentException">
@@ -56,7 +56,7 @@ public interface IEventStore : IStreamRegistry
     /// <param name="fromSequencePosition">Sequence position to start from (inclusive). Null means from beginning.</param>
     /// <param name="limit">Maximum number of events to return. Null means no limit.</param>
     /// <param name="toSequencePosition">Optional. Include only events with SequencePosition &lt;= this value. Null means no upper limit.</param>
-    /// <param name="toTimestamp">Optional. Include only events with <see cref="EventMetadata.Timestamp"/> &lt;= this value. Null means no temporal limit.</param>
+    /// <param name="toTimestamp">Optional. Include only events with <see cref="EventMetadata.Timestamp"/> &lt;= this value. The stores leave that value as written. It is not the commit time. Null means no temporal limit.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>
     /// A <see cref="QueryResult"/> containing the matched events in sequence position order
@@ -81,7 +81,7 @@ public interface IEventStore : IStreamRegistry
     /// <param name="query">Query to filter events.</param>
     /// <param name="fromSequencePosition">Sequence position to start from (inclusive). Null means from beginning.</param>
     /// <param name="toSequencePosition">Optional upper bound on sequence position (inclusive). Null means no upper limit.</param>
-    /// <param name="toTimestamp">Optional. Include only events with <see cref="EventMetadata.Timestamp"/> &lt;= this value (inclusive). Null means no temporal limit.</param>
+    /// <param name="toTimestamp">Optional. Include only events with <see cref="EventMetadata.Timestamp"/> &lt;= this value (inclusive). The stores leave that value as written. It is not the commit time. Null means no temporal limit.</param>
     /// <param name="cancellationToken">Cancellation token. Checked before each yielded event.</param>
     /// <returns>Async sequence of matching events in sequence position order.</returns>
     IAsyncEnumerable<SequencedEvent> ReadByQueryStreamAsync(
@@ -170,7 +170,7 @@ public interface IEventStore : IStreamRegistry
     /// <param name="query">Query to filter events. <see cref="Query.All"/> is the store-wide max in the window.</param>
     /// <param name="fromSequencePosition">Inclusive lower bound. Null means from the beginning.</param>
     /// <param name="toSequencePosition">Inclusive upper bound. Null means no upper limit.</param>
-    /// <param name="toTimestamp">Inclusive timestamp upper bound. Null means no temporal limit.</param>
+    /// <param name="toTimestamp">Inclusive upper bound on <see cref="EventMetadata.Timestamp"/>. The stores leave that value as written. It is not the commit time. Null means no temporal limit.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The maximum matching sequence position, or 0 if no events match.</returns>
     Task<long> GetMaxSequencePositionAsync(

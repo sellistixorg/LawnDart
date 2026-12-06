@@ -104,7 +104,8 @@ public sealed class EventSession
     /// which is the message id), <see cref="EventMetadata.TenantId"/>,
     /// <see cref="EventMetadata.CorrelationId"/>, <see cref="EventMetadata.CausationId"/>,
     /// <see cref="EventMetadata.TraceId"/>, <see cref="EventMetadata.SpanId"/>,
-    /// <see cref="EventMetadata.Timestamp"/> (the source event's business time), and the
+    /// <see cref="EventMetadata.Timestamp"/> (the source event's own time, from
+    /// <see cref="IEvent.Timestamp"/>, not the store commit time), and the
     /// notice's <see cref="EventMetadata.SchemaName"/> and <see cref="EventMetadata.SchemaVersion"/>.
     /// <see cref="EventMetadata.Custom"/> holds only <see cref="SourceEventIdKey"/> and
     /// <see cref="SourceEventTypeKey"/>. User, network, account and authorization fields

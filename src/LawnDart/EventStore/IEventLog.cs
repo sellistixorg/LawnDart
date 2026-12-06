@@ -18,9 +18,11 @@ namespace LawnDart.EventStore;
 /// through a typed adapter unchanged.
 /// </para>
 /// <para>
-/// Optional <c>toCommitTimestamp</c> filters <see cref="RecordedEvent.CommitTimestamp"/>.
-/// It is not business time and must not parse metadata JSON. Session time-travel
-/// (<c>EventMetadata.Timestamp</c>) stays on <see cref="IEventStore"/>.
+/// Optional <c>toCommitTimestamp</c> filters <see cref="RecordedEvent.CommitTimestamp"/>,
+/// the time the store assigned when the event was committed. SQL Server and
+/// Postgres apply that filter to <c>recorded_at</c>. The in-memory store compares
+/// <see cref="RecordedEvent.CommitTimestamp"/>. Do not parse metadata JSON for it.
+/// Session time-travel (<c>EventMetadata.Timestamp</c>) stays on <see cref="IEventStore"/>.
 /// </para>
 /// </remarks>
 public interface IEventLog : IStreamRegistry

@@ -110,7 +110,7 @@ Command → State. Planned for a later release. No public type until a host exis
 
 **Envelope**  
 `EventMetadata` / `CommandMetadata` / `MessageContext` on the typed session.
-Source of truth for event id, business time, commit time, correlation,
+Source of truth for event id, the event time on `Timestamp`, commit time, correlation,
 causation, `TraceId`, `SpanId`, and tenant. `SchemaName` is the event name.
 The durable log does not carry `EventMetadata`; see **AppendEvent**.
 How-to: [Metadata](METADATA.md).
@@ -122,8 +122,8 @@ Immutable fact. `IEvent` with `Id` and `Timestamp` first, plus
 ### Event clocks
 
 Three times on the envelope. Keep them apart:
-- **Business time:** `IEvent.Timestamp` and `EventMetadata.Timestamp` (same after enrich). `IEventStore.toTimestamp` / time-travel uses this.
-- **Commit time:** first-class on `RecordedEvent.CommitTimestamp`; mirrored onto `EventMetadata.CommitTimestamp` by the session. Lag and ops, not domain queries. `IEventLog` may filter `toCommitTimestamp`.
+- **Event time:** `IEvent.Timestamp`, copied to `EventMetadata.Timestamp` by enrich. The in-memory, SQL Server, and Postgres stores leave that value as written. `IEventStore.toTimestamp` and time-travel use it. Put the business time on the event.
+- **Commit time:** the store assigns this when the event is committed. In memory, `RecordedEvent.CommitTimestamp` is `DateTime.UtcNow`. SQL Server and Postgres store it in `recorded_at`. Postgres cuts that instant to whole microseconds and reuses it for every retry of the same append. A read copies `recorded_at` to `RecordedEvent.CommitTimestamp`. The session copies it to `EventMetadata.CommitTimestamp`. `IEventLog` may filter `toCommitTimestamp`.
 - **Trace:** `TraceId` / `SpanId` (W3C hex). The Activity clock is not stored as a third `DateTime`.
 
 **Event log**  

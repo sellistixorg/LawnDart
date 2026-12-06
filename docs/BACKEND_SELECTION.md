@@ -58,6 +58,8 @@ store, the SQL Server store, and the Postgres store implement it.
 | `GetCurrentSequenceAsync(ct)` | Store-wide head |
 | `GetMaxSequencePositionAsync(query, fromSequencePosition = null, toSequencePosition = null, toTimestamp = null, ct)` | Filtered max sequence |
 
+`toTimestamp` filters `EventMetadata.Timestamp`. The in-memory, SQL Server, and Postgres stores leave that value as written. Put the business time on the event. The store assigns the commit time when the event is committed. In memory that is `CommitTimestamp`. SQL Server and Postgres write `recorded_at`, and a read copies that column to `CommitTimestamp`.
+
 **`IStreamRegistry`** (inherited)
 
 | Method | Role |
