@@ -62,12 +62,13 @@ public sealed class SqlServerLayoutChangeTests
             await ExecAsync(connection, StampSql(schema, partitioning: true, Small));
         }
 
-        var on = NewStore(schema, ranges: true, size: Small, compress: true);
+        var on = NewStore(schema, Tenancy.Shared, ranges: true, size: Small, compress: true);
         await on.InitializeSchemaAsync();
         await on.EnsurePartitionsAsync();
         var check = await on.VerifySchemaAsync();
         Assert.True(check.Matches, string.Join("; ", check.Missing));
         await AssertReadsAsync(on, before);
+        Assert.Contains("SPLIT", await ProcedureTextAsync(schema), StringComparison.Ordinal);
         await AssertAppendAsync(on, schema, before, Small, rangesOn: true);
         before = await SnapshotAsync(on);
 
@@ -79,12 +80,14 @@ public sealed class SqlServerLayoutChangeTests
             await ExecAsync(connection, "DROP PARTITION FUNCTION " + Quote(function));
         }
 
-        var off = NewStore(schema, ranges: false, size: Small, compress: true);
+        var off = NewStore(schema, Tenancy.Shared, ranges: false, size: Small, compress: true);
         await off.InitializeSchemaAsync();
         await off.EnsurePartitionsAsync();
         check = await off.VerifySchemaAsync();
         Assert.True(check.Matches, string.Join("; ", check.Missing));
         await AssertReadsAsync(off, before);
+        Assert.Contains("CAST(NULL AS bigint)", await ProcedureTextAsync(schema), StringComparison.Ordinal);
+        Assert.DoesNotContain("SPLIT", await ProcedureTextAsync(schema), StringComparison.Ordinal);
         await AssertAppendAsync(off, schema, before, Small, rangesOn: false);
         Assert.False(await IsPartitionedAsync(schema + ".events"));
         Assert.False(await IsPartitionedAsync(schema + ".event_tags"));
@@ -100,7 +103,7 @@ public sealed class SqlServerLayoutChangeTests
         await using (var connection = await ConnectAsync())
             await ExecAsync(connection, CompressionSql(schema, "NONE"));
 
-        var off = NewStore(schema, ranges: true, size: Small, compress: false);
+        var off = NewStore(schema, Tenancy.Shared, ranges: true, size: Small, compress: false);
         await off.InitializeSchemaAsync();
         await off.EnsurePartitionsAsync();
         var check = await off.VerifySchemaAsync();
@@ -111,7 +114,7 @@ public sealed class SqlServerLayoutChangeTests
         await using (var connection = await ConnectAsync())
             await ExecAsync(connection, CompressionSql(schema, "ROW"));
 
-        var on = NewStore(schema, ranges: true, size: Small, compress: true);
+        var on = NewStore(schema, Tenancy.Shared, ranges: true, size: Small, compress: true);
         await on.InitializeSchemaAsync();
         await on.EnsurePartitionsAsync();
         check = await on.VerifySchemaAsync();
@@ -121,12 +124,66 @@ public sealed class SqlServerLayoutChangeTests
         await AssertAppendAsync(on, schema, before, Small, rangesOn: true);
     }
 
+    [Fact]
+    public async Task Rebuild_SingleTenancy_OffToOn_OmitsTheTenantIndex()
+    {
+        var opened = await SeedAsync(Tenancy.Single, ranges: false, size: Small, compress: true);
+        var before = await SnapshotAsync(opened.Store);
+        var schema = opened.SchemaName;
+        var scheme = SqlServerEventStoreOptions.PartitionSchemeName(schema, "events");
+
+        await using (var connection = await ConnectAsync())
+        {
+            await ExecAsync(connection, CreateFunctionSql(schema, Small));
+            await ExecAsync(connection, MoveIndexesSql(schema, scheme, "ROW", ontoScheme: true, includeTenant: false));
+            await ExecAsync(connection, StampSql(schema, partitioning: true, Small));
+        }
+
+        var on = NewStore(schema, Tenancy.Single, ranges: true, size: Small, compress: true);
+        await on.InitializeSchemaAsync();
+        await on.EnsurePartitionsAsync();
+        var check = await on.VerifySchemaAsync();
+        Assert.True(check.Matches, string.Join("; ", check.Missing));
+        Assert.Equal(0, await IndexCountAsync(schema, "events", "ix_events_tenant"));
+        await AssertReadsAsync(on, before);
+        await AssertAppendAsync(on, schema, before, Small, rangesOn: true);
+    }
+
+    [Fact]
+    public async Task Rebuild_OffToOn_AtADifferentSize_KeepsReadsAndAppends()
+    {
+        var opened = await SeedAsync(Tenancy.Shared, ranges: false, size: Small, compress: true);
+        var before = await SnapshotAsync(opened.Store);
+        var schema = opened.SchemaName;
+        var scheme = SqlServerEventStoreOptions.PartitionSchemeName(schema, "events");
+
+        await using (var connection = await ConnectAsync())
+        {
+            await ExecAsync(connection, CreateFunctionSql(schema, Larger));
+            await ExecAsync(connection, MoveIndexesSql(schema, scheme, "ROW", ontoScheme: true));
+            await ExecAsync(connection, StampSql(schema, partitioning: true, Larger));
+        }
+
+        var on = NewStore(schema, Tenancy.Shared, ranges: true, size: Larger, compress: true);
+        await on.InitializeSchemaAsync();
+        await on.EnsurePartitionsAsync();
+        var check = await on.VerifySchemaAsync();
+        Assert.True(check.Matches, string.Join("; ", check.Missing));
+        Assert.Contains("DECLARE @size bigint = " + Larger.ToString(System.Globalization.CultureInfo.InvariantCulture) + ";", await ProcedureTextAsync(schema), StringComparison.Ordinal);
+        await AssertReadsAsync(on, before);
+        await AssertAppendAsync(on, schema, before, Larger, rangesOn: true);
+    }
+
     private async Task CopyAsync(Opened source, Opened target, bool rangesOn)
     {
         var old = Quote(source.SchemaName);
         var next = Quote(target.SchemaName);
         await using var connection = await ConnectAsync();
+        var sourceTypes = await TextRowsAsync(connection, $"SELECT [id], [token] FROM {old}.[event_types] ORDER BY [id]");
+        var prefilled = await TextRowsAsync(connection, $"SELECT [id], [token] FROM {next}.[event_types] ORDER BY [id]");
+        Assert.NotEqual(sourceTypes, prefilled);
         await ExecAsync(connection, IdentityCopySql(source.SchemaName, target.SchemaName));
+        Assert.Equal(sourceTypes, await TextRowsAsync(connection, $"SELECT [id], [token] FROM {next}.[event_types] ORDER BY [id]"));
         if (rangesOn)
             await target.Log.EnsurePartitionsAsync();
         var max = await ScalarAsync(connection, $"SELECT ISNULL(MAX([global_position]), 0) FROM {old}.[events]");
@@ -201,12 +258,14 @@ public sealed class SqlServerLayoutChangeTests
         await using var connection = await ConnectAsync();
         Assert.Equal(await RowsAsync(connection, source.SchemaName, "events"), await RowsAsync(connection, target.SchemaName, "events"));
         Assert.Equal(await RowsAsync(connection, source.SchemaName, "event_tags"), await RowsAsync(connection, target.SchemaName, "event_tags"));
+        Assert.Equal(await ContentAsync(connection, source.SchemaName), await ContentAsync(connection, target.SchemaName));
         Assert.Equal(await CountAsync(connection, source.SchemaName, "events"), await CountAsync(connection, target.SchemaName, "events"));
         Assert.Equal(await CountAsync(connection, source.SchemaName, "streams"), await CountAsync(connection, target.SchemaName, "streams"));
         var before = await SnapshotAsync(source.Store);
-        await AssertReadsAsync(target.Log, before);
-        await AssertSubscriptionAsync(source.Subscriptions, target.Subscriptions, before);
-        await AssertAppendAsync(target.Log, target.SchemaName, before, size, rangesOn);
+        var reader = NewStore(target.SchemaName, target.Tenancy, target.Ranges, target.Size, target.Compress);
+        await AssertReadsAsync(reader, before);
+        await AssertSubscriptionAsync(source.Subscriptions, reader, before);
+        await AssertAppendAsync(reader, target.SchemaName, before, size, rangesOn);
     }
 
     private async Task AssertReadsAsync(SqlServerEventStore store, Snapshot before)
@@ -223,6 +282,11 @@ public sealed class SqlServerLayoutChangeTests
         Assert.Equal(before.TypePositions, byType.Events.Select(row => row.SequencePosition).ToArray());
         var all = await store.ReadByQueryAsync(before.AllQuery);
         Assert.Equal(before.AllPositions, all.Events.Select(row => row.SequencePosition).ToArray());
+        if (before.TenantPositions.Length > 0)
+        {
+            var tenant = await store.ReadByQueryAsync(Query.All().ForTenant("acme"));
+            Assert.Equal(before.TenantPositions, tenant.Events.Select(row => row.SequencePosition).ToArray());
+        }
     }
 
     private static async Task AssertSubscriptionAsync(
@@ -254,14 +318,18 @@ public sealed class SqlServerLayoutChangeTests
 
         var range = (position - 1) / size;
         await using var connection = await ConnectAsync();
-        var boundaries = await BoundariesAsync(connection, store.PartitionFunctionName);
-        Assert.Contains((range * size) + 1, boundaries);
-        Assert.Contains(((range + 1) * size) + 1, boundaries);
+        var function = store.PartitionFunctionName;
+        await using var command = new SqlCommand(
+            "SELECT $PARTITION." + Quote(function) + "([global_position]) FROM " + Quote(schema) + ".[events] WHERE [global_position] = @position",
+            connection);
+        command.Parameters.AddWithValue("@position", position);
+        var partition = Convert.ToInt32(await command.ExecuteScalarAsync(), System.Globalization.CultureInfo.InvariantCulture);
+        Assert.Equal(range + 2, partition);
     }
 
     private async Task<Opened> SeedAsync(Tenancy tenancy, bool ranges, long size, bool compress)
     {
-        var opened = await OpenAsync(tenancy, ranges, size, compress);
+        var opened = await OpenAsync(tenancy, ranges, size, compress, sourceCatalog: true);
         var tagA = Tag.Parse("order:" + Guid.NewGuid().ToString("N"));
         var tagB = Tag.Parse("paid:" + Guid.NewGuid().ToString("N"));
         if (tenancy == Tenancy.Shared)
@@ -286,9 +354,9 @@ public sealed class SqlServerLayoutChangeTests
             await store.AppendAsync(stream, [new TaggedEvent(i % 2 == 0 ? ContractEvent.Tick() : new ContractAnotherEvent(Guid.NewGuid(), DateTime.UtcNow), [tag])]);
     }
 
-    private async Task<Opened> OpenAsync(Tenancy tenancy, bool ranges, long size, bool compress)
+    private async Task<Opened> OpenAsync(Tenancy tenancy, bool ranges, long size, bool compress, bool sourceCatalog = false)
     {
-        var options = ContractStores.Isolated(tenancy: tenancy, eventTypes: EventTypes);
+        var options = ContractStores.Isolated(tenancy: tenancy, eventTypes: sourceCatalog ? SourceTypes : TargetTypes);
         var opened = await ((SqlServerContractBackend)_fixture.Backend).OpenEventStoreAsync(options, configure =>
         {
             configure.PartitionSize = size;
@@ -298,16 +366,16 @@ public sealed class SqlServerLayoutChangeTests
             configure.RowCompressionOnEventTags = compress;
             configure.RowCompressionOnStreamTags = compress;
         });
-        return new Opened(opened.SchemaName, opened.Store, (SqlServerEventStore)opened.Log, opened.Subscriptions!);
+        return new Opened(opened.SchemaName, opened.Store, (SqlServerEventStore)opened.Log, opened.Subscriptions!, tenancy, ranges, size, compress);
     }
 
-    private SqlServerEventStore NewStore(string schema, bool ranges, long size, bool compress)
+    private SqlServerEventStore NewStore(string schema, Tenancy tenancy, bool ranges, long size, bool compress)
     {
         var options = new SqlServerEventStoreOptions
         {
             SchemaName = schema,
             ContextName = schema,
-            Tenancy = Tenancy.Shared,
+            Tenancy = tenancy,
             PartitionSize = size,
             AllowTinyPartitionsForTests = true,
             PositionPartitioning = ranges,
@@ -315,7 +383,7 @@ public sealed class SqlServerLayoutChangeTests
             RowCompressionOnEventTags = compress,
             RowCompressionOnStreamTags = compress
         };
-        return new SqlServerEventStore(_fixture.ConnectionString, session: Session(), options: options);
+        return new SqlServerEventStore(_fixture.ConnectionString, session: Session(TargetTypes), options: options);
     }
 
     private static async Task<Snapshot> SnapshotAsync(IEventStore store)
@@ -327,11 +395,13 @@ public sealed class SqlServerLayoutChangeTests
         var streams = all.Events.GroupBy(row => row.StreamId).Select(group => new StreamSnap(group.Key, group.Select(row => row.SequencePosition).ToArray())).ToArray();
         var byTag = await store.ReadByQueryAsync(Query.ForAllTenants(QueryItem.ByTags(tag)));
         var byType = await store.ReadByQueryAsync(Query.ForAllTenants(QueryItem.ByType(type)));
+        var tenantPositions = all.Events.Where(row => row.StreamId.TenantId == "acme").Select(row => row.SequencePosition).ToArray();
         return new Snapshot(
             streams,
             byTag.Events.Select(row => row.SequencePosition).ToArray(),
             byType.Events.Select(row => row.SequencePosition).ToArray(),
             positions,
+            tenantPositions,
             Query.ForAllTenants(QueryItem.ByTags(tag)),
             Query.ForAllTenants(QueryItem.ByType(type)),
             Query.ForAllTenants(),
@@ -364,14 +434,20 @@ public sealed class SqlServerLayoutChangeTests
             """;
     }
 
-    private static string MoveIndexesSql(string schema, string scheme, string compression, bool ontoScheme)
+    private static string MoveIndexesSql(string schema, string scheme, string compression, bool ontoScheme, bool includeTenant = true)
     {
         var events = Quote(schema) + ".[events]";
         var tags = Quote(schema) + ".[event_tags]";
         var on = ontoScheme
-            ? " ON " + Quote(scheme) + "([global_position])"
+            ? " ON " + Quote(scheme) + " ([global_position])"
             : " ON [PRIMARY]";
         var with = "WITH (DROP_EXISTING = ON, DATA_COMPRESSION = " + compression + ")";
+        var tenant = includeTenant
+            ? $"""
+            CREATE NONCLUSTERED INDEX [ix_events_tenant] ON {events} ([tenant_key], [global_position])
+                {with}{on};
+            """
+            : "";
         return $"""
             CREATE UNIQUE CLUSTERED INDEX [pk_events] ON {events} ([global_position])
                 {with}{on};
@@ -380,8 +456,7 @@ public sealed class SqlServerLayoutChangeTests
                 {with}{on};
             CREATE NONCLUSTERED INDEX [ix_events_type] ON {events} ([event_type_id], [global_position])
                 {with}{on};
-            CREATE NONCLUSTERED INDEX [ix_events_tenant] ON {events} ([tenant_key], [global_position])
-                {with}{on};
+            {tenant}
             CREATE UNIQUE CLUSTERED INDEX [pk_event_tags] ON {tags} ([tag_id], [global_position])
                 {with}{on};
             CREATE NONCLUSTERED INDEX [ix_event_tags_type] ON {tags} ([tag_id], [event_type_id], [global_position])
@@ -455,6 +530,60 @@ public sealed class SqlServerLayoutChangeTests
         return string.Join('\n', lines);
     }
 
+    private static Task<string> ContentAsync(SqlConnection connection, string schema)
+        => TextRowsAsync(connection, $"""
+            SELECT CONVERT(varchar(64), HASHBYTES('SHA2_256', CONVERT(varbinary(max), CONCAT(
+                CONVERT(varchar(30), [global_position]), N'|',
+                CONVERT(varchar(20), [tenant_key]), N'|',
+                CONVERT(varchar(20), [schema_version]), N'|',
+                CONVERT(varchar(10), [codec_id]), N'|',
+                CONVERT(varchar(40), [recorded_at], 127), N'|',
+                CONVERT(varchar(max), [payload], 2), N'|',
+                ISNULL([tags], N'')
+            ))), 2)
+            FROM {Quote(schema)}.[events]
+            ORDER BY [global_position]
+            """);
+
+    private static async Task<string> TextRowsAsync(SqlConnection connection, string sql)
+    {
+        await using var command = new SqlCommand(sql, connection);
+        await using var reader = await command.ExecuteReaderAsync();
+        var lines = new List<string>();
+        while (await reader.ReadAsync())
+        {
+            var parts = new string[reader.FieldCount];
+            for (var i = 0; i < reader.FieldCount; i++)
+                parts[i] = reader.IsDBNull(i) ? "" : reader.GetValue(i)?.ToString() ?? "";
+            lines.Add(string.Join('|', parts));
+        }
+
+        return string.Join('\n', lines);
+    }
+
+    private async Task<string> ProcedureTextAsync(string schema)
+    {
+        await using var connection = await ConnectAsync();
+        await using var command = new SqlCommand("SELECT OBJECT_DEFINITION(OBJECT_ID(@name))", connection);
+        command.Parameters.AddWithValue("@name", schema + ".ensure_event_partitions");
+        return (string)(await command.ExecuteScalarAsync() ?? "");
+    }
+
+    private async Task<int> IndexCountAsync(string schema, string table, string index)
+    {
+        await using var connection = await ConnectAsync();
+        await using var command = new SqlCommand(
+            """
+            SELECT COUNT(*)
+            FROM sys.indexes
+            WHERE object_id = OBJECT_ID(@table) AND name = @index
+            """,
+            connection);
+        command.Parameters.AddWithValue("@table", schema + "." + table);
+        command.Parameters.AddWithValue("@index", index);
+        return Convert.ToInt32(await command.ExecuteScalarAsync(), System.Globalization.CultureInfo.InvariantCulture);
+    }
+
     private async Task<bool> IsPartitionedAsync(string qualified)
     {
         await using var connection = await ConnectAsync();
@@ -492,32 +621,24 @@ public sealed class SqlServerLayoutChangeTests
         return values;
     }
 
-    private static async Task<List<long>> BoundariesAsync(SqlConnection connection, string function)
-    {
-        await using var command = new SqlCommand(
-            """
-            SELECT CONVERT(bigint, rv.value)
-            FROM sys.partition_range_values rv
-            INNER JOIN sys.partition_functions pf ON pf.function_id = rv.function_id
-            WHERE pf.name = @name
-            """,
-            connection);
-        command.Parameters.AddWithValue("@name", function);
-        var values = new List<long>();
-        await using var reader = await command.ExecuteReaderAsync();
-        while (await reader.ReadAsync())
-            values.Add(reader.GetInt64(0));
-        return values;
-    }
-
     private static string Quote(string name) => "[" + name.Replace("]", "]]", StringComparison.Ordinal) + "]";
 
-    private static readonly Type[] EventTypes = [typeof(ContractTestEvent), typeof(ContractAnotherEvent)];
+    private static readonly Type[] SourceTypes = [typeof(LayoutExtraEvent), typeof(ContractTestEvent), typeof(ContractAnotherEvent)];
 
-    private static EventSession Session()
-        => new(new JsonEventSerializer(), EventTypeCatalog.Materialize(EventTypes));
+    private static readonly Type[] TargetTypes = [typeof(ContractTestEvent), typeof(ContractAnotherEvent)];
 
-    private sealed record Opened(string SchemaName, IEventStore Store, SqlServerEventStore Log, IEventStoreSubscriptions Subscriptions);
+    private static EventSession Session(Type[] types)
+        => new(new JsonEventSerializer(), EventTypeCatalog.Materialize(types));
+
+    private sealed record Opened(
+        string SchemaName,
+        IEventStore Store,
+        SqlServerEventStore Log,
+        IEventStoreSubscriptions Subscriptions,
+        Tenancy Tenancy,
+        bool Ranges,
+        long Size,
+        bool Compress);
 
     private sealed record StreamSnap(StreamId Id, long[] Positions);
 
@@ -526,8 +647,12 @@ public sealed class SqlServerLayoutChangeTests
         long[] TagPositions,
         long[] TypePositions,
         long[] AllPositions,
+        long[] TenantPositions,
         Query TagQuery,
         Query TypeQuery,
         Query AllQuery,
         Tag FreshTag);
+
+    [EventTypeName("aaa.layout.extra")]
+    private sealed record LayoutExtraEvent(Guid Id, DateTime Timestamp) : IEvent;
 }

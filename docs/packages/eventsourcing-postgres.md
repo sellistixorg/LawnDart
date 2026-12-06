@@ -7,23 +7,6 @@ The session serializes on append and reads them back into objects.
 
 Postgres 15 or newer. Npgsql 10.
 
-## Changing the layout of an existing store
-
-`PositionPartitioning` and `PartitionSize` are fixed when the store is
-first set up. Changing them on the app does not change the database.
-Initialize and verify refuse the old layout and name the section in
-[Position ranges](../POSITION_RANGES.md#changing-the-layout-of-an-existing-store).
-
-A Postgres table cannot become partitioned, or stop being partitioned, in
-place. Every change uses Path A: copy the rows into a new schema or a new
-database and keep `global_position` and the ids. Use a new schema name. Do
-not rename the old schema. Stop writers and drain the outbox first.
-Checkpoints keep working when positions are kept. `RebuildAsync` is the
-fallback when they are not. Snapshots can be left empty.
-
-The statements are in
-[Changing the layout of an existing store](../POSITION_RANGES.md#changing-the-layout-of-an-existing-store).
-
 ## Registration
 
 ```csharp
@@ -75,6 +58,25 @@ directly, or at a session pooler, when the app connection goes through a
 transaction pooler. `MigrationConnectionString` creates and upgrades tables.
 Point that one at Postgres directly. Which string goes where, and what the
 pooler warning means, is in [Postgres hosting](../POSTGRES_HOSTING.md).
+
+## Changing the layout of an existing store
+
+`PositionPartitioning` and `PartitionSize` are fixed when the store is
+first set up. Changing them on the app does not change the database.
+Initialize and verify refuse the old layout and name
+`docs/POSITION_RANGES.md`.
+
+A Postgres table cannot become partitioned, or stop being partitioned, in
+place. Copy the rows into a new schema or a new database and keep
+`global_position` and the ids. Use a new schema name. Do not rename the
+old schema. The wake-up channel is named from the schema, so listeners on
+the old schema do not wake for the new one. Stop writers and drain the
+outbox first. Checkpoints keep working when positions are kept.
+`RebuildAsync` is the fallback when they are not. Snapshots can be left
+empty.
+
+The statements are in
+[Changing the layout of an existing store](../POSITION_RANGES.md#changing-the-layout-of-an-existing-store).
 
 ## Schema
 

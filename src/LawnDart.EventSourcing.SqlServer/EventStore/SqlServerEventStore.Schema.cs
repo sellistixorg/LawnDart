@@ -27,13 +27,16 @@ public partial class SqlServerEventStore
 
     /// <summary>
     /// Creates the event store tables, sequences, indexes and the format stamp if they don't exist.
+    /// A position range or row compression mismatch throws <see cref="InvalidOperationException"/>.
     /// </summary>
     /// <remarks>
     /// Run this from a deploy job or an admin tool, once per deploy.
     /// Normal app startup should not call it. Everything is created in one transaction,
     /// under a lock, so two nodes that run it together create the objects once.
-    /// A database that holds another format, or the same format with another table
-    /// layout, is refused with <see cref="IncompatibleEventStoreSchemaException"/> and is not changed.
+    /// A database that holds another format is refused with
+    /// <see cref="IncompatibleEventStoreSchemaException"/> and is not changed.
+    /// A position range or row compression mismatch throws <see cref="InvalidOperationException"/>
+    /// and is not changed.
     /// </remarks>
     public async Task InitializeSchemaAsync(CancellationToken cancellationToken = default)
     {

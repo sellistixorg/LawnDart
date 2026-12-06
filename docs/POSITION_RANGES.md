@@ -412,6 +412,7 @@ EXEC (@streamSql);
 `stream_key_sequence` hands out the next key. `DBCC CHECKIDENT` with
 `RESEED` and no new value sets the next identity to one past the highest id
 already in the table. `NORESEED` only reports the current value.
+`DBCC CHECKIDENT` needs `ALTER` permission on the table.
 
 `EXEC` of a sequence change needs the text in a variable. A cast written
 inside the `EXEC` parentheses is rejected.
@@ -488,6 +489,10 @@ case, and one past the highest copied key otherwise.
 
 An identity does not move when you insert explicit ids. Without `setval`
 the next tag or stream reuses an id.
+
+The wake-up channel is `ld_` plus the schema name. A new schema uses a new
+channel. Listeners on the old schema do not wake for appends on the new one.
+The copy does not move the channel.
 
 Call `EnsurePartitionsAsync` when the new store has ranges on. A row whose
 position has no range yet is refused. Then:
