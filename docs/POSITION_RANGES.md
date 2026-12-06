@@ -618,7 +618,7 @@ CREATE PARTITION SCHEME [ps_dbo_events_position]
 ```
 
 Rebuild the indexes with the same statements as ranges on to off, and end
-each one with `ON [ps_dbo_events_position]([global_position])` instead of
+each one with `ON [ps_dbo_events_position] ([global_position])` instead of
 `ON [PRIMARY]`. Move the clustered index first.
 
 ```sql
