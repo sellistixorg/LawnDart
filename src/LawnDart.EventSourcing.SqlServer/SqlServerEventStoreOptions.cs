@@ -163,7 +163,7 @@ public class SqlServerEventStoreOptions : EventSourcingOptions
     /// <see cref="LawnDart.EventStore.ISignalsNewEvents"/>. Saves from another process
     /// are still picked up on this timer. Default: 75 ms.
     /// </summary>
-    public TimeSpan SqlSubscriptionPollInterval { get; set; } = TimeSpan.FromMilliseconds(75);
+    public TimeSpan SubscriptionPollInterval { get; set; } = TimeSpan.FromMilliseconds(75);
 
     /// <summary>
     /// Maximum matching events to deliver per catch-up / poll page before looping again.

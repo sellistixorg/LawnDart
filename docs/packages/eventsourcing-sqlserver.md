@@ -70,7 +70,7 @@ Cancel and dispose still end it without an error.
 
 After a save in this process commits, the store signals the newest global
 position (`ISignalsNewEvents`). The subscription takes a ticket before it
-reads. It then waits on that ticket or `SqlSubscriptionPollInterval`,
+reads. It then waits on that ticket or `SubscriptionPollInterval`,
 whichever comes first, and reads again from its checkpoint. A save that
 commits after the ticket wakes it at once. The signal carries no events.
 When that position is still ahead of the gap-free head, the subscription

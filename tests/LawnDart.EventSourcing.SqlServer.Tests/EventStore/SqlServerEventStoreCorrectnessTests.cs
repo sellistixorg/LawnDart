@@ -134,7 +134,7 @@ public sealed class SqlServerEventStoreCorrectnessTests : IAsyncLifetime
             Tenancy = Tenancy.Single,
             SchemaName = schema,
             ContextName = schema,
-            SqlSubscriptionPollInterval = TimeSpan.FromMilliseconds(50)
+            SubscriptionPollInterval = TimeSpan.FromMilliseconds(50)
         };
         if (readHorizonGracePeriod is { } grace)
             options.ReadHorizonGracePeriod = grace;

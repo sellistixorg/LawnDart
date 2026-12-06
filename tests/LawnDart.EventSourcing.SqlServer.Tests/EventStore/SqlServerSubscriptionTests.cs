@@ -64,7 +64,7 @@ public class SqlServerSubscriptionTests : IAsyncLifetime
                 o.ConnectionString = _connectionString;
                 o.Tenancy = Tenancy.Single;
                 o.SchemaName = "di_default";
-                o.SqlSubscriptionPollInterval = TimeSpan.FromMilliseconds(50);
+                o.SubscriptionPollInterval = TimeSpan.FromMilliseconds(50);
             })
             .WithEventTypes(typeof(CatalogPlaceholderEvent));
 
@@ -92,7 +92,7 @@ public class SqlServerSubscriptionTests : IAsyncLifetime
                 Tenancy = Tenancy.Single,
                 SchemaName = schema,
                 ContextName = schema,
-                SqlSubscriptionPollInterval = TimeSpan.FromSeconds(30),
+                SubscriptionPollInterval = TimeSpan.FromSeconds(30),
                 ReadHorizonGracePeriod = TimeSpan.FromMinutes(5)
             },
             null,
@@ -166,7 +166,7 @@ public class SqlServerSubscriptionTests : IAsyncLifetime
                 Tenancy = Tenancy.Single,
                 SchemaName = schema,
                 ContextName = contextName,
-                SqlSubscriptionPollInterval = TimeSpan.FromMilliseconds(pollMs),
+                SubscriptionPollInterval = TimeSpan.FromMilliseconds(pollMs),
                 SubscriptionBatchSize = batchSize,
                 SubscriptionChannelCapacity = channelCapacity
             },
