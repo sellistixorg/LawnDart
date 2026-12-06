@@ -1,5 +1,6 @@
 using LawnDart;
 using LawnDart.EventSourcing.SqlServer;
+using LawnDart.EventSourcing.SqlServer.EventStore;
 
 namespace LawnDart.EventSourcing.SqlServer.Tests.EventStore;
 
@@ -63,5 +64,25 @@ public class SqlServerPositionRangeOptionTests
         Assert.Equal(
             "ps_billing_orders_position",
             SqlServerEventStoreOptions.PartitionSchemeName("billing", "orders"));
+    }
+
+    [Fact]
+    public void MissingRanges_AreReadFromTheBoundaries_AndTheRestAreCounted()
+    {
+        var gaps = new List<string>();
+        SqlServerEventStore.AddMissingRangeGaps(gaps, position: 55, size: 10, boundaries: [1L, 11L, 21L]);
+        Assert.Contains("position range 3 is missing", gaps);
+        Assert.Contains("position range 4 is missing", gaps);
+        Assert.Contains("position range 5 is missing", gaps);
+        Assert.Contains("position range 5 is the last range and it holds rows", gaps);
+        Assert.DoesNotContain(gaps, item => item.Contains("more position range", StringComparison.Ordinal));
+
+        gaps.Clear();
+        var far = 1 + (1000 * 10);
+        SqlServerEventStore.AddMissingRangeGaps(gaps, far, 10, [1L, 11L, 21L]);
+        var named = gaps.Count(item => item.EndsWith("is missing", StringComparison.Ordinal));
+        Assert.Equal(SqlServerEventStore.MaxReportedMissingRanges, named);
+        Assert.Contains("990 more position ranges are missing", gaps);
+        Assert.Contains("position range 1000 is the last range and it holds rows", gaps);
     }
 }

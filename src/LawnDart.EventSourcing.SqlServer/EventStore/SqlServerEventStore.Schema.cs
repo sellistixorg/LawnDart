@@ -636,19 +636,9 @@ public partial class SqlServerEventStore
         }
 
         await AddCompressionGapsAsync(connection, transaction, gaps, cancellationToken).ConfigureAwait(false);
-        if (wanted && !await PartitionCatalogVisibleAsync(connection, transaction, cancellationToken).ConfigureAwait(false))
-        {
-            gaps.Add(PartitionCatalogGrantMessage());
-            return gaps;
-        }
-
         await AddPartitionGapsAsync(connection, transaction, gaps, includeHeadRange, cancellationToken).ConfigureAwait(false);
         return gaps;
     }
-
-    private string PartitionCatalogGrantMessage()
-        => "grant VIEW DEFINITION on partition function " + PartitionFunctionName
-            + " and partition scheme " + PartitionSchemeName;
 
     private string PositionRangeMismatchMessage(EventStoreStamp stamp)
     {
@@ -727,36 +717,6 @@ public partial class SqlServerEventStore
         var expected = compressed ? 1 : 0;
         if (values.Any(value => value != expected))
             gaps.Add("row compression on " + label + " does not match (recreate the database)");
-    }
-
-    /// <summary>
-    /// True when this login can read partition functions.
-    /// A login that can use the database can read them. The check does not skip when that read fails.
-    /// </summary>
-    private async Task<bool> PartitionCatalogVisibleAsync(
-        SqlConnection connection,
-        SqlTransaction? transaction,
-        CancellationToken cancellationToken)
-    {
-        if (await IsCatalogOwnerAsync(connection, transaction, cancellationToken).ConfigureAwait(false))
-            return true;
-
-        const string sql = "SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.partition_functions) THEN 1 ELSE 0 END";
-        return await ScalarFlagAsync(connection, transaction, sql, cancellationToken).ConfigureAwait(false);
-    }
-
-    private async Task<bool> IsCatalogOwnerAsync(
-        SqlConnection connection,
-        SqlTransaction? transaction,
-        CancellationToken cancellationToken)
-    {
-        const string sql = """
-            SELECT CASE
-                WHEN IS_SRVROLEMEMBER(N'sysadmin') = 1 THEN 1
-                WHEN IS_MEMBER(N'db_owner') = 1 THEN 1
-                ELSE 0 END
-            """;
-        return await ScalarFlagAsync(connection, transaction, sql, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task AddPartitionGapsAsync(
@@ -883,23 +843,82 @@ public partial class SqlServerEventStore
         if (newest is not { } position)
             return;
 
-        var size = _options.PartitionSize;
-        var head = (Math.Max(position, 1) - 1) / size;
         var boundaries = await ReadBoundariesAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
-        for (long range = 0; range <= head; range++)
+        AddMissingRangeGaps(gaps, position, _options.PartitionSize, boundaries);
+    }
+
+    /// <summary>How many missing ranges <see cref="AddMissingRangeGaps"/> names before it counts the rest.</summary>
+    internal const int MaxReportedMissingRanges = 8;
+
+    /// <summary>
+    /// Reports ranges whose boundary is absent, from the boundaries that exist.
+    /// Names at most <see cref="MaxReportedMissingRanges"/> of them, then a count of the rest.
+    /// </summary>
+    internal static void AddMissingRangeGaps(List<string> gaps, long position, long size, IEnumerable<long> boundaries)
+    {
+        if (size < 1)
+            return;
+
+        var head = (Math.Max(position, 1) - 1) / size;
+        var present = new List<long>();
+        var nextBoundary = NextHeadBoundary(head, size);
+        var hasNext = false;
+        foreach (var boundary in boundaries)
         {
-            if (range > 0 && range > (long.MaxValue - 1) / size)
-                break;
-            var boundary = (range * size) + 1;
-            if (!boundaries.Contains(boundary))
-                gaps.Add("position range " + range.ToString(CultureInfo.InvariantCulture) + " is missing");
+            if (nextBoundary is { } expected && boundary == expected)
+                hasNext = true;
+            if (boundary < 1 || (boundary - 1) % size != 0)
+                continue;
+            var range = (boundary - 1) / size;
+            if (range >= 0 && range <= head)
+                present.Add(range);
         }
 
-        if (position < 1 || head > (long.MaxValue - 1) / size)
-            return;
-        var next = ((head + 1) * size) + 1;
-        if (!boundaries.Contains(next))
+        present.Sort();
+        long next = 0;
+        var reported = 0;
+        long hidden = 0;
+        foreach (var range in present)
+        {
+            if (range < next)
+                continue;
+            AddRangeGapSpan(gaps, next, range - 1, ref reported, ref hidden);
+            next = range + 1;
+        }
+
+        if (next <= head)
+            AddRangeGapSpan(gaps, next, head, ref reported, ref hidden);
+        if (hidden == 1)
+            gaps.Add("1 more position range is missing");
+        else if (hidden > 1)
+            gaps.Add(hidden.ToString(CultureInfo.InvariantCulture) + " more position ranges are missing");
+
+        if (position >= 1 && nextBoundary is { } required && !hasNext)
             gaps.Add("position range " + head.ToString(CultureInfo.InvariantCulture) + " is the last range and it holds rows");
+    }
+
+    private static long? NextHeadBoundary(long head, long size)
+    {
+        if (head < 0 || size < 1 || head > (long.MaxValue / size) - 1)
+            return null;
+        return ((head + 1) * size) + 1;
+    }
+
+    private static void AddRangeGapSpan(List<string> gaps, long from, long to, ref int reported, ref long hidden)
+    {
+        if (to < from)
+            return;
+        var count = to - from;
+        if (count < long.MaxValue)
+            count++;
+        var room = MaxReportedMissingRanges - reported;
+        if (room < 0)
+            room = 0;
+        var show = count < room ? (int)count : room;
+        for (var i = 0; i < show; i++)
+            gaps.Add("position range " + (from + i).ToString(CultureInfo.InvariantCulture) + " is missing");
+        reported += show;
+        hidden += count - show;
     }
 
     private async Task<HashSet<long>> ReadBoundariesAsync(

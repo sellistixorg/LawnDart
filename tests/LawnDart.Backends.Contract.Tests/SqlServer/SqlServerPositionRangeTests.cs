@@ -358,6 +358,57 @@ public sealed class SqlServerPositionRangeTests
     }
 
     [Fact]
+    public async Task Burst_BackgroundStops_VerifyFails_EnsurePartitionsRepairs()
+    {
+        var opened = await OpenAsync(Tenancy.Shared, Small);
+        var store = Store(opened);
+        var stream = StreamId.For("acme", "Order", Guid.NewGuid().ToString("N"));
+        var batch = Enumerable.Range(0, 55).Select(_ => new TaggedEvent(ContractEvent.Tick(), [])).ToArray();
+        await opened.Store.AppendAsync(stream, batch);
+        await store.WaitForRangesAheadAsync();
+
+        var before = await store.VerifySchemaAsync();
+        Assert.False(before.Matches);
+        Assert.Contains(before.Missing, item => item.Contains("is missing", StringComparison.Ordinal));
+
+        await store.EnsurePartitionsAsync();
+        var check = await store.VerifySchemaAsync();
+        Assert.True(check.Matches, string.Join("; ", check.Missing));
+        await using var connection = await ConnectAsync();
+        var boundaries = await BoundariesAsync(connection, store.PartitionFunctionName);
+        var head = (55 - 1) / Small;
+        for (var range = 0; range <= head; range++)
+            Assert.Contains((range * Small) + 1, boundaries);
+        Assert.Equal(55, (await opened.Store.ReadStreamAsync(stream)).Count);
+    }
+
+    [Fact]
+    public async Task EnsurePartitionsAsync_RepairsAMergedMiddleBoundary()
+    {
+        var opened = await OpenAsync(Tenancy.Shared, Small);
+        var store = Store(opened);
+        var stream = StreamId.For("acme", "Order", Guid.NewGuid().ToString("N"));
+        for (var i = 0; i < 25; i++)
+            await opened.Store.AppendAsync(stream, [ContractEvent.Tick()]);
+        await store.WaitForRangesAheadAsync();
+
+        var middle = (2 * Small) + 1;
+        await using (var admin = await ConnectAsync())
+            await ExecAsync(admin, $"ALTER PARTITION FUNCTION {Quote(store.PartitionFunctionName)}() MERGE RANGE ({middle})");
+
+        var holed = await store.VerifySchemaAsync();
+        Assert.False(holed.Matches);
+        Assert.Contains(holed.Missing, item => item.Contains("position range 2 is missing", StringComparison.Ordinal));
+
+        await store.EnsurePartitionsAsync();
+        var check = await store.VerifySchemaAsync();
+        Assert.True(check.Matches, string.Join("; ", check.Missing));
+        await using var connection = await ConnectAsync();
+        Assert.Contains(middle, await BoundariesAsync(connection, store.PartitionFunctionName));
+        Assert.Equal(25, (await opened.Store.ReadStreamAsync(stream)).Count);
+    }
+
+    [Fact]
     public async Task Verify_AppLoginChecksThePartitionCatalog()
     {
         var opened = await OpenAsync(Tenancy.Shared, Small);

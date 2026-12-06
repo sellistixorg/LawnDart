@@ -56,10 +56,13 @@ public partial class SqlServerEventStore
     /// <remarks>
     /// The store already does this on its own: <see cref="InitializeSchemaAsync"/> runs it, and
     /// appends start it in the background as the newest position nears the last range.
-    /// Those automatic splits touch only empty ranges.
+    /// Those automatic splits touch only empty ranges. They stop at the first boundary that
+    /// already has rows, and they do not split later empty boundaries past that one.
+    /// <see cref="InitializeSchemaAsync"/> does not report a hole and does not repair one.
     /// Call this method from an admin tool, or after a bulk load that set the position sequence.
-    /// If a range already holds rows, this call splits it anyway. That takes a schema lock and
-    /// moves those rows, so run it when the database is quiet.
+    /// This call creates every missing boundary from the first range through the target,
+    /// including a gap in the middle. If a range already holds rows, the split moves those
+    /// rows. That takes a schema lock, so run it when the database is quiet.
     /// Safe to run from many nodes at once. Uses the app connection. The procedure runs as its owner,
     /// so the login needs only <c>EXECUTE</c> on <c>ensure_event_partitions</c>.
     /// </remarks>
@@ -377,6 +380,8 @@ public partial class SqlServerEventStore
                 DECLARE @attempt int;
                 DECLARE @split bit;
                 DECLARE @filled bit;
+                DECLARE @repair bit = 0;
+                DECLARE @present bigint = 0;
                 DECLARE @splitSql nvarchar(400);
                 SELECT @maxBoundary = MAX(CAST(bounds.boundary_value AS bigint))
                 FROM (
@@ -388,7 +393,26 @@ public partial class SqlServerEventStore
                 SET @maxRange = CASE WHEN @maxBoundary IS NULL THEN -1 ELSE (@maxBoundary - 1) / @size END;
                 SET @limit = CASE WHEN @maxRange < 0 THEN 1 ELSE (@maxRange + 1) * @size + 1 END;
 
-                IF @maxRange < @target AND @maxBoundary IS NOT NULL
+                -- An explicit call repairs gaps below the highest boundary. A count of the
+                -- expected boundaries is enough to see that a gap exists, without walking
+                -- every range number when the sequence is far ahead and the ranges are whole.
+                IF @moveRows = 1 AND @maxBoundary IS NOT NULL AND @target < 9223372036854775807
+                BEGIN
+                    SELECT @present = COUNT_BIG(*)
+                    FROM (
+                        SELECT CAST(rv.value AS bigint) AS boundary_value
+                        FROM sys.partition_range_values AS rv
+                        INNER JOIN sys.partition_functions AS pf ON pf.function_id = rv.function_id
+                        WHERE pf.name = N'{function}'
+                    ) AS bounds
+                    WHERE bounds.boundary_value >= 1
+                      AND (bounds.boundary_value - 1) % @size = 0
+                      AND (bounds.boundary_value - 1) / @size BETWEEN 0 AND @target;
+                    IF @present < @target + 1
+                        SET @repair = 1;
+                END
+
+                IF @maxBoundary IS NOT NULL AND (@repair = 1 OR (@moveRows = 0 AND @maxRange < @target))
                 BEGIN
                     EXEC @lockResult = sp_getapplock
                         @Resource = N'{SqlIdentifier.Literal(resource)}',
@@ -411,7 +435,9 @@ public partial class SqlServerEventStore
                                 WHERE pf.name = N'{function}'
                             ) AS bounds;
                             SET @maxRange = CASE WHEN @maxBoundary IS NULL THEN -1 ELSE (@maxBoundary - 1) / @size END;
-                            SET @k = @maxRange + 1;
+                            -- Empty-only work starts after the highest boundary. An explicit call
+                            -- starts at the first range so a gap below that boundary is filled.
+                            SET @k = CASE WHEN @moveRows = 1 THEN 0 ELSE @maxRange + 1 END;
                             WHILE @k <= @target AND @errorNumber = 0
                             BEGIN
                                 IF @k > (9223372036854775807 - 1) / @size
@@ -420,6 +446,13 @@ public partial class SqlServerEventStore
                                 SET @attempt = 0;
                                 SET @split = 0;
                                 SET @filled = 0;
+                                IF EXISTS (
+                                    SELECT 1
+                                    FROM sys.partition_range_values AS rv
+                                    INNER JOIN sys.partition_functions AS pf ON pf.function_id = rv.function_id
+                                    WHERE pf.name = N'{function}'
+                                      AND CAST(rv.value AS bigint) = @boundary)
+                                    SET @split = 1;
                                 WHILE @split = 0 AND @attempt < {SplitAttempts.ToString(CultureInfo.InvariantCulture)} AND @errorNumber = 0
                                 BEGIN
                                     BEGIN TRY
@@ -453,11 +486,11 @@ public partial class SqlServerEventStore
                                         ELSE WAITFOR DELAY '00:00:00.200';
                                     END
                                 END
-                                IF @errorNumber <> 0
+                                IF @errorNumber <> 0 OR @filled = 1
                                     BREAK;
+                                IF @k > @maxRange
+                                    SET @maxRange = @k;
                                 SET @k = @k + 1;
-                                IF @filled = 0
-                                    SET @maxRange = @k - 1;
                             END
                             IF @errorNumber = 0
                                 SET @limit = (@maxRange + 1) * @size + 1;

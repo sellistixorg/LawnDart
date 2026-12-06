@@ -235,7 +235,7 @@ need `USAGE` on the schema.
 
 | Call | What it reads |
 |---|---|
-| `SqlServerEventStore.VerifySchemaAsync`, `VerifySqlServerEventStoreAsync` | The `schema_info` stamp, position range settings, the tables, the sequences, `pk_events`, `ix_events_stream`, `ix_events_type`, `ix_events_tenant` (shared tenancy), `ix_streams_aggregate_type`, `ix_streams_stream_id`, `ix_stream_tags_stream`, `ix_event_tags_type`, the partition function and scheme when ranges are on, aligned indexes, `ensure_event_partitions` and its marker, and row compression. It reports each missing range through the one that holds the newest position, and when those newest rows still sit in the last range. Those checks always run. A login that cannot read the partition catalog fails and the message names `VIEW DEFINITION` on the function and the scheme. A format 7 database with an earlier table layout does not match, including one created before position ranges, and `InitializeSchemaAsync` asks you to recreate the database. |
+| `SqlServerEventStore.VerifySchemaAsync`, `VerifySqlServerEventStoreAsync` | The `schema_info` stamp, position range settings, the tables, the sequences, `pk_events`, `ix_events_stream`, `ix_events_type`, `ix_events_tenant` (shared tenancy), `ix_streams_aggregate_type`, `ix_streams_stream_id`, `ix_stream_tags_stream`, `ix_event_tags_type`, the partition function and scheme when ranges are on, aligned indexes, `ensure_event_partitions` and its marker, and row compression. It reports missing ranges through the one that holds the newest position, and when those newest rows still sit in the last range. When many ranges are missing it names the first ones and how many more. A missing function or scheme is reported as itself. A format 7 database with an earlier table layout does not match, including one created before position ranges, and `InitializeSchemaAsync` asks you to recreate the database. |
 | `SqlServerOutboxWriter.VerifySchemaAsync` | Outbox stamp `LawnDart_OutboxSchemaFormat` and the outbox table |
 | `SqlServerSnapshotStore.VerifySchemaAsync` | `event_snapshots` and `dcb_snapshots` |
 | `SqlViewStore.VerifySchemaAsync`, `SqlCheckpointStore.VerifySchemaAsync`, `VerifySqlProjectionStoresAsync` | `ProjectionViews` and `ProjectionCheckpoints` |
@@ -244,10 +244,7 @@ need `USAGE` on the schema.
 A login that only reads needs a database user. Grant `VIEW DEFINITION` on
 the schema to that user. That grant shows the objects. The SQL Server event
 store also keeps its format stamp in a row of `schema_info`, so that user needs
-`SELECT` on that one table. The partition function and the partition scheme
-are readable by any login that can use the database, and the check always
-reads them. A login that cannot read that catalog fails and the message
-names `VIEW DEFINITION` on the function and the scheme. Without the schema grant, the check throws and
+`SELECT` on that one table. Without the schema grant, the check throws and
 says the login lacks permission to read the schema definition. When the
 schema is not there, the message says the schema does not exist, or the
 login cannot read its definition.

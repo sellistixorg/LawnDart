@@ -177,14 +177,16 @@ The store keeps two empty ranges above the newest position.
 `InitializeSchemaAsync` creates them on the setup connection
 (`MigrationConnectionString`, or `ConnectionString` when that is null).
 Appends add the next empty ranges in the background. The background check
-does not split a range that already holds rows. `EnsurePartitionsAsync` does
-the same on demand, and it also splits a range that already holds rows.
-That takes a schema lock and moves those rows, so run it when the database
-is quiet. The work runs in `ensure_event_partitions`, which runs as
+stops at the first boundary that already has rows, and it does not split
+later empty boundaries past that one. `InitializeSchemaAsync` does not
+report a hole and does not repair one. `EnsurePartitionsAsync` is the repair.
+It creates every missing boundary from the first range through the two empty
+ranges ahead, including a gap in the middle and a range that already holds
+rows. That takes a schema lock and moves those rows, so run it when the
+database is quiet. The work runs in `ensure_event_partitions`, which runs as
 its owner. The app login needs `EXECUTE` on that procedure. Setup grants
-`EXECUTE` to `PUBLIC`. Any login that can use the database can read the
-partition function and the partition scheme, and `VerifySchemaAsync` always
-checks them. When a background split fails, the store
+`EXECUTE` to `PUBLIC`. `VerifySchemaAsync` checks the function and the scheme.
+When a background split fails, the store
 logs one warning and waits 30 seconds. It also logs one warning when the
 newest position enters the last range.
 
@@ -196,11 +198,11 @@ A later open with a different compression choice is rejected.
 `VerifySchemaAsync` checks the stamp, the function, the scheme, that the
 indexes are aligned, the procedure marker
 `LawnDart:ensure_event_partitions:1`, and row compression. It also checks
-every range from the first through the one that holds the newest position.
+ranges from the first through the one that holds the newest position.
+When many ranges are missing it names the first ones and how many more.
 It does not pass while a range is missing, or while those newest rows still
-sit in the last range. A login that cannot read the partition catalog fails
-the check and the message names `VIEW DEFINITION` on the function and the
-scheme. These ranges are
+sit in the last range. A missing function or scheme is reported as itself.
+These ranges are
 only a storage layout. They are not the projection work split by partition
 hash. See [Position ranges](../POSITION_RANGES.md).
 

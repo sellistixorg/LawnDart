@@ -85,7 +85,7 @@ position:
 How a store handles a range that is not there yet is below, under Postgres
 and under SQL Server.
 
-### Postgres
+## Postgres
 
 With ranges on, the events and event tags table names must be 40 bytes or
 shorter, so the range names fit in a Postgres name.
@@ -238,27 +238,31 @@ outbox, the inbox, and projection tables are never split by position.
 `InitializeSchemaAsync` creates the first range and two empty ranges ahead,
 then the procedure `ensure_event_partitions` in the context schema. The
 procedure runs as its owner. The app login needs `EXECUTE` on it. Setup
-grants that to `PUBLIC`. Any login that can use the database can read the
-partition function and the partition scheme, and `VerifySchemaAsync` always
-checks them. It does not skip those checks. A login that cannot read the
-partition catalog fails the check, and the message names `VIEW DEFINITION`
-on the function and the scheme.
+grants that to `PUBLIC`. `VerifySchemaAsync` checks the partition function
+and the partition scheme. It does not skip those checks. A missing function
+or scheme is reported as itself.
 
 An exclusive application lock means many nodes split
 each boundary once. A call sets the scheme's next filegroup to `PRIMARY`.
-The background check after an append splits only empty ranges. Each split
-waits 200 milliseconds for its lock, then backs off and tries again. When
-that still fails, the store logs one warning and waits 30 seconds. It also
-logs one warning when the newest position enters the last range.
+The background check after an append splits only empty ranges. It stops at
+the first boundary that already has rows, and it does not split later empty
+boundaries past that one. Each split waits 200 milliseconds for its lock,
+then backs off and tries again. When that still fails, the store logs one
+warning and waits 30 seconds. It also logs one warning when the newest
+position enters the last range.
 
 A burst can write rows past the last boundary before those empty ranges
-exist. Those rows sit in the last range, and the background check will not
-split a range that already holds rows. `VerifySchemaAsync` then reports each
-missing range from the first through the one that holds the newest position,
-and it reports when that newest position still sits in the last range. It
-does not pass while a range is missing. `EnsurePartitionsAsync` splits a
-range that already holds rows. That takes a schema lock and moves those
-rows, so run it when the database is quiet.
+exist. Those rows sit in the last range. The background check stops there,
+so the ranges after that boundary stay missing. `VerifySchemaAsync` reports
+missing ranges from the first through the one that holds the newest position,
+and it reports when that newest position still sits in the last range. When
+many ranges are missing it names the first ones and how many more are missing.
+It does not pass while a range is missing. `InitializeSchemaAsync` does not
+report a hole and does not repair one. `EnsurePartitionsAsync` is the repair.
+It creates every missing boundary from the first range through the two empty
+ranges ahead, including a gap in the middle and a range that already holds
+rows. That takes a schema lock and moves those rows, so run it when the
+database is quiet.
 
 The procedure carries the extended property `LawnDart:ensure_event_partitions:1`.
 `VerifySchemaAsync` reads that property, the stamp, the function, the scheme,
