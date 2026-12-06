@@ -167,7 +167,7 @@ public class SqlServerSubscriptionTests : IAsyncLifetime
                 SchemaName = schema,
                 ContextName = contextName,
                 SqlSubscriptionPollInterval = TimeSpan.FromMilliseconds(pollMs),
-                SqlSubscriptionBatchSize = batchSize,
+                SubscriptionBatchSize = batchSize,
                 SubscriptionChannelCapacity = channelCapacity
             },
             null,

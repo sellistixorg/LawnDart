@@ -1089,8 +1089,8 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
 
         if (_options.SubscriptionChannelCapacity < 1)
             throw new InvalidOperationException("SubscriptionChannelCapacity must be at least 1.");
-        if (_options.SqlSubscriptionBatchSize < 1)
-            throw new InvalidOperationException("SqlSubscriptionBatchSize must be at least 1.");
+        if (_options.SubscriptionBatchSize < 1)
+            throw new InvalidOperationException("SubscriptionBatchSize must be at least 1.");
         if (_options.SqlSubscriptionPollInterval < TimeSpan.Zero)
             throw new InvalidOperationException("SqlSubscriptionPollInterval cannot be negative.");
 
@@ -1117,7 +1117,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
     {
         var ct = handle.CancellationToken;
         long lastDelivered = handle.FromSequence - 1;
-        var batchSize = _options.SqlSubscriptionBatchSize;
+        var batchSize = _options.SubscriptionBatchSize;
         var readQuery = ResolveSubscriptionQuery(handle.Filter);
         var matchFilter = _options.Tenancy == Tenancy.Single
             && handle.Filter.Kind == EventSubscriptionScope.Query

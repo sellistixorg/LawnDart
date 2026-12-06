@@ -88,7 +88,7 @@ public class SqlServerMultiContextSchemaTests : IAsyncLifetime
             Tenancy            = Tenancy.Single,
             SchemaName         = schema,
             ContextName        = "billing",
-            EventStoreTableName = tableName
+            EventsTableName = tableName
         };
         var store = CreateStore(tableName, options);
         await store.InitializeSchemaAsync();

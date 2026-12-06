@@ -68,7 +68,7 @@ public sealed class SqlServerContractBackend : IFullContractBackend
             EnableOutbox = options.EnableOutbox,
             OutboxTableName = "Outbox",
             SqlSubscriptionPollInterval = options.SubscriptionPollInterval ?? TimeSpan.FromMilliseconds(50),
-            SqlSubscriptionBatchSize = options.SubscriptionBatchSize ?? 500,
+            SubscriptionBatchSize = options.SubscriptionBatchSize ?? 500,
             SubscriptionChannelCapacity = options.SubscriptionChannelCapacity ?? 10_000
         };
         if (options.ReadHorizonGracePeriod is { } grace)

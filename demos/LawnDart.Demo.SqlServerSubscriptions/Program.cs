@@ -55,7 +55,7 @@ internal static class Program
                 o.Tenancy = Tenancy.Single;
                 o.SchemaName = "subdemo";
                 o.SqlSubscriptionPollInterval = TimeSpan.FromMilliseconds(75);
-                o.SqlSubscriptionBatchSize = 100;
+                o.SubscriptionBatchSize = 100;
             })
             .WithEventTypes<DemoEvent>();
 

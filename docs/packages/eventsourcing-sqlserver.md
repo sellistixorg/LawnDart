@@ -62,7 +62,7 @@ and no `OPENJSON` fallback on the `tags` column.
 Metadata is UTF-8 JSON in a `VARBINARY(MAX)` column, and snapshot state is
 `VARBINARY(MAX)` too. Postgres keeps `jsonb` for both.
 
-A subscription read asks for one page (`SqlSubscriptionBatchSize`) up to
+A subscription read asks for one page (`SubscriptionBatchSize`) up to
 the gap-free head. The scan cursor then moves to the highest position
 examined, including positions that did not match the filter. A failed
 read completes the subscription with `EventSubscriptionFailedException`.

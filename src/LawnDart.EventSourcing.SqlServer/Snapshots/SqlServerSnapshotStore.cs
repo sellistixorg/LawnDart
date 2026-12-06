@@ -65,16 +65,16 @@ public sealed class SqlServerSnapshotStore : ISnapshotStore, IDcbSnapshotStore, 
         _connectionString = options.ConnectionString;
         _schemaName = string.IsNullOrWhiteSpace(options.SchemaName) ? "lawndart" : options.SchemaName;
         var eventsTable = eventsTableName
-            ?? (string.IsNullOrWhiteSpace(options.EventStoreTableName) ? "events" : options.EventStoreTableName);
+            ?? (string.IsNullOrWhiteSpace(options.EventsTableName) ? "events" : options.EventsTableName);
         _dcbTableName = SqlServerSnapshotSchema.ResolveTableName(
             options.DcbSnapshotsTableName, SqlServerSnapshotSchema.DefaultDcbTable, eventsTable);
         _eventTableName = SqlServerSnapshotSchema.ResolveTableName(
             options.EventSnapshotsTableName, SqlServerSnapshotSchema.DefaultEventTable, eventsTable);
         _qDcb = SqlServerSnapshotSchema.Qualify(_schemaName, _dcbTableName);
         _qEvent = SqlServerSnapshotSchema.Qualify(_schemaName, _eventTableName);
-        var registry = string.IsNullOrWhiteSpace(options.StreamRegistryTableName)
+        var registry = string.IsNullOrWhiteSpace(options.StreamsTableName)
             ? "streams"
-            : options.StreamRegistryTableName;
+            : options.StreamsTableName;
         _qRegistry = SqlServerSnapshotSchema.Qualify(_schemaName, registry);
         _qStreamKeySequence = SqlIdentifier.Qualify(_schemaName, "stream_key_sequence");
         _qTenants = SqlIdentifier.Qualify(_schemaName, "tenants");
