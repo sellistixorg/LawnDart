@@ -83,7 +83,6 @@ public partial class SqlServerEventStore
         await SqlServerSnapshotSchema.EnsureCreatedAsync(
             connection, _schemaName, dcbSnapTable, eventSnapTable, cancellationToken).ConfigureAwait(false);
         await WarmEventTypesAsync(connection, cancellationToken).ConfigureAwait(false);
-        await WarmTagIdsAsync(connection, cancellationToken).ConfigureAwait(false);
 
         _logger?.LogInformation("Initialized event store schema for table {TableName}", _tableName);
     }
@@ -185,10 +184,12 @@ public partial class SqlServerEventStore
 
         yield return IfNoTable(_qTagRegistry, $"""
             CREATE TABLE {_qTagRegistry} (
-                [tag_id] INT IDENTITY(1, 1) NOT NULL,
+                [tag_id] BIGINT IDENTITY(1, 1) NOT NULL,
+                [tenant_key] INT NOT NULL,
                 [tag] NVARCHAR(256) COLLATE {TagCollation} NOT NULL,
                 CONSTRAINT {Constraint("pk_", _tagRegistryTableName)} PRIMARY KEY CLUSTERED ([tag_id]),
-                CONSTRAINT {Constraint("ux_", _tagRegistryTableName + "_tag")} UNIQUE ([tag])
+                CONSTRAINT {Constraint("ux_", _tagRegistryTableName + "_tag")} UNIQUE ([tag], [tenant_key]),
+                CONSTRAINT {Constraint("ck_", _tagRegistryTableName + "_tag")} CHECK ([tag] <> N'')
             );
             """);
 
@@ -233,11 +234,16 @@ public partial class SqlServerEventStore
 
         yield return IfNoTable(_qTags, $"""
             CREATE TABLE {_qTags} (
-                [tag_id] INT NOT NULL,
+                [tag_id] BIGINT NOT NULL,
                 [global_position] BIGINT NOT NULL,
                 [event_type_id] INT NOT NULL,
                 CONSTRAINT {Constraint("pk_", _tagsTableName)} PRIMARY KEY CLUSTERED ([tag_id], [global_position])
             );
+            """);
+
+        yield return IfNoIndex(_qTags, EventTagsTypeIndexName, $"""
+            CREATE NONCLUSTERED INDEX [{EventTagsTypeIndexName}]
+                ON {_qTags} ([tag_id], [event_type_id], [global_position]);
             """);
 
         yield return IfNoTable(_qRegistry, $"""
@@ -270,7 +276,7 @@ public partial class SqlServerEventStore
 
         yield return IfNoTable(_qStreamTags, $"""
             CREATE TABLE {_qStreamTags} (
-                [tag_id] INT NOT NULL,
+                [tag_id] BIGINT NOT NULL,
                 [stream_key] BIGINT NOT NULL,
                 CONSTRAINT {Constraint("pk_", _streamTagsTableName)} PRIMARY KEY CLUSTERED ([tag_id], [stream_key])
             );
@@ -417,8 +423,8 @@ public partial class SqlServerEventStore
 
     /// <summary>
     /// True when every table of this format exists and none of the earlier layouts remain:
-    /// no <c>streams.tags</c> column, no stream tag trigger, byte metadata, an integer tag id,
-    /// and the new column names on the events table.
+    /// no <c>streams.tags</c> column, no stream tag trigger, byte metadata, a bigint tag id
+    /// on the tag tables, a tenant key on <c>tags</c>, and the new column names on the events table.
     /// </summary>
     private async Task<bool> HasCurrentLayoutAsync(
         SqlConnection connection,
@@ -449,10 +455,19 @@ public partial class SqlServerEventStore
                     SELECT 1 FROM sys.columns c
                     WHERE c.object_id = OBJECT_ID(N'{SqlIdentifier.Literal(_qTable)}') AND c.name = N'metadata'
                       AND c.system_type_id = 165)
+                AND COL_LENGTH(N'{SqlIdentifier.Literal(_qTagRegistry)}', N'tenant_key') IS NOT NULL
                 AND EXISTS (
                     SELECT 1 FROM sys.columns c
                     WHERE c.object_id = OBJECT_ID(N'{SqlIdentifier.Literal(_qTagRegistry)}') AND c.name = N'tag_id'
-                      AND c.system_type_id = 56)
+                      AND c.system_type_id = 127)
+                AND EXISTS (
+                    SELECT 1 FROM sys.columns c
+                    WHERE c.object_id = OBJECT_ID(N'{SqlIdentifier.Literal(_qTags)}') AND c.name = N'tag_id'
+                      AND c.system_type_id = 127)
+                AND EXISTS (
+                    SELECT 1 FROM sys.columns c
+                    WHERE c.object_id = OBJECT_ID(N'{SqlIdentifier.Literal(_qStreamTags)}') AND c.name = N'tag_id'
+                      AND c.system_type_id = 127)
             THEN 1 ELSE 0 END
             """;
         var command = transaction is null ? new SqlCommand(sql, connection) : new SqlCommand(sql, connection, transaction);
@@ -548,6 +563,7 @@ public partial class SqlServerEventStore
         await SqlSchemaProbe.AddMissingIndexAsync(connection, _schemaName, _registryTableName, StreamsAggregateTypeIndexName, missing, cancellationToken).ConfigureAwait(false);
         await SqlSchemaProbe.AddMissingIndexAsync(connection, _schemaName, _registryTableName, StreamsStreamIdIndexName, missing, cancellationToken).ConfigureAwait(false);
         await SqlSchemaProbe.AddMissingIndexAsync(connection, _schemaName, _streamTagsTableName, StreamTagsByStreamIndexName, missing, cancellationToken).ConfigureAwait(false);
+        await SqlSchemaProbe.AddMissingIndexAsync(connection, _schemaName, _tagsTableName, EventTagsTypeIndexName, missing, cancellationToken).ConfigureAwait(false);
 
         var dcb = SqlServerSnapshotSchema.ResolveTableName(
             _options.DcbSnapshotsTableName, SqlServerSnapshotSchema.DefaultDcbTable, _tableName);

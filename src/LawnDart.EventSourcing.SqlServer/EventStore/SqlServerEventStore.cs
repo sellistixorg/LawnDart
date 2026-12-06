@@ -1,7 +1,6 @@
 using System.Collections.Concurrent;
 using System.Data;
 using System.Runtime.CompilerServices;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading.Channels;
@@ -33,8 +32,10 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
     internal const string LegacySchemaFormatPropertyName = "LawnDart_SchemaFormat";
 
     /// <summary>
-    /// Format 7: lower case names, whole-number tenant and stream keys, tags kept as text on the
-    /// event row, and metadata and snapshot state kept as bytes. An older stamp is not opened.
+    /// Format 7: lower case names, whole-number tenant and stream keys, one bigint tag id
+    /// per tag text and tenant, tags kept as text on the event row, and metadata and snapshot
+    /// state kept as bytes. An older stamp is not opened. A format 7 database whose tag
+    /// tables still use an int tag id is not opened.
     /// </summary>
     internal const string CurrentSchemaFormat = "7";
 
@@ -59,6 +60,9 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
 
     internal const string StreamTagsByStreamIndexName = "ix_stream_tags_stream";
 
+    /// <summary>Tag and event type reads seek this index. The key is tag, type, then position.</summary>
+    internal const string EventTagsTypeIndexName = "ix_event_tags_type";
+
     internal string EventTypesTableName => _typesTableName;
 
     private readonly EventSession _session;
@@ -73,6 +77,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
     private readonly EventTypeIdCache _eventTypes = new();
     private readonly TenantKeyCache _tenantKeys = new();
     private readonly TagIdCache _tagIds = new();
+    private readonly ConcurrentDictionary<string, int> _tagFirstIdCounts = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _typeCacheRefresh = new(1, 1);
     private readonly SqlServerEventStoreOptions _options;
     private readonly ILogger<SqlServerEventStore>? _logger;
@@ -137,6 +142,12 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
     internal string QualifiedTagRegistryTable => _qTagRegistry;
 
     internal string TagRegistryTableName => _tagRegistryTableName;
+
+    /// <summary>Tag ids this process has read from committed rows. A miss is not stored.</summary>
+    internal TagIdCache TagIds => _tagIds;
+
+    /// <summary>Tenant keys this process has read from committed rows.</summary>
+    internal TenantKeyCache TenantKeys => _tenantKeys;
 
     internal string QualifiedTypesTable => _qTypes;
 
@@ -568,16 +579,6 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
         return ex.Number is 1205 or -2 or -1 or 20 or AppendLockNotGrantedError;
     }
 
-    private async Task WarmTagIdsAsync(SqlConnection connection, CancellationToken cancellationToken)
-    {
-        var command = new SqlCommand($"SELECT tag_id, tag FROM {_qTagRegistry}", connection);
-        await using var commandDisposal = command.ConfigureAwait(false);
-        var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        await using var readerDisposal = reader.ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            _tagIds.Add(reader.GetInt32(0), reader.GetString(1));
-    }
-
     private async Task WarmEventTypesAsync(SqlConnection connection, CancellationToken cancellationToken)
     {
         var tokens = CatalogFamilyTokens().Distinct(StringComparer.Ordinal).ToList();
@@ -821,7 +822,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
 
         return await QueryStreamsAsync(
             $"s.status = N'Active' AND EXISTS (SELECT 1 FROM {_qStreamTags} AS st INNER JOIN {_qTagRegistry} AS tg ON tg.tag_id = st.tag_id " +
-            "WHERE st.stream_key = s.stream_key AND tg.tag = @Tag)",
+            $"WHERE st.stream_key = s.stream_key AND tg.tenant_key = s.tenant_key AND tg.tag = @Tag COLLATE {TagCollation})",
             "s.stream_id",
             command => command.Parameters.Add(new SqlParameter("@Tag", SqlDbType.NVarChar, 256) { Value = tag.ToString() }),
             null,
@@ -1440,7 +1441,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
                 eventIds,
                 outcome.Result,
                 cancellationToken).ConfigureAwait(false);
-            RememberTags(outcome.LearnedTags);
+            RememberTags(outcome.TenantKey, outcome.LearnedTags);
             _tenantKeys.Add(outcome.TenantKey, outcome.TenantText);
             return result;
         }
@@ -1559,7 +1560,6 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
         }
 
         var resolution = await EnsureQueryTypesResolvedAsync(query, cancellationToken).ConfigureAwait(false);
-        await EnsureTagIdsAsync(query, cancellationToken).ConfigureAwait(false);
         var to = CapUnresolvedRead(toSequencePosition, resolution);
 
         var connection = new SqlConnection(_connectionString);
@@ -1569,13 +1569,17 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
             connection, LateWatch.Read(fromSequencePosition), to, cancellationToken)
             .ConfigureAwait(false);
 
+        query = await PreferShorterTwoTagDriverAsync(connection, query, tenantKey, limit, cancellationToken)
+            .ConfigureAwait(false);
+
         var built = DcbQuerySql.Build(
             _qTable,
             _qTags,
             _qRegistry,
+            _qTagRegistry,
             query,
             _eventTypes.FindId,
-            _tagIds.FindId,
+            tag => tenantKey is int key ? _tagIds.FindId(key, tag) : null,
             fromSequencePosition,
             window.ToSequencePosition,
             toCommitTimestamp,
@@ -1599,6 +1603,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
                 rows.Add(ReadEventRow(reader));
         }
 
+        RememberResolvedTags(built);
         return new QueryRead(await MaterializeAsync(rows, cancellationToken).ConfigureAwait(false), resolution.Resolved);
     }
 
@@ -1649,80 +1654,103 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
 
     private readonly record struct TypeResolution(bool Resolved, long? HeadBeforeReload);
 
-    private void RememberTags(IReadOnlyList<(string Tag, int Id)> learned)
-    {
-        foreach (var (tag, id) in learned)
-            _tagIds.Add(id, tag);
-    }
-
-    private async Task EnsureTagIdsAsync(Query query, CancellationToken cancellationToken)
-    {
-        var missing = MissingTags(query);
-        if (missing.Count == 0)
-            return;
-
-        var connection = new SqlConnection(_connectionString);
-        await using var connectionDisposal = connection.ConfigureAwait(false);
-        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-        await LookupTagIdsAsync(connection, missing, cancellationToken).ConfigureAwait(false);
-    }
-
-    private async Task<int?> FindTagIdAsync(SqlConnection connection, string tag, CancellationToken cancellationToken)
-    {
-        if (_tagIds.TryGetId(tag, out var cached))
-            return cached;
-
-        await LookupTagIdsAsync(connection, [tag], cancellationToken).ConfigureAwait(false);
-        return _tagIds.TryGetId(tag, out var id) ? id : null;
-    }
-
-    private async Task LookupTagIdsAsync(
+    /// <summary>
+    /// For an across-tenant two-tag page, put the shorter text first so
+    /// <see cref="DcbQuerySql"/> drives from that id. The length is a capped
+    /// count of the first id of the text and is cached for later pages.
+    /// </summary>
+    private async Task<Query> PreferShorterTwoTagDriverAsync(
         SqlConnection connection,
-        IReadOnlyList<string> tags,
+        Query query,
+        int? tenantKey,
+        int? limit,
         CancellationToken cancellationToken)
     {
-        const int chunkSize = 100;
-        for (var start = 0; start < tags.Count; start += chunkSize)
-        {
-            var count = Math.Min(chunkSize, tags.Count - start);
-            var sql = new StringBuilder();
-            var command = new SqlCommand { Connection = connection };
-            for (var n = 0; n < count; n++)
-            {
-                if (n > 0)
-                    sql.AppendLine().AppendLine("UNION ALL");
-                var name = "@T" + n.ToString(System.Globalization.CultureInfo.InvariantCulture);
-                sql.Append("SELECT tag_id, tag FROM ").Append(_qTagRegistry)
-                    .Append(" WHERE tag = ").Append(name).Append(" COLLATE ").Append(TagCollation);
-                command.Parameters.Add(name, SqlDbType.NVarChar, 256).Value = tags[start + n];
-            }
+        if (tenantKey is not null || limit is null || query.Items.Count != 1)
+            return query;
+        if (query.Items[0].Tags is not { Count: 2 } tags)
+            return query;
 
-            command.CommandText = sql.ToString();
-            await using var commandDisposal = command.ConfigureAwait(false);
-            var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            await using var readerDisposal = reader.ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-                _tagIds.Add(reader.GetInt32(0), reader.GetString(1));
-        }
+        var first = tags[0].ToString();
+        var second = tags[1].ToString();
+        var firstCount = await FirstIdCountAsync(connection, first, cancellationToken).ConfigureAwait(false);
+        var secondCount = await FirstIdCountAsync(connection, second, cancellationToken).ConfigureAwait(false);
+        if (secondCount >= firstCount)
+            return query;
+
+        var item = query.Items[0];
+        var swapped = new QueryItem
+        {
+            Types = item.Types,
+            Tags = [tags[1], tags[0]],
+            PartitionFilter = item.PartitionFilter
+        };
+        return query.AllTenants ? Query.ForAllTenants(swapped) : Query.FromItems(swapped);
     }
 
-    private List<string> MissingTags(Query query)
-    {
-        var missing = new List<string>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var item in query.Items)
-        {
-            if (item.Tags is not { Count: > 0 })
-                continue;
-            foreach (var tag in item.Tags)
-            {
-                if (tag.IsDefault || _tagIds.TryGetId(tag.ToString(), out _) || !seen.Add(tag.ToString()))
-                    continue;
-                missing.Add(tag.ToString());
-            }
-        }
+    /// <summary>
+    /// Cap for the first-id length used to choose a two-tag page driver.
+    /// </summary>
+    private const int TagFirstIdCountCap = 20_000;
 
-        return missing;
+    /// <summary>
+    /// Rows of the first <c>tags</c> id for <paramref name="tag"/>, capped so a long
+    /// text and a shorter long text can be told apart without reading every row.
+    /// </summary>
+    private async Task<int> FirstIdCountAsync(SqlConnection connection, string tag, CancellationToken cancellationToken)
+    {
+        if (_tagFirstIdCounts.TryGetValue(tag, out var cached))
+            return cached;
+
+        var sql = $"""
+            SELECT COUNT(*)
+            FROM (
+                SELECT TOP ({TagFirstIdCountCap}) et.global_position
+                FROM {_qTagRegistry} g
+                INNER LOOP JOIN {_qTags} et WITH (INDEX(1), FORCESEEK) ON et.tag_id = g.tag_id
+                WHERE g.tag_id = (SELECT MIN(m.tag_id) FROM {_qTagRegistry} m WHERE m.tag = @Tag COLLATE {TagCollation})
+            ) c
+            """;
+        var command = new SqlCommand(sql, connection);
+        await using var commandDisposal = command.ConfigureAwait(false);
+        command.Parameters.Add("@Tag", SqlDbType.NVarChar, 256).Value = tag;
+        var value = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        var count = value is int i ? i : Convert.ToInt32(value);
+        _tagFirstIdCounts.TryAdd(tag, count);
+        return _tagFirstIdCounts.TryGetValue(tag, out var stored) ? stored : count;
+    }
+
+    private void RememberTags(int tenantKey, IReadOnlyList<(string Tag, long Id)> learned)
+    {
+        foreach (var (tag, id) in learned)
+            _tagIds.Add(tenantKey, tag, id);
+    }
+
+    /// <summary>
+    /// Caches tag ids a tenant read resolved in the same command. A null id is a miss and is not stored.
+    /// </summary>
+    private void RememberResolvedTags(DcbQuerySql.Result built)
+    {
+        if (built.ResolvedTags is not { Count: > 0 } tags)
+            return;
+
+        foreach (var tag in tags)
+        {
+            SqlParameter? parameter = null;
+            foreach (var candidate in built.Parameters)
+            {
+                if (candidate.ParameterName == tag.ParameterName)
+                {
+                    parameter = candidate;
+                    break;
+                }
+            }
+
+            if (parameter?.Value is long id)
+                _tagIds.Add(tag.TenantKey, tag.Text, id);
+            else if (parameter?.Value is not null and not DBNull)
+                _tagIds.Add(tag.TenantKey, tag.Text, Convert.ToInt64(parameter.Value));
+        }
     }
 
     private static List<string> QueryTypeTokens(Query query)
@@ -1779,7 +1807,6 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
         }
 
         var resolution = await EnsureQueryTypesResolvedAsync(query, cancellationToken).ConfigureAwait(false);
-        await EnsureTagIdsAsync(query, cancellationToken).ConfigureAwait(false);
         var to = CapUnresolvedRead(toSequencePosition, resolution);
 
         var connection = new SqlConnection(_connectionString);
@@ -1793,9 +1820,10 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
             _qTable,
             _qTags,
             _qRegistry,
+            _qTagRegistry,
             query,
             _eventTypes.FindId,
-            _tagIds.FindId,
+            tag => tenantKey is int key ? _tagIds.FindId(key, tag) : null,
             fromSequencePosition,
             window.ToSequencePosition,
             toCommitTimestamp,
@@ -1811,6 +1839,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
         await using var commandDisposal = command.ConfigureAwait(false);
         command.Parameters.AddRange(built.Parameters.ToArray());
         var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        RememberResolvedTags(built);
         return result is long l ? l : result is null || result is DBNull ? 0L : Convert.ToInt64(result);
     }
 

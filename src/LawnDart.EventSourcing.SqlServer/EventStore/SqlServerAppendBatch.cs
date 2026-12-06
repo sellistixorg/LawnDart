@@ -20,9 +20,9 @@ public partial class SqlServerEventStore
         AppendResult Result,
         int TenantKey,
         string TenantText,
-        IReadOnlyList<(string Tag, int Id)> LearnedTags);
+        IReadOnlyList<(string Tag, long Id)> LearnedTags);
 
-    private readonly record struct WrittenTag(string Text, string Expression, bool Learned);
+    private readonly record struct WrittenTag(string Text, string Expression);
 
     /// <summary>Raised when a tag id cannot be stored. The append wrote nothing.</summary>
     internal const int AppendTagRegistrationError = 51209;
@@ -51,9 +51,18 @@ public partial class SqlServerEventStore
         AppendLockStatements(sql, parameters, AppendLockPlan(envelopes, condition));
         AppendTenantKeyLookup(sql, parameters, tenantText);
         if (condition is not null)
-            AppendConditionCheck(sql, parameters, condition, conditionTenant);
+        {
+            // Tenancy.Single still stores tag ids per tenant. The append tenant is
+            // that one tenant (SingleTenantId, or default). A null condition tenant
+            // would use the across-tenant text join, which does not short-circuit
+            // when a tag is missing and does not finish a many-tag condition in time.
+            var checkTenant = conditionTenant;
+            if (checkTenant is null && _options.Tenancy == Tenancy.Single)
+                checkTenant = tenantText;
+            AppendConditionCheck(sql, parameters, condition, checkTenant);
+        }
 
-        var writtenTags = AppendWrittenTagRegistration(sql, parameters, envelopes);
+        var writtenTags = AppendWrittenTagRegistration(sql, parameters, envelopes, tenantText);
 
         if (isDcb)
             AppendDcbStreamKey(sql);
@@ -91,12 +100,6 @@ public partial class SqlServerEventStore
             """);
 
         AppendStoredEvents(sql, parameters, envelopes, eventIds, writtenTags, isDcb);
-        var learnedTags = new List<WrittenTag>();
-        foreach (var written in writtenTags)
-        {
-            if (written.Learned)
-                learnedTags.Add(written);
-        }
 
         if (_options.EnableOutbox && BatchHasOutbound(envelopes))
             AppendOutboxRows(sql, parameters, envelopes, eventIds);
@@ -117,15 +120,15 @@ public partial class SqlServerEventStore
                 @tenantKey AS TenantKey;
             """);
 
-        if (learnedTags.Count > 0)
+        if (writtenTags.Count > 0)
         {
             sql.AppendLine("SELECT Ord, TagId FROM (VALUES");
-            for (var i = 0; i < learnedTags.Count; i++)
+            for (var i = 0; i < writtenTags.Count; i++)
             {
                 if (i > 0)
                     sql.AppendLine(",");
                 sql.Append('(').Append(i.ToString(CultureInfo.InvariantCulture))
-                    .Append(", ").Append(learnedTags[i].Expression).Append(')');
+                    .Append(", CONVERT(bigint, ").Append(writtenTags[i].Expression).Append("))");
             }
 
             sql.AppendLine(") AS v(Ord, TagId) ORDER BY Ord;");
@@ -166,8 +169,8 @@ public partial class SqlServerEventStore
         for (var i = 0; i < positions.Length; i++)
             positions[i] = first + (i * increment);
 
-        var learned = new List<(string Tag, int Id)>(learnedTags.Count);
-        if (learnedTags.Count > 0)
+        var learned = new List<(string Tag, long Id)>(writtenTags.Count);
+        if (writtenTags.Count > 0)
         {
             if (!await reader.NextResultAsync(cancellationToken).ConfigureAwait(false))
                 throw new InvalidOperationException("The append batch did not return tag ids.");
@@ -175,13 +178,13 @@ public partial class SqlServerEventStore
             var index = 0;
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                if (index >= learnedTags.Count)
+                if (index >= writtenTags.Count)
                     break;
-                learned.Add((learnedTags[index].Text, reader.GetInt32(reader.GetOrdinal("TagId"))));
+                learned.Add((writtenTags[index].Text, Convert.ToInt64(reader.GetValue(reader.GetOrdinal("TagId")), CultureInfo.InvariantCulture)));
                 index++;
             }
 
-            if (index != learnedTags.Count)
+            if (index != writtenTags.Count)
                 throw new InvalidOperationException("The append batch returned the wrong number of tag ids.");
         }
 
@@ -412,15 +415,18 @@ public partial class SqlServerEventStore
     }
 
     /// <summary>
-    /// Resolves written tag text to ids before the stream row is locked.
-    /// A tag that is already cached is a parameter. A new tag is inserted in this batch.
+    /// Resolves each written tag in this append's tenant before the stream row is locked.
+    /// A passed id is used only when that row has the same tenant and the same text.
+    /// A missing tag is inserted under an exclusive lock, in tag text order.
+    /// The ids are returned to the caller and cached only after the append commits.
     /// </summary>
     private List<WrittenTag> AppendWrittenTagRegistration(
         StringBuilder sql,
         List<SqlParameter> parameters,
-        IReadOnlyList<AppendEvent> envelopes)
+        IReadOnlyList<AppendEvent> envelopes,
+        string tenantText)
     {
-        var written = new List<WrittenTag>();
+        var texts = new List<string>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var envelope in envelopes)
         {
@@ -428,46 +434,65 @@ public partial class SqlServerEventStore
             {
                 if (tag.IsDefault || !seen.Add(tag.ToString()))
                     continue;
-
-                var ordinal = written.Count.ToString(CultureInfo.InvariantCulture);
-                if (_tagIds.TryGetId(tag.ToString(), out var id))
-                {
-                    var name = "@KTag" + ordinal;
-                    parameters.Add(new SqlParameter(name, SqlDbType.Int) { Value = id });
-                    written.Add(new WrittenTag(tag.ToString(), name, Learned: false));
-                    continue;
-                }
-
-                var variable = "@NTag" + ordinal;
-                var param = "@NText" + ordinal;
-                var gate = "@NGate" + ordinal;
-                parameters.Add(new SqlParameter(param, SqlDbType.NVarChar, 256) { Value = tag.ToString() });
-                parameters.Add(new SqlParameter(gate, SqlDbType.NVarChar, 255)
-                {
-                    Value = "LawnDart.tagid:" + TagLockName(AppendLockScope, tag.ToString())
-                });
-                sql.Append("DECLARE ").Append(variable).Append(" int = (SELECT tag_id FROM ").Append(_qTagRegistry)
-                    .Append(" WHERE tag = ").Append(param).Append(" COLLATE ").Append(TagCollation).AppendLine(");");
-                // The insert runs only for a tag that is not stored yet. The exclusive lock
-                // keeps two such inserts from colliding, so this batch has no TRY/CATCH.
-                sql.Append("IF ").Append(variable).AppendLine(" IS NULL");
-                sql.AppendLine("BEGIN");
-                sql.Append("    EXEC @lockCode = sp_getapplock @Resource = ").Append(gate)
-                    .AppendLine(", @LockMode = N'Exclusive', @LockOwner = N'Transaction';");
-                sql.AppendLine("    IF @lockCode < 0 BEGIN SET @lockMessage = CONCAT(N'Append lock not granted, code ', @lockCode); THROW ")
-                    .Append(AppendLockNotGrantedError).AppendLine(", @lockMessage, 1; END");
-                sql.Append("    SET ").Append(variable).Append(" = (SELECT tag_id FROM ").Append(_qTagRegistry)
-                    .Append(" WHERE tag = ").Append(param).Append(" COLLATE ").Append(TagCollation).AppendLine(");");
-                sql.Append("    IF ").Append(variable).AppendLine(" IS NULL");
-                sql.AppendLine("    BEGIN");
-                sql.Append("        INSERT INTO ").Append(_qTagRegistry).Append(" (tag) VALUES (").Append(param).AppendLine(");");
-                sql.Append("        SET ").Append(variable).AppendLine(" = CONVERT(int, SCOPE_IDENTITY());");
-                sql.AppendLine("    END");
-                sql.AppendLine("END");
-                sql.Append("IF ").Append(variable).Append(" IS NULL THROW ").Append(AppendTagRegistrationError)
-                    .AppendLine(", N'A tag id could not be registered.', 1;");
-                written.Add(new WrittenTag(tag.ToString(), variable, Learned: true));
+                texts.Add(tag.ToString());
             }
+        }
+
+        texts.Sort(StringComparer.Ordinal);
+        var tenantKey = _tenantKeys.FindKey(tenantText);
+        var written = new List<WrittenTag>(texts.Count);
+        var scope = SqlIdentifier.Literal(_schemaName) + ":" + SqlIdentifier.Literal(_tableName);
+        for (var i = 0; i < texts.Count; i++)
+        {
+            var text = texts[i];
+            var ordinal = i.ToString(CultureInfo.InvariantCulture);
+            var variable = "@WTag" + ordinal;
+            var param = "@WText" + ordinal;
+            var gate = "@WGate" + ordinal;
+            parameters.Add(new SqlParameter(param, SqlDbType.NVarChar, 256) { Value = text });
+            sql.Append("DECLARE ").Append(variable).AppendLine(" bigint;");
+            if (tenantKey is int key && _tagIds.FindId(key, text) is long cached)
+            {
+                var passed = "@WPassed" + ordinal;
+                parameters.Add(new SqlParameter(passed, SqlDbType.BigInt) { Value = cached });
+                sql.Append("SET ").Append(variable).Append(" = (SELECT tag_id FROM ").Append(_qTagRegistry)
+                    .Append(" WHERE tag_id = ").Append(passed)
+                    .Append(" AND tenant_key = @tenantKey AND tag = ").Append(param)
+                    .Append(" COLLATE ").Append(TagCollation).AppendLine(");");
+                sql.Append("IF ").Append(variable).AppendLine(" IS NULL");
+                sql.Append("    SET ").Append(variable).Append(" = (SELECT tag_id FROM ").Append(_qTagRegistry)
+                    .Append(" WHERE tenant_key = @tenantKey AND tag = ").Append(param)
+                    .Append(" COLLATE ").Append(TagCollation).AppendLine(");");
+            }
+            else
+            {
+                sql.Append("SET ").Append(variable).Append(" = (SELECT tag_id FROM ").Append(_qTagRegistry)
+                    .Append(" WHERE tenant_key = @tenantKey AND tag = ").Append(param)
+                    .Append(" COLLATE ").Append(TagCollation).AppendLine(");");
+            }
+
+            // The insert runs only for a tag this tenant has not stored. The exclusive lock
+            // names the tenant and the text, so two inserts of that pair do not collide.
+            sql.Append("IF ").Append(variable).AppendLine(" IS NULL");
+            sql.AppendLine("BEGIN");
+            sql.Append("    DECLARE ").Append(gate).Append(" nvarchar(255) = LEFT(CONCAT(N'LawnDart.tagid:', N'")
+                .Append(scope).Append("', N':', CONVERT(nvarchar(11), @tenantKey), N':', ").Append(param).AppendLine("), 255);");
+            sql.Append("    EXEC @lockCode = sp_getapplock @Resource = ").Append(gate)
+                .AppendLine(", @LockMode = N'Exclusive', @LockOwner = N'Transaction';");
+            sql.AppendLine("    IF @lockCode < 0 BEGIN SET @lockMessage = CONCAT(N'Append lock not granted, code ', @lockCode); THROW ")
+                .Append(AppendLockNotGrantedError).AppendLine(", @lockMessage, 1; END");
+            sql.Append("    SET ").Append(variable).Append(" = (SELECT tag_id FROM ").Append(_qTagRegistry)
+                .Append(" WHERE tenant_key = @tenantKey AND tag = ").Append(param)
+                .Append(" COLLATE ").Append(TagCollation).AppendLine(");");
+            sql.Append("    IF ").Append(variable).AppendLine(" IS NULL");
+            sql.AppendLine("    BEGIN");
+            sql.Append("        INSERT INTO ").Append(_qTagRegistry).Append(" (tenant_key, tag) VALUES (@tenantKey, ").Append(param).AppendLine(");");
+            sql.Append("        SET ").Append(variable).AppendLine(" = CONVERT(bigint, SCOPE_IDENTITY());");
+            sql.AppendLine("    END");
+            sql.AppendLine("END");
+            sql.Append("IF ").Append(variable).Append(" IS NULL THROW ").Append(AppendTagRegistrationError)
+                .AppendLine(", N'A tag id could not be registered.', 1;");
+            written.Add(new WrittenTag(text, variable));
         }
 
         return written;
@@ -560,17 +585,21 @@ public partial class SqlServerEventStore
         return sql.ToString();
     }
 
+    private readonly record struct ConditionTag(string? Variable, string Rhs);
+
     private void AppendConditionCheck(StringBuilder sql, List<SqlParameter> parameters, AppendCondition condition, string? conditionTenant)
     {
+        int? conditionKey = null;
         if (conditionTenant is not null)
         {
             parameters.Add(new SqlParameter("@CondTenant", SqlDbType.NVarChar, 100) { Value = conditionTenant });
             // A tenant that has no row matches nothing. Key -1 is never stored.
             sql.Append("DECLARE @condTenantKey int = ISNULL((SELECT tenant_key FROM ").Append(_qTenants)
                 .AppendLine(" WHERE tenant_id = @CondTenant), -1);");
+            conditionKey = _tenantKeys.FindKey(conditionTenant);
         }
         var items = condition.FailIfEventsMatch.Items;
-        var tagVars = new Dictionary<string, string>(StringComparer.Ordinal);
+        var tagVars = new Dictionary<string, ConditionTag>(StringComparer.Ordinal);
         var nextTag = 0;
         foreach (var item in items)
         {
@@ -581,20 +610,39 @@ public partial class SqlServerEventStore
                 var text = tag.ToString();
                 if (tagVars.ContainsKey(text))
                     continue;
-                var variable = "@CId" + nextTag.ToString(CultureInfo.InvariantCulture);
+                var ordinal = nextTag.ToString(CultureInfo.InvariantCulture);
                 nextTag++;
-                tagVars[text] = variable;
-                if (_tagIds.TryGetId(text, out var cached))
+                var param = "@CTag" + ordinal;
+                parameters.Add(new SqlParameter(param, SqlDbType.NVarChar, 256) { Value = text });
+                if (conditionTenant is null)
                 {
-                    sql.Append("DECLARE ").Append(variable).Append(" int = ")
-                        .Append(cached.ToString(CultureInfo.InvariantCulture)).AppendLine(";");
+                    tagVars[text] = new ConditionTag(null, param);
                     continue;
                 }
 
-                var param = "@CTag" + (nextTag - 1).ToString(CultureInfo.InvariantCulture);
-                parameters.Add(new SqlParameter(param, SqlDbType.NVarChar, 256) { Value = text });
-                sql.Append("DECLARE ").Append(variable).Append(" int = (SELECT tag_id FROM ").Append(_qTagRegistry)
-                    .Append(" WHERE tag = ").Append(param).Append(" COLLATE ").Append(TagCollation).AppendLine(");");
+                var variable = "@CId" + ordinal;
+                sql.Append("DECLARE ").Append(variable).AppendLine(" bigint;");
+                if (conditionKey is int key && _tagIds.FindId(key, text) is long cached)
+                {
+                    var passed = "@CPassed" + ordinal;
+                    parameters.Add(new SqlParameter(passed, SqlDbType.BigInt) { Value = cached });
+                    sql.Append("SET ").Append(variable).Append(" = (SELECT tag_id FROM ").Append(_qTagRegistry)
+                        .Append(" WHERE tag_id = ").Append(passed)
+                        .Append(" AND tenant_key = @condTenantKey AND tag = ").Append(param)
+                        .Append(" COLLATE ").Append(TagCollation).AppendLine(");");
+                    sql.Append("IF ").Append(variable).AppendLine(" IS NULL");
+                    sql.Append("    SET ").Append(variable).Append(" = (SELECT tag_id FROM ").Append(_qTagRegistry)
+                        .Append(" WHERE tenant_key = @condTenantKey AND tag = ").Append(param)
+                        .Append(" COLLATE ").Append(TagCollation).AppendLine(");");
+                }
+                else
+                {
+                    sql.Append("SET ").Append(variable).Append(" = (SELECT tag_id FROM ").Append(_qTagRegistry)
+                        .Append(" WHERE tenant_key = @condTenantKey AND tag = ").Append(param)
+                        .Append(" COLLATE ").Append(TagCollation).AppendLine(");");
+                }
+
+                tagVars[text] = new ConditionTag(variable, "= " + variable);
             }
         }
 
@@ -631,7 +679,7 @@ public partial class SqlServerEventStore
     private string? BuildConditionBranch(
         QueryItem item,
         int itemIndex,
-        Dictionary<string, string> tagVars,
+        Dictionary<string, ConditionTag> tagVars,
         List<SqlParameter> parameters,
         bool hasAfter,
         bool filterTenant)
@@ -645,27 +693,50 @@ public partial class SqlServerEventStore
         {
             var sql = new StringBuilder();
             var tag0 = tagVars[item.Tags![0].ToString()];
-            // A missing tag id matches nothing. The seek runs only when the id is known.
-            sql.Append('(').Append(tag0).Append(" IS NOT NULL AND EXISTS (SELECT 1 FROM ").Append(_qTags)
-                .Append(" AS et0 WITH (FORCESEEK)");
-            for (var j = 1; j < item.Tags!.Count; j++)
+            // A tenant id is an equality. An across-tenant tag joins tags on the text
+            // and the tenant, then seeks event_tags on (tag_id, global_position).
+            var seekHint = hasTypes
+                ? "WITH (INDEX(" + EventTagsTypeIndexName + "), FORCESEEK)"
+                : "WITH (INDEX(1), FORCESEEK)";
+            var pointHint = "WITH (INDEX(1), FORCESEEK)";
+            // A missing tenant id matches nothing. The seek runs only when that id is known.
+            // The id already names the tenant, so the seek does not join events for tenant_key.
+            sql.Append('(');
+            if (tag0.Variable is not null)
             {
-                var alias = "et" + j.ToString(CultureInfo.InvariantCulture);
-                var tagVar = tagVars[item.Tags[j].ToString()];
-                sql.Append(" INNER LOOP JOIN ").Append(_qTags).Append(" AS ").Append(alias).Append(" WITH (FORCESEEK)")
-                    .Append(" ON ").Append(alias).Append(".tag_id = ").Append(tagVar)
-                    .Append(" AND ").Append(alias).Append(".global_position = et0.global_position");
-            }
+                sql.Append(tag0.Variable).Append(" IS NOT NULL AND ");
+                sql.Append("EXISTS (SELECT 1 FROM ").Append(_qTags).Append(" AS et0 ").Append(seekHint);
+                for (var j = 1; j < item.Tags!.Count; j++)
+                {
+                    var alias = "et" + j.ToString(CultureInfo.InvariantCulture);
+                    var tagVar = tagVars[item.Tags[j].ToString()];
+                    sql.Append(" INNER LOOP JOIN ").Append(_qTags).Append(" AS ").Append(alias).Append(' ').Append(pointHint)
+                        .Append(" ON ").Append(alias).Append(".tag_id ").Append(tagVar.Rhs)
+                        .Append(" AND ").Append(alias).Append(".global_position = et0.global_position");
+                }
 
-            if (filterTenant)
+                sql.Append(" WHERE et0.tag_id ").Append(tag0.Rhs);
+            }
+            else
             {
-                sql.Append(" INNER LOOP JOIN ").Append(_qTable).Append(" AS e WITH (FORCESEEK)")
-                    .Append(" ON e.global_position = et0.global_position");
-            }
+                sql.Append("EXISTS (SELECT 1 FROM ").Append(_qTagRegistry).Append(" AS cg0");
+                sql.Append(" INNER LOOP JOIN ").Append(_qTags).Append(" AS et0 ").Append(seekHint);
+                sql.Append(" ON et0.tag_id = cg0.tag_id");
+                for (var j = 1; j < item.Tags!.Count; j++)
+                {
+                    var n = j.ToString(CultureInfo.InvariantCulture);
+                    var tagVar = tagVars[item.Tags[j].ToString()];
+                    sql.Append(" INNER LOOP JOIN ").Append(_qTagRegistry).Append(" AS cg").Append(n);
+                    sql.Append(" ON cg").Append(n).Append(".tag = ").Append(tagVar.Rhs);
+                    sql.Append(" COLLATE ").Append(TagCollation);
+                    sql.Append(" AND cg").Append(n).Append(".tenant_key = cg0.tenant_key");
+                    sql.Append(" INNER LOOP JOIN ").Append(_qTags).Append(" AS et").Append(n).Append(' ').Append(pointHint);
+                    sql.Append(" ON et").Append(n).Append(".tag_id = cg").Append(n).Append(".tag_id");
+                    sql.Append(" AND et").Append(n).Append(".global_position = et0.global_position");
+                }
 
-            sql.Append(" WHERE et0.tag_id = ").Append(tagVars[item.Tags[0].ToString()]);
-            if (filterTenant)
-                sql.Append(" AND e.tenant_key = @condTenantKey");
+                sql.Append(" WHERE cg0.tag = ").Append(tag0.Rhs).Append(" COLLATE ").Append(TagCollation);
+            }
             if (hasAfter)
                 sql.Append(" AND et0.global_position > @After");
             if (hasTypes)

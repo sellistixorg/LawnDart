@@ -45,19 +45,20 @@ own short transaction and commits before the append transaction opens.
 An orphan `event_types` row is harmless.
 
 `tags` on an event is `NVARCHAR(MAX)` and is a read projection only. DCB queries
-and append-condition checks use the `event_tags` side table. Each tag
-text is stored once in `tags` (`tag_id INT IDENTITY`, `tag`
-`NVARCHAR(256)` with collation `Latin1_General_100_BIN2`). Tag equality
-is ordinal. `student:{id}` and `Student:{id}` are different tags.
-`event_tags` stores `tag_id`, `global_position`, and `event_type_id`,
-clustered on (`tag_id`, `global_position`). A query for a tag, a
-tag and an event type, several tags, or any of several items reads that
-table. The events table is joined to return the matching events. Tag ids
-belong to the events table. The same tag text has one id. A tenant tag
-such as `tenant:{id}` is its own row, so a query that names one tenant's
-tag does not return another tenant's events. That table is always created
-and always written. See [Tagging](../TAGGING.md). There is no
-`UseEventTagsTable` flag and no `OPENJSON` fallback on the `tags` column.
+and append-condition checks use the `event_tags` side table. `tags` stores
+each tag text once per tenant (`tag_id BIGINT IDENTITY`, `tenant_key INT`,
+`tag NVARCHAR(256)` with collation `Latin1_General_100_BIN2`). The same text
+in two tenants has two ids. Tag equality is ordinal. `student:{id}` and
+`Student:{id}` are different tags. `event_tags` and `stream_tags` store that
+`tag_id`. `event_tags` also stores `global_position` and `event_type_id`,
+clustered on (`tag_id`, `global_position`). `ix_event_tags_type` on
+(`tag_id`, `event_type_id`, `global_position`) serves a tag and event type
+read. A query for a tag, a tag and an event type, several tags, or any of
+several items reads `event_tags`. The events table is joined to return the
+matching events. A tenant read seeks that tenant's id. An across-tenant read
+seeks every id of the text on (`tag_id`, `global_position`). Those tables are
+always created and always written. See [Tagging](../TAGGING.md). There is no `UseEventTagsTable` flag
+and no `OPENJSON` fallback on the `tags` column.
 Metadata is UTF-8 JSON in a `VARBINARY(MAX)` column, and snapshot state is
 `VARBINARY(MAX)` too. Postgres keeps `jsonb` for both.
 
@@ -273,11 +274,12 @@ InMemory remains the documented default for local work and Academy.
 
 `ListStreamsAsync` reads active streams in stream id order. The order is the binary order of `streams.stream_id`, which the unique index on (`tenant_key`, `stream_id`) and `ix_streams_stream_id` serve. A prefix matches those exact characters, the same way the in-memory store and Postgres do. A full-width digit (U+FF11) or a superscript (U+00B2) is not a plain digit. Prefix matching is case sensitive. A page limited to an aggregate type reads `ix_streams_aggregate_type` on (`aggregate_type`, `stream_id`).
 
-Tags for that list live in `stream_tags` (`tag_id`, `stream_key`). The primary key is (`tag_id`, `stream_key`), and `ix_stream_tags_stream` serves the other direction. The tag text lives in `tags`. A tag page reads `stream_tags` for that tag id, joins `streams` on the stream key, and continues from the last stream id. An append writes the stream's tag rows in its own transaction. There is no trigger and no backfill.
+Tags for that list live in `stream_tags` (`tag_id`, `stream_key`). The primary key is (`tag_id`, `stream_key`), and `ix_stream_tags_stream` serves the other direction. The tag text lives in `tags`, once per tenant. A tag page joins `tags` on the text, then `stream_tags`, then active streams, and continues from the last stream id. `GetStreamsByTagAsync` requires `tags.tenant_key` to equal `streams.tenant_key`. An append writes the stream's tag rows in its own transaction. There is no trigger and no backfill.
 
 ## Upgrading from an earlier release
 
 There is no in-place upgrade to format 7. An earlier format 2, 3, 4, 5 or 6 store,
+a format 7 store whose tag tables still use an int `tag_id` and no `tenant_key`,
 and any schema with store tables and no stamp, is left as it is. `InitializeSchemaAsync` and
 `VerifySchemaAsync` do not change it. Initialize throws and names drop and recreate.
 Back up the database, drop the store tables, and run `InitializeSchemaAsync` again.
