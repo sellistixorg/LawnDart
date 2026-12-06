@@ -32,7 +32,11 @@ A third-party backend implements `IEventLog`. Application code keeps
   payload and metadata. Copy the bytes.
 - Return `RecordedEvent` with store-assigned stream id, stream version,
   global sequence, and commit timestamp. Those fields come from the store,
-  not from metadata JSON.
+  not from metadata JSON. The in-memory store sets the commit timestamp to
+  `DateTime.UtcNow`. SQL Server and Postgres store it in `recorded_at`.
+  Postgres cuts that instant to whole microseconds and reuses it for every
+  retry of the same append. `recorded_at` is not `EventMetadata.Timestamp`.
+  The stores leave `EventMetadata.Timestamp` as written.
 - Query, concurrency, and filters stay on event names, tags, and sequence.
 - Push, if you offer it, is `IEventLogSubscriptions` (recorded events).
   The shipped adapter reads those records into objects for

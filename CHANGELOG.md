@@ -12,6 +12,7 @@ changes to the public API.
 
 ### Changed
 
+- `EventMetadata.Timestamp` is the time stored with the event. The in-memory, SQL Server, and Postgres stores leave it as written. They assign the commit time when the event is committed. In memory that is `CommitTimestamp` (`DateTime.UtcNow`). SQL Server and Postgres write `recorded_at`, and a read copies that column to `CommitTimestamp`. Postgres cuts `recorded_at` to whole microseconds and reuses that instant for every retry of the same append. Put the business time on the event. This is a documentation correction. Store behavior is unchanged.
 - Breaking: `SqlServerEventStoreOptions.EventStoreTableName` is removed. Use `EventsTableName`. The default table name stays `events`.
 - Breaking: `SqlServerEventStoreOptions.StreamRegistryTableName` is removed. Use `StreamsTableName`. The default table name stays `streams`.
 - Breaking: `SqlServerEventStoreOptions.SqlSubscriptionBatchSize` is removed. Use `SubscriptionBatchSize`. The default stays 500.

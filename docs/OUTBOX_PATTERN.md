@@ -79,7 +79,7 @@ The outbox row id is the source event id. That id is the message id.
 the same value.
 
 The row's metadata is reduced. It keeps the source event id, tenant,
-correlation, causation, trace id, span id, the source event's business time,
+correlation, causation, trace id, span id, the source event's own time (`IEvent.Timestamp`, not the store commit time),
 and the notice's event name and schema version. `Custom` holds only
 `lawndart.source-event-id` and `lawndart.source-event-type`. User, network,
 account, and authorization fields are not copied. A notice that needs a user

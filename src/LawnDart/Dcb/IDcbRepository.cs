@@ -33,7 +33,7 @@ public interface IDcbRepository
     /// </summary>
     /// <typeparam name="TState">State type to rebuild.</typeparam>
     /// <param name="query">Decision query. Same shape as <see cref="GetStateAsync{TState}"/>.</param>
-    /// <param name="asOfTimestamp">Include only events with <see cref="EventMetadata.Timestamp"/> &lt;= this value (inclusive).</param>
+    /// <param name="asOfTimestamp">Include only events with <see cref="EventMetadata.Timestamp"/> &lt;= this value (inclusive). The stores leave that value as written. It is not the commit time.</param>
     /// <param name="asOfSequencePosition">Include only events with SequencePosition &lt;= this value (inclusive).</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>Rebuilt state at the specified point in time.</returns>
