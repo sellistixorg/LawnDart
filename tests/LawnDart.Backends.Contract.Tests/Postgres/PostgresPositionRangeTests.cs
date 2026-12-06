@@ -134,7 +134,7 @@ public sealed class PostgresPositionRangeTests
         await using (var admin = new NpgsqlConnection(_fixture.AdminConnectionString))
         {
             await admin.OpenAsync();
-            // Only the grants POSTGRES_PARTITIONS.md lists for an app role made by hand.
+            // Only the grants POSITION_RANGES.md lists for an app role made by hand.
             await ExecAsync(admin, $"""
                 CREATE ROLE {role} LOGIN PASSWORD '{role}' NOSUPERUSER NOCREATEDB NOCREATEROLE;
                 GRANT CONNECT ON DATABASE lawndart TO {role};

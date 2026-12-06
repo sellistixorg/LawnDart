@@ -149,7 +149,7 @@ queue is. The package page has the marks:
 
 ## Related
 
-- [Position ranges](POSTGRES_PARTITIONS.md)
+- [Position ranges](POSITION_RANGES.md)
 - [Backend differences](BACKEND_DIFFERENCES.md)
 - [Schema initialization](SCHEMA_INITIALIZATION.md)
 - [Postgres event store](packages/eventsourcing-postgres.md)

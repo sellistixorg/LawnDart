@@ -30,11 +30,11 @@ uses one table, a `RANGE RIGHT` partition function, and a partition scheme.
 A row past the last boundary lands in the last range, so an append does not
 fail for a missing range. Postgres compresses payload bytes with lz4.
 SQL Server uses row compression on `events`, `event_tags`, and `stream_tags`.
-See [Position ranges](POSTGRES_PARTITIONS.md).
+See [Position ranges](POSITION_RANGES.md).
 
 ## Related
 
 - [Backend selection](BACKEND_SELECTION.md)
-- [Position ranges](POSTGRES_PARTITIONS.md)
+- [Position ranges](POSITION_RANGES.md)
 - [Postgres event store](packages/eventsourcing-postgres.md)
 - [SQL Server event store](packages/eventsourcing-sqlserver.md)

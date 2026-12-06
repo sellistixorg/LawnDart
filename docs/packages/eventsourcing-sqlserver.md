@@ -176,13 +176,17 @@ the last range. An append does not fail because a range is missing.
 The store keeps two empty ranges above the newest position.
 `InitializeSchemaAsync` creates them on the setup connection
 (`MigrationConnectionString`, or `ConnectionString` when that is null).
-Appends add the next ranges in the background. `EnsurePartitionsAsync` does
-the same on demand, for an admin tool or after a bulk load that moved the
-position sequence. The work runs in `ensure_event_partitions`, which runs as
-its owner. The app login needs `EXECUTE` on that procedure. Setup grants it
-to `PUBLIC`. When a background split fails, the store logs one warning and
-waits 30 seconds. It also logs one warning when the newest position enters
-the last range.
+Appends add the next empty ranges in the background. The background check
+does not split a range that already holds rows. `EnsurePartitionsAsync` does
+the same on demand, and it also splits a range that already holds rows.
+That takes a schema lock and moves those rows, so run it when the database
+is quiet. The work runs in `ensure_event_partitions`, which runs as
+its owner. The app login needs `EXECUTE` on that procedure. Setup grants
+`EXECUTE` to `PUBLIC`. Any login that can use the database can read the
+partition function and the partition scheme, and `VerifySchemaAsync` always
+checks them. When a background split fails, the store
+logs one warning and waits 30 seconds. It also logs one warning when the
+newest position enters the last range.
 
 `RowCompressionOnEvents`, `RowCompressionOnEventTags`, and
 `RowCompressionOnStreamTags` default to true. Set one to false to create
@@ -191,10 +195,14 @@ A later open with a different compression choice is rejected.
 
 `VerifySchemaAsync` checks the stamp, the function, the scheme, that the
 indexes are aligned, the procedure marker
-`LawnDart:ensure_event_partitions:1`, row compression, and that the range
-holding the newest position exists. These ranges are only a storage layout.
-They are not the projection work split by partition hash. See
-[Position ranges](../POSTGRES_PARTITIONS.md).
+`LawnDart:ensure_event_partitions:1`, and row compression. It also checks
+every range from the first through the one that holds the newest position.
+It does not pass while a range is missing, or while those newest rows still
+sit in the last range. A login that cannot read the partition catalog fails
+the check and the message names `VIEW DEFINITION` on the function and the
+scheme. These ranges are
+only a storage layout. They are not the projection work split by partition
+hash. See [Position ranges](../POSITION_RANGES.md).
 
 The stream registry is always on. `EnableStreamRegistry` and `AutoMaintainRegistry` are
 removed. An append locks that

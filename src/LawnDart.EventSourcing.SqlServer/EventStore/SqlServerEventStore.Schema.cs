@@ -83,7 +83,7 @@ public partial class SqlServerEventStore
         await SqlServerSnapshotSchema.EnsureCreatedAsync(
             connection, _schemaName, dcbSnapTable, eventSnapTable, cancellationToken).ConfigureAwait(false);
         await WarmEventTypesAsync(connection, cancellationToken).ConfigureAwait(false);
-        await EnsureRangesAsync(_migrationConnectionString, position: null, cancellationToken).ConfigureAwait(false);
+        await EnsureRangesAsync(_migrationConnectionString, position: null, moveRows: false, cancellationToken).ConfigureAwait(false);
 
         _logger?.LogInformation("Initialized event store schema for table {TableName}", _tableName);
     }
@@ -636,10 +636,19 @@ public partial class SqlServerEventStore
         }
 
         await AddCompressionGapsAsync(connection, transaction, gaps, cancellationToken).ConfigureAwait(false);
-        if (await CanSeePartitionFunctionAsync(connection, transaction, cancellationToken).ConfigureAwait(false))
-            await AddPartitionGapsAsync(connection, transaction, gaps, includeHeadRange, cancellationToken).ConfigureAwait(false);
+        if (wanted && !await PartitionCatalogVisibleAsync(connection, transaction, cancellationToken).ConfigureAwait(false))
+        {
+            gaps.Add(PartitionCatalogGrantMessage());
+            return gaps;
+        }
+
+        await AddPartitionGapsAsync(connection, transaction, gaps, includeHeadRange, cancellationToken).ConfigureAwait(false);
         return gaps;
     }
+
+    private string PartitionCatalogGrantMessage()
+        => "grant VIEW DEFINITION on partition function " + PartitionFunctionName
+            + " and partition scheme " + PartitionSchemeName;
 
     private string PositionRangeMismatchMessage(EventStoreStamp stamp)
     {
@@ -720,23 +729,34 @@ public partial class SqlServerEventStore
             gaps.Add("row compression on " + label + " does not match (recreate the database)");
     }
 
-    private async Task<bool> CanSeePartitionFunctionAsync(
+    /// <summary>
+    /// True when this login can read partition functions.
+    /// A login that can use the database can read them. The check does not skip when that read fails.
+    /// </summary>
+    private async Task<bool> PartitionCatalogVisibleAsync(
         SqlConnection connection,
         SqlTransaction? transaction,
         CancellationToken cancellationToken)
     {
-        var sql = """
+        if (await IsCatalogOwnerAsync(connection, transaction, cancellationToken).ConfigureAwait(false))
+            return true;
+
+        const string sql = "SELECT CASE WHEN EXISTS (SELECT 1 FROM sys.partition_functions) THEN 1 ELSE 0 END";
+        return await ScalarFlagAsync(connection, transaction, sql, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<bool> IsCatalogOwnerAsync(
+        SqlConnection connection,
+        SqlTransaction? transaction,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
             SELECT CASE
                 WHEN IS_SRVROLEMEMBER(N'sysadmin') = 1 THEN 1
                 WHEN IS_MEMBER(N'db_owner') = 1 THEN 1
-                WHEN HAS_PERMS_BY_NAME(@name, N'PARTITION FUNCTION', N'VIEW DEFINITION') = 1 THEN 1
                 ELSE 0 END
             """;
-        var command = transaction is null ? new SqlCommand(sql, connection) : new SqlCommand(sql, connection, transaction);
-        await using var commandDisposal = command.ConfigureAwait(false);
-        command.Parameters.Add(new SqlParameter("@name", PartitionFunctionName));
-        var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return result is not null and not DBNull && Convert.ToInt32(result, CultureInfo.InvariantCulture) == 1;
+        return await ScalarFlagAsync(connection, transaction, sql, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task AddPartitionGapsAsync(
@@ -862,23 +882,46 @@ public partial class SqlServerEventStore
         var newest = await NewestPositionAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
         if (newest is not { } position)
             return;
-        var range = (Math.Max(position, 1) - 1) / _options.PartitionSize;
-        var boundary = (range * _options.PartitionSize) + 1;
-        var sql = """
-            SELECT CASE WHEN EXISTS (
-                SELECT 1
-                FROM sys.partition_range_values rv
-                INNER JOIN sys.partition_functions pf ON pf.function_id = rv.function_id
-                WHERE pf.name = @name AND CONVERT(bigint, rv.value) = @boundary)
-            THEN 1 ELSE 0 END
+
+        var size = _options.PartitionSize;
+        var head = (Math.Max(position, 1) - 1) / size;
+        var boundaries = await ReadBoundariesAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+        for (long range = 0; range <= head; range++)
+        {
+            if (range > 0 && range > (long.MaxValue - 1) / size)
+                break;
+            var boundary = (range * size) + 1;
+            if (!boundaries.Contains(boundary))
+                gaps.Add("position range " + range.ToString(CultureInfo.InvariantCulture) + " is missing");
+        }
+
+        if (position < 1 || head > (long.MaxValue - 1) / size)
+            return;
+        var next = ((head + 1) * size) + 1;
+        if (!boundaries.Contains(next))
+            gaps.Add("position range " + head.ToString(CultureInfo.InvariantCulture) + " is the last range and it holds rows");
+    }
+
+    private async Task<HashSet<long>> ReadBoundariesAsync(
+        SqlConnection connection,
+        SqlTransaction? transaction,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT CONVERT(bigint, rv.value)
+            FROM sys.partition_range_values rv
+            INNER JOIN sys.partition_functions pf ON pf.function_id = rv.function_id
+            WHERE pf.name = @name
             """;
         var command = transaction is null ? new SqlCommand(sql, connection) : new SqlCommand(sql, connection, transaction);
         await using var commandDisposal = command.ConfigureAwait(false);
         command.Parameters.Add(new SqlParameter("@name", PartitionFunctionName));
-        command.Parameters.Add(new SqlParameter("@boundary", System.Data.SqlDbType.BigInt) { Value = boundary });
-        var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        if (result is null or DBNull || Convert.ToInt32(result, CultureInfo.InvariantCulture) != 1)
-            gaps.Add("position range " + range.ToString(CultureInfo.InvariantCulture));
+        var values = new HashSet<long>();
+        var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await using var readerDisposal = reader.ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            values.Add(reader.GetInt64(0));
+        return values;
     }
 
     private async Task<long?> NewestPositionAsync(

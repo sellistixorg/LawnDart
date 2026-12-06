@@ -216,7 +216,7 @@ including case. See [Backend differences](BACKEND_DIFFERENCES.md).
 
 Hosting, including PgBouncer, is in [Postgres hosting](POSTGRES_HOSTING.md).
 Partitions and the tenant key are in
-[Position ranges](POSTGRES_PARTITIONS.md). The Library host
+[Position ranges](POSITION_RANGES.md). The Library host
 can run on Postgres. Schema setup is a separate command. The steps are in
 `samples/Library.Host/README.md`.
 

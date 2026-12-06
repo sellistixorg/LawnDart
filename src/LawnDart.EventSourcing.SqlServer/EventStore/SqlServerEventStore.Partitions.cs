@@ -56,12 +56,15 @@ public partial class SqlServerEventStore
     /// <remarks>
     /// The store already does this on its own: <see cref="InitializeSchemaAsync"/> runs it, and
     /// appends start it in the background as the newest position nears the last range.
-    /// Call it from an admin tool or after a bulk load that set the position sequence.
+    /// Those automatic splits touch only empty ranges.
+    /// Call this method from an admin tool, or after a bulk load that set the position sequence.
+    /// If a range already holds rows, this call splits it anyway. That takes a schema lock and
+    /// moves those rows, so run it when the database is quiet.
     /// Safe to run from many nodes at once. Uses the app connection. The procedure runs as its owner,
     /// so the login needs only <c>EXECUTE</c> on <c>ensure_event_partitions</c>.
     /// </remarks>
     public async Task EnsurePartitionsAsync(CancellationToken cancellationToken = default)
-        => await EnsureRangesAsync(_connectionString, position: null, cancellationToken).ConfigureAwait(false);
+        => await EnsureRangesAsync(_connectionString, position: null, moveRows: true, cancellationToken).ConfigureAwait(false);
 
     /// <summary>Test seam. The first position with no dedicated range that this store knows of.</summary>
     internal long KnownPartitionLimit => Volatile.Read(ref _partitionLimit);
@@ -92,7 +95,11 @@ public partial class SqlServerEventStore
     private string QualifiedEnsureProcedure =>
         SqlIdentifier.Qualify(_schemaName, EnsurePartitionsProcedureName);
 
-    private async Task EnsureRangesAsync(string connectionString, long? position, CancellationToken cancellationToken)
+    private async Task EnsureRangesAsync(
+        string connectionString,
+        long? position,
+        bool moveRows,
+        CancellationToken cancellationToken)
     {
         if (!_options.UsesPositionPartitions)
             return;
@@ -101,7 +108,7 @@ public partial class SqlServerEventStore
         await using var connectionDisposal = connection.ConfigureAwait(false);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
         var command = new SqlCommand(
-            "EXEC " + QualifiedEnsureProcedure + " @position, @ahead",
+            "EXEC " + QualifiedEnsureProcedure + " @position, @ahead, @moveRows",
             connection);
         await using var commandDisposal = command.ConfigureAwait(false);
         command.Parameters.Add(new SqlParameter("@position", System.Data.SqlDbType.BigInt)
@@ -109,6 +116,7 @@ public partial class SqlServerEventStore
             Value = (object?)position ?? DBNull.Value
         });
         command.Parameters.Add(new SqlParameter("@ahead", System.Data.SqlDbType.Int) { Value = RangesAhead });
+        command.Parameters.Add(new SqlParameter("@moveRows", System.Data.SqlDbType.Bit) { Value = moveRows });
         var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
         if (result is long limit)
             RaiseLimit(limit);
@@ -215,7 +223,7 @@ public partial class SqlServerEventStore
             {
                 var before = Volatile.Read(ref _partitionLimit);
                 Interlocked.Increment(ref _rangesAheadCalls);
-                await EnsureRangesAsync(_connectionString, head, CancellationToken.None).ConfigureAwait(false);
+                await EnsureRangesAsync(_connectionString, head, moveRows: false, CancellationToken.None).ConfigureAwait(false);
                 // No progress means the procedure cannot split an empty range above this
                 // position: the last range already holds it, or the sequence is behind
                 // the position this store saw. Pause so later appends do not call it
@@ -283,7 +291,8 @@ public partial class SqlServerEventStore
         => $"""
             CREATE OR ALTER PROCEDURE {QualifiedEnsureProcedure}
                 @position bigint = NULL,
-                @ahead int = 2
+                @ahead int = 2,
+                @moveRows bit = 0
             WITH EXECUTE AS OWNER
             AS
             BEGIN
@@ -308,7 +317,8 @@ public partial class SqlServerEventStore
         return $"""
             CREATE OR ALTER PROCEDURE {QualifiedEnsureProcedure}
                 @position bigint = NULL,
-                @ahead int = 2
+                @ahead int = 2,
+                @moveRows bit = 0
             WITH EXECUTE AS OWNER
             AS
             BEGIN
@@ -414,7 +424,7 @@ public partial class SqlServerEventStore
                                 BEGIN
                                     BEGIN TRY
                                         SET LOCK_TIMEOUT {timeout};
-                                        IF EXISTS (
+                                        IF @moveRows = 0 AND EXISTS (
                                             SELECT 1
                                             FROM {SqlIdentifier.Quote(_schemaName)}.{SqlIdentifier.Quote(_tableName)}
                                             WHERE [global_position] >= @boundary)

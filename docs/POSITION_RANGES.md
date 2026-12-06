@@ -64,8 +64,6 @@ by partition hash (`PartitionFilter`, `QueryItem.ForPartition`,
   `partition_size`) on the first `InitializeSchemaAsync`. A later open with
   ranges turned the other way, or with a different size, is rejected. Drop
   and recreate the schema to change the layout.
-- With ranges on, the events and tags table names must be 40 bytes or
-  shorter, so the range names fit in a Postgres name.
 
 ### Ranges made ahead of time
 
@@ -79,16 +77,29 @@ position:
   fails, the store logs one warning and waits 30 seconds before it tries
   again. It also waits 30 seconds when it makes no progress, because the
   newest position the store saw is above what the sequence handed out, for
-  example after a restore. `EnsurePartitionsAsync` makes ranges only up to
-  the sequence.
-- An append that reaches past the last range the store knows of checks for
-  itself, inside its own transaction, and adds the missing range first. When
-  another append attached that range a moment earlier, the insert can still
-  use the list of ranges its transaction read before; the store then tries
-  the append again in a new transaction, as it does after a deadlock. With
-  the grants below, an append does not fail because a range is missing.
-- `EnsurePartitionsAsync` does the same on demand, for an admin tool or
-  after a bulk load that moved the position sequence.
+  example after a restore.
+- `EnsurePartitionsAsync` adds those ranges on demand, for an admin tool or
+  after a bulk load that moved the position sequence. On SQL Server it can
+  also split a range that already holds rows. See SQL Server below.
+
+How a store handles a range that is not there yet is below, under Postgres
+and under SQL Server.
+
+### Postgres
+
+With ranges on, the events and event tags table names must be 40 bytes or
+shorter, so the range names fit in a Postgres name.
+
+An append that reaches past the last range the store knows of checks for
+itself, inside its own transaction, and adds the missing range first. When
+another append attached that range a moment earlier, the insert can still
+use the list of ranges its transaction read before; the store then tries
+the append again in a new transaction, as it does after a deadlock. With
+the grants below, an append does not fail because a range is missing.
+Without `EXECUTE` on `ensure_event_partitions`, an append past the ranges
+made so far fails.
+
+`EnsurePartitionsAsync` makes ranges only up to the sequence.
 
 All of this goes through one function, `ensure_event_partitions`. It runs as
 the schema owner, with a fixed search path, so the app role does not need
@@ -116,8 +127,7 @@ GRANT EXECUTE ON FUNCTION lawndart.append_to_stream TO app;
 - `ensure_event_partitions` is granted to `PUBLIC` when it is created. Calling
   it still needs `USAGE` on the schema, which the app role has. If your
   database removes `PUBLIC` rights on functions, also grant `EXECUTE` on
-  `ensure_event_partitions` to the app role. Without it, an append past the
-  ranges made so far fails.
+  `ensure_event_partitions` to the app role.
 - Range tables made later need no grants. Reads and writes go through the
   parent tables.
 
@@ -228,17 +238,31 @@ outbox, the inbox, and projection tables are never split by position.
 `InitializeSchemaAsync` creates the first range and two empty ranges ahead,
 then the procedure `ensure_event_partitions` in the context schema. The
 procedure runs as its owner. The app login needs `EXECUTE` on it. Setup
-grants that to `PUBLIC`. An exclusive application lock means many nodes split
-each boundary once. A call sets the scheme's next filegroup to `PRIMARY` and
-splits only empty ranges above the newest position. Each split waits 200
-milliseconds for its lock, then backs off and tries again. When that still
-fails, the store logs one warning and waits 30 seconds. It also logs one
-warning when the newest position enters the last range.
+grants that to `PUBLIC`. Any login that can use the database can read the
+partition function and the partition scheme, and `VerifySchemaAsync` always
+checks them. It does not skip those checks. A login that cannot read the
+partition catalog fails the check, and the message names `VIEW DEFINITION`
+on the function and the scheme.
+
+An exclusive application lock means many nodes split
+each boundary once. A call sets the scheme's next filegroup to `PRIMARY`.
+The background check after an append splits only empty ranges. Each split
+waits 200 milliseconds for its lock, then backs off and tries again. When
+that still fails, the store logs one warning and waits 30 seconds. It also
+logs one warning when the newest position enters the last range.
+
+A burst can write rows past the last boundary before those empty ranges
+exist. Those rows sit in the last range, and the background check will not
+split a range that already holds rows. `VerifySchemaAsync` then reports each
+missing range from the first through the one that holds the newest position,
+and it reports when that newest position still sits in the last range. It
+does not pass while a range is missing. `EnsurePartitionsAsync` splits a
+range that already holds rows. That takes a schema lock and moves those
+rows, so run it when the database is quiet.
 
 The procedure carries the extended property `LawnDart:ensure_event_partitions:1`.
 `VerifySchemaAsync` reads that property, the stamp, the function, the scheme,
-and that the indexes are aligned on the scheme. It also checks that the range
-holding the newest position has a boundary. Row compression is on `events`,
+and that the indexes are aligned on the scheme. Row compression is on `events`,
 `event_tags`, and `stream_tags` unless
 `RowCompressionOnEvents`, `RowCompressionOnEventTags`, or
 `RowCompressionOnStreamTags` is false. A later open with a different choice
