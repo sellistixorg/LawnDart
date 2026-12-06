@@ -53,9 +53,19 @@ public class SqlServerEventStoreOptions : EventSourcingOptions
                 : contextName;
 
     /// <summary>
-    /// SQL Server connection string.
+    /// SQL Server connection string for ordinary reads and appends. A pooled connection is fine.
     /// </summary>
     public string? ConnectionString { get; set; }
+
+    /// <summary>
+    /// Optional setup connection used only to create tables and split position ranges.
+    /// When null, <see cref="ConnectionString"/> does that work.
+    /// </summary>
+    /// <remarks>
+    /// The procedure <c>ensure_event_partitions</c> runs as the owner of that procedure,
+    /// so the app login needs only <c>EXECUTE</c> on it.
+    /// </remarks>
+    public string? MigrationConnectionString { get; set; }
 
     /// <summary>
     /// Events table name.
@@ -152,6 +162,76 @@ public class SqlServerEventStoreOptions : EventSourcingOptions
     public string OutboxTableName { get; set; } = "Outbox";
 
     /// <summary>
+    /// The default number of positions in one events range. 100 million.
+    /// </summary>
+    public const long DefaultPartitionSize = 100_000_000;
+
+    /// <summary>
+    /// When true, <c>events</c> and <c>event_tags</c> are split into ranges of
+    /// <see cref="PartitionSize"/> positions on one partition function.
+    /// When null (the default), ranges are on. <see cref="LawnDart.Tenancy.Isolated"/> is
+    /// refused at startup in this release, so in practice ranges are on for
+    /// <see cref="LawnDart.Tenancy.Single"/> and <see cref="LawnDart.Tenancy.Shared"/>.
+    /// Chosen when the schema is created. A later open with a different choice is rejected.
+    /// </summary>
+    /// <remarks>
+    /// The store keeps two empty ranges above the newest position.
+    /// An append never waits on that work. A position past the last boundary
+    /// lands in the last range, so an append does not fail when a range is missing.
+    /// These ranges are only a storage layout. They are not the projection work split by
+    /// partition hash (<c>PartitionFilter</c>, <c>QueryItem.ForPartition</c>,
+    /// <c>ConsistentHashPartitioningService</c>), which works the same with ranges on or off.
+    /// </remarks>
+    public bool? PositionPartitioning { get; set; }
+
+    /// <summary>
+    /// How many positions one events range holds. Default 100 million.
+    /// Must be from 10,000 to 10^15. Chosen when the schema is created and stamped in <c>schema_info</c>.
+    /// A later open with a different size is rejected. Ignored when position ranges are off.
+    /// </summary>
+    /// <remarks>
+    /// A storage layout only. It does not change the projection work split by partition hash
+    /// (<c>PartitionFilter</c>, <c>QueryItem.ForPartition</c>, <c>ConsistentHashPartitioningService</c>).
+    /// </remarks>
+    public long PartitionSize { get; set; } = DefaultPartitionSize;
+
+    /// <summary>Smallest <see cref="PartitionSize"/> allowed.</summary>
+    internal const long MinimumPartitionSize = 10_000;
+
+    /// <summary>Largest <see cref="PartitionSize"/> allowed.</summary>
+    internal const long MaximumPartitionSize = 1_000_000_000_000_000;
+
+    /// <summary>
+    /// Test seam. Allows a <see cref="PartitionSize"/> below <see cref="MinimumPartitionSize"/>,
+    /// so tests cross many ranges with few events.
+    /// </summary>
+    internal bool AllowTinyPartitionsForTests { get; set; }
+
+    /// <summary>True when this store uses position ranges, after the tenancy default is applied.</summary>
+    internal bool UsesPositionPartitions => PositionPartitioning ?? Tenancy != Tenancy.Isolated;
+
+    /// <summary>
+    /// Row compression on the <c>events</c> table and its indexes. Default true.
+    /// Set false to create that table uncompressed. Chosen when the schema is created.
+    /// A later open with a different choice is rejected.
+    /// </summary>
+    public bool RowCompressionOnEvents { get; set; } = true;
+
+    /// <summary>
+    /// Row compression on the <c>event_tags</c> table and its indexes. Default true.
+    /// Set false to create that table uncompressed. Chosen when the schema is created.
+    /// A later open with a different choice is rejected.
+    /// </summary>
+    public bool RowCompressionOnEventTags { get; set; } = true;
+
+    /// <summary>
+    /// Row compression on the <c>stream_tags</c> table and its indexes. Default true.
+    /// <c>stream_tags</c> is not split into position ranges. Set false to create that table uncompressed.
+    /// Chosen when the schema is created. A later open with a different choice is rejected.
+    /// </summary>
+    public bool RowCompressionOnStreamTags { get; set; } = true;
+
+    /// <summary>
     /// Per-handle bounded channel capacity for portable <see cref="IEventStoreSubscriptions"/>.
     /// When full, the delivery loop blocks (no silent drop). Default: 10000.
     /// </summary>
@@ -203,5 +283,32 @@ public class SqlServerEventStoreOptions : EventSourcingOptions
                 AppendLockTagThreshold,
                 "AppendLockTagThreshold must be at least 1.");
         }
+
+        var minimumSize = AllowTinyPartitionsForTests ? 1 : MinimumPartitionSize;
+        if (PartitionSize < minimumSize || PartitionSize > MaximumPartitionSize)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(PartitionSize),
+                PartitionSize,
+                "PartitionSize must be from 10,000 to 1,000,000,000,000,000.");
+        }
+
+        if (UsesPositionPartitions && PartitionFunctionName(SchemaName, EventsTableName).Length > 128)
+        {
+            throw new ArgumentException(
+                "SchemaName and EventsTableName must be short enough for the partition function name (128 characters).",
+                nameof(EventsTableName));
+        }
     }
+
+    /// <summary>
+    /// Database-scoped partition function name for one schema and events table.
+    /// Partition functions are not schema-scoped, so the name includes both.
+    /// </summary>
+    internal static string PartitionFunctionName(string schema, string eventsTable)
+        => "pf_" + schema + "_" + eventsTable + "_position";
+
+    /// <summary>Database-scoped partition scheme that matches <see cref="PartitionFunctionName"/>.</summary>
+    internal static string PartitionSchemeName(string schema, string eventsTable)
+        => "ps_" + schema + "_" + eventsTable + "_position";
 }

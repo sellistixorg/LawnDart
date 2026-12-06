@@ -1,12 +1,19 @@
-# Postgres partitions and tenants
+# Position ranges
 
 The events table and the event tags table are split into ranges of global
-position. The layout is chosen when the schema is created. Streams, stream
-tags, snapshots, the outbox, the inbox, projection views, checkpoints, and
-the runner lease table, the tenants table, and the tags table are plain tables. Event, stream, and snapshot rows store a whole-number `tenant_key`. The `tenants` table holds the tenant text. Key 0 is the reserved `default` tenant. The `tags` table holds each tag text once per tenant with a whole-number `tag_id`, and event and stream tag rows store that id.
+position. Postgres and SQL Server use the same options, the same `schema_info`
+stamp, and the same range numbering. The layout is chosen when the schema is
+created. Streams, stream tags, snapshots, the outbox, the inbox, projection
+views, checkpoints, and the runner lease table, the tenants table, and the
+tags table are plain tables. Event, stream, and snapshot rows store a
+whole-number `tenant_key`. The `tenants` table holds the tenant text. Key 0
+is the reserved `default` tenant. The `tags` table holds each tag text once
+per tenant with a whole-number `tag_id`, and event and stream tag rows store
+that id.
 
-These tables run on Postgres 15 or newer. The `C` collation compares raw bytes, so stream ids
-and tags match exactly, including case. See
+Postgres tables run on Postgres 15 or newer. The `C` collation compares raw
+bytes, so stream ids and tags match exactly, including case. SQL Server uses
+the `Latin1_General_100_BIN2` collation for the same match. See
 [Backend differences](BACKEND_DIFFERENCES.md).
 
 ## Tenant key
@@ -39,8 +46,9 @@ match more than one tenant.
 ## Position ranges
 
 `events` and `event_tags` are partitioned by range on `global_position`.
-Each range is its own table, named `events_p{n}` and `event_tags_p{n}`.
 Range `n` holds positions `n * PartitionSize + 1` to `(n + 1) * PartitionSize`.
+On Postgres each range is its own table, named `events_p{n}` and `event_tags_p{n}`.
+On SQL Server both tables stay one table each, and a partition function splits them.
 
 These ranges are only a storage layout. They are not the projection work split
 by partition hash (`PartitionFilter`, `QueryItem.ForPartition`,
@@ -197,6 +205,63 @@ ALTER TABLE lawndart.event_tags DETACH PARTITION lawndart.event_tags_p0 CONCURRE
 Then keep or drop the detached tables. Reads no longer see those events.
 Do not detach the range that holds the newest position or the ranges ahead
 of it. A detached range is not created again.
+
+## SQL Server
+
+SQL Server uses one partition function and one partition scheme per bounded
+context, shared by `events` and `event_tags`. The function is `RANGE RIGHT`
+on `bigint`. The boundaries are `1`, `PartitionSize + 1`, `2 * PartitionSize + 1`,
+and so on. A row past the last boundary lands in the last range, so an append
+does not fail when the next range is not split yet. The scheme places every
+range on `PRIMARY`.
+
+Partition functions and schemes belong to the database, not to a schema.
+The names include the schema and the events table:
+`pf_{schema}_{events}_position` and `ps_{schema}_{events}_position`.
+Two contexts in one database can both keep the short table name `events`.
+
+With ranges off, `events` and `event_tags` are ordinary tables on `PRIMARY`.
+`EnsurePartitionsAsync` does nothing. `streams`, `stream_tags`, `tags`,
+`tenants`, `event_types`, snapshots, `schema_info`, the append fence, the
+outbox, the inbox, and projection tables are never split by position.
+
+`InitializeSchemaAsync` creates the first range and two empty ranges ahead,
+then the procedure `ensure_event_partitions` in the context schema. The
+procedure runs as its owner. The app login needs `EXECUTE` on it. Setup
+grants that to `PUBLIC`. An exclusive application lock means many nodes split
+each boundary once. A call sets the scheme's next filegroup to `PRIMARY` and
+splits only empty ranges above the newest position. Each split waits 200
+milliseconds for its lock, then backs off and tries again. When that still
+fails, the store logs one warning and waits 30 seconds. It also logs one
+warning when the newest position enters the last range.
+
+The procedure carries the extended property `LawnDart:ensure_event_partitions:1`.
+`VerifySchemaAsync` reads that property, the stamp, the function, the scheme,
+and that the indexes are aligned on the scheme. It also checks that the range
+holding the newest position has a boundary. Row compression is on `events`,
+`event_tags`, and `stream_tags` unless
+`RowCompressionOnEvents`, `RowCompressionOnEventTags`, or
+`RowCompressionOnStreamTags` is false. A later open with a different choice
+is rejected.
+
+`MigrationConnectionString` is the setup connection. When it is null, the
+app connection creates the tables and the procedure. Reads, appends, and
+`EnsurePartitionsAsync` use the app connection.
+
+A stream read cannot narrow by position, so it seeks `ix_events_stream` once
+in each range. The default of 100,000,000 positions keeps that count small.
+
+Table partitioning and row compression are in every edition since SQL Server
+2016 Service Pack 1, including Standard and Express. An online rebuild of one
+range needs Enterprise edition. Without it, that rebuild is offline. Parallel
+query on partitioned tables is limited on Standard and Express. Correctness
+does not depend on a parallel plan. The engine allows 15,000 partitions.
+
+A format 7 database created before these ranges, including one whose stamp
+says ranges are off and whose tables are not row compressed, is refused.
+Recreate the database. A database created with `PositionPartitioning` set to
+false after this layout exists is a supported layout: plain tables, row
+compression, and the procedure. Format stays 7.
 
 ## Related
 

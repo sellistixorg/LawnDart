@@ -23,9 +23,18 @@ views as jsonb. Spacing and key order can change. The decoded value is the
 same. A JSON payload that contains a null character is stored as bytes and
 comes back unchanged. SQL Server stores payload bytes as they were written.
 
+Position ranges use the same options and the same numbering on both stores.
+Postgres creates one child table per range and can fail an insert when that
+range is missing, then try the append again after creating it. SQL Server
+uses one table, a `RANGE RIGHT` partition function, and a partition scheme.
+A row past the last boundary lands in the last range, so an append does not
+fail for a missing range. Postgres compresses payload bytes with lz4.
+SQL Server uses row compression on `events`, `event_tags`, and `stream_tags`.
+See [Position ranges](POSTGRES_PARTITIONS.md).
+
 ## Related
 
 - [Backend selection](BACKEND_SELECTION.md)
-- [Postgres partitions and tenants](POSTGRES_PARTITIONS.md)
+- [Position ranges](POSTGRES_PARTITIONS.md)
 - [Postgres event store](packages/eventsourcing-postgres.md)
 - [SQL Server event store](packages/eventsourcing-sqlserver.md)

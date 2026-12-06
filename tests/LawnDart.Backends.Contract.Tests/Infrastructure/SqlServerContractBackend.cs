@@ -48,8 +48,24 @@ public sealed class SqlServerContractBackend : IFullContractBackend
         HasStreamTagTable = true
     };
 
+    /// <summary>
+    /// Events range size for every store this backend opens. <c>LAWNDART_TEST_SQL_PARTITION_SIZE</c>
+    /// sets a smaller size. When it is unset, the store default is used.
+    /// </summary>
+    internal static long TestPartitionSize { get; } =
+        long.TryParse(Environment.GetEnvironmentVariable("LAWNDART_TEST_SQL_PARTITION_SIZE"), out var size) && size > 0
+            ? size
+            : SqlServerEventStoreOptions.DefaultPartitionSize;
+
+    public Task<ContractEventStore> OpenEventStoreAsync(
+        ContractStoreOptions options,
+        CancellationToken cancellationToken = default)
+        => OpenEventStoreAsync(options, configure: null, cancellationToken);
+
+    /// <summary>Opens a store with SQL Server options changed by <paramref name="configure"/>.</summary>
     public async Task<ContractEventStore> OpenEventStoreAsync(
         ContractStoreOptions options,
+        Action<SqlServerEventStoreOptions>? configure,
         CancellationToken cancellationToken = default)
     {
         var published = options.EnableOutbox ? ContractOutboxMaps.For(options) : null;
@@ -69,8 +85,11 @@ public sealed class SqlServerContractBackend : IFullContractBackend
             OutboxTableName = "Outbox",
             SubscriptionPollInterval = options.SubscriptionPollInterval ?? TimeSpan.FromMilliseconds(50),
             SubscriptionBatchSize = options.SubscriptionBatchSize ?? 500,
-            SubscriptionChannelCapacity = options.SubscriptionChannelCapacity ?? 10_000
+            SubscriptionChannelCapacity = options.SubscriptionChannelCapacity ?? 10_000,
+            PartitionSize = TestPartitionSize,
+            AllowTinyPartitionsForTests = true
         };
+        configure?.Invoke(storeOptions);
         if (options.ReadHorizonGracePeriod is { } grace)
             storeOptions.ReadHorizonGracePeriod = grace;
 

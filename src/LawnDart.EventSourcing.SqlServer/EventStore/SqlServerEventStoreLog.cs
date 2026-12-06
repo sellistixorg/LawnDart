@@ -33,4 +33,22 @@ internal static partial class SqlServerEventStoreLog
         ILogger logger,
         long sequencePosition,
         string streamId);
+
+    [LoggerMessage(
+        EventId = 6,
+        Level = LogLevel.Warning,
+        Message = "Creating events position ranges ahead of position {Position} failed. The next try is in {PauseSeconds} seconds.")]
+    internal static partial void PartitionsAheadFailed(ILogger logger, Exception exception, long position, int pauseSeconds);
+
+    [LoggerMessage(
+        EventId = 7,
+        Level = LogLevel.Warning,
+        Message = "Creating events position ranges ahead of position {Position} made no progress. The last range already holds that position, or the position sequence is behind it. The next try is in {PauseSeconds} seconds.")]
+    internal static partial void PartitionsAheadNoProgress(ILogger logger, long position, int pauseSeconds);
+
+    [LoggerMessage(
+        EventId = 8,
+        Level = LogLevel.Warning,
+        Message = "The newest event position {Position} is in the last position range. The next try is in {PauseSeconds} seconds.")]
+    internal static partial void LastRangeFilling(ILogger logger, long position, int pauseSeconds);
 }

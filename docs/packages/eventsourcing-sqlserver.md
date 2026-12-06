@@ -154,6 +154,48 @@ A write adds the tenant row when it is missing. `events.tenant_key` holds the ke
 With `Tenancy.Shared` an index on (`tenant_key`, `global_position`) serves tenant scans.
 `ix_events_type` on (`event_type_id`, `global_position`) serves type filters.
 
+## Position ranges
+
+`events` and `event_tags` are split into ranges of global position when
+`PositionPartitioning` is null or true. `PartitionSize` is the number of
+positions in one range. The default is 100,000,000, and it must be from
+10,000 to 10^15. `Tenancy.Isolated` is refused at startup in this release,
+so a null setting means ranges are on. Both values are stamped in
+`schema_info` (`partitioning`, `partition_size`, `partition_count` 0).
+A later open with the other choice, or with a different size, is rejected.
+Recreate the database to change them.
+
+The split is one `RANGE RIGHT` partition function and one scheme, shared by
+both tables. Every range is on `PRIMARY`. The function and scheme names
+include the schema and the events table, because those objects belong to the
+database: `pf_lawndart_events_position` and `ps_lawndart_events_position`
+for the defaults. Range `n` holds positions `n * PartitionSize + 1` through
+`(n + 1) * PartitionSize`. A position past the last boundary is stored in
+the last range. An append does not fail because a range is missing.
+
+The store keeps two empty ranges above the newest position.
+`InitializeSchemaAsync` creates them on the setup connection
+(`MigrationConnectionString`, or `ConnectionString` when that is null).
+Appends add the next ranges in the background. `EnsurePartitionsAsync` does
+the same on demand, for an admin tool or after a bulk load that moved the
+position sequence. The work runs in `ensure_event_partitions`, which runs as
+its owner. The app login needs `EXECUTE` on that procedure. Setup grants it
+to `PUBLIC`. When a background split fails, the store logs one warning and
+waits 30 seconds. It also logs one warning when the newest position enters
+the last range.
+
+`RowCompressionOnEvents`, `RowCompressionOnEventTags`, and
+`RowCompressionOnStreamTags` default to true. Set one to false to create
+that table without row compression. `stream_tags` is not split into ranges.
+A later open with a different compression choice is rejected.
+
+`VerifySchemaAsync` checks the stamp, the function, the scheme, that the
+indexes are aligned, the procedure marker
+`LawnDart:ensure_event_partitions:1`, row compression, and that the range
+holding the newest position exists. These ranges are only a storage layout.
+They are not the projection work split by partition hash. See
+[Position ranges](../POSTGRES_PARTITIONS.md).
+
 The stream registry is always on. `EnableStreamRegistry` and `AutoMaintainRegistry` are
 removed. An append locks that
 stream's registry row until it commits, so a second append of the same
@@ -280,10 +322,14 @@ Tags for that list live in `stream_tags` (`tag_id`, `stream_key`). The primary k
 
 There is no in-place upgrade to format 7. An earlier format 2, 3, 4, 5 or 6 store,
 a format 7 store whose tag tables still use an int `tag_id` and no `tenant_key`,
-and any schema with store tables and no stamp, is left as it is. `InitializeSchemaAsync` and
-`VerifySchemaAsync` do not change it. Initialize throws and names drop and recreate.
-Back up the database, drop the store tables, and run `InitializeSchemaAsync` again.
-This process does not copy the rows.
+a format 7 store created before position ranges (including one with ranges off
+and no row compression), and any schema with store tables and no stamp, is left
+as it is. `InitializeSchemaAsync` and `VerifySchemaAsync` do not change it.
+Initialize throws and names drop and recreate. Back up the database, drop the
+store tables, and run `InitializeSchemaAsync` again. This process does not copy
+the rows. A new database created with `PositionPartitioning` set to false is
+still supported: the tables are not split, and row compression is on unless
+you turn it off per table. Format stays 7.
 
 The default schema moved from `dbo` to `lawndart`. To keep reading a store in `dbo`
 that was created by an earlier release, set `SchemaName = "dbo"`. Without it the store

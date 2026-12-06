@@ -69,7 +69,7 @@ positions, and it must be from 10,000 to 10^15. `PositionPartitioning` turns
 ranges on or off; when it is null, ranges are on. `Tenancy.Isolated` is refused
 at startup in this release. Both are chosen when the schema is created. The
 store adds new ranges ahead of the newest position by itself, as long as the app
-login has the grants in [Postgres partitions and tenants](../POSTGRES_PARTITIONS.md#grants-for-the-app-role).
+login has the grants in [Position ranges](../POSTGRES_PARTITIONS.md#grants-for-the-app-role).
 `EnsurePartitionsAsync` does the same on demand. A stream read looks in every
 range, so many small ranges cost more per read. On a direct or session-pooled
 app connection, the store prepares the stream read and tag read commands so
@@ -80,7 +80,7 @@ pooler that shares a connection between transactions, including one the
 detection misses. Set it to `true` when the connection is direct, or a
 session pooler that keeps the connection, and the detection would skip the
 prepared statement. The tenant key and the range
-layout are in [Postgres partitions and tenants](../POSTGRES_PARTITIONS.md).
+layout are in [Position ranges](../POSTGRES_PARTITIONS.md).
 These ranges are only a storage layout. They are not the projection work split
 by partition hash (`PartitionFilter`, `QueryItem.ForPartition`,
 `ConsistentHashPartitioningService`).
@@ -142,7 +142,7 @@ Event ids are not unique. The same event id on two streams is two rows. The
 expected version on a stream append and the condition on a dynamic consistency
 boundary append are what stop a repeat. An unconditional append retried after
 a lost reply can be saved twice. Use an expected version or a condition to make
-retries safe. See [Postgres partitions and tenants](../POSTGRES_PARTITIONS.md#event-ids-and-retried-appends).
+retries safe. See [Position ranges](../POSTGRES_PARTITIONS.md#event-ids-and-retried-appends).
 With the outbox on, a published event id is unique in the schema, and a repeat
 throws `InvalidOperationException` that names the outbox table. See [Outbox](#outbox).
 
@@ -356,5 +356,5 @@ The inbox is `LawnDart.Messaging.Postgres`. See
 `LawnDart.Projections.Lightweight.Postgres`. Schema setup is in
 [Schema initialization](../SCHEMA_INITIALIZATION.md). Hosting, including
 PgBouncer, is in [Postgres hosting](../POSTGRES_HOSTING.md). Partitions and
-tenants are in [Postgres partitions and tenants](../POSTGRES_PARTITIONS.md).
+tenants are in [Position ranges](../POSTGRES_PARTITIONS.md).
 Backend differences are in [Backend differences](../BACKEND_DIFFERENCES.md).

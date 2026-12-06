@@ -34,8 +34,9 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
     /// <summary>
     /// Format 7: lower case names, whole-number tenant and stream keys, one bigint tag id
     /// per tag text and tenant, tags kept as text on the event row, and metadata and snapshot
-    /// state kept as bytes. An older stamp is not opened. A format 7 database whose tag
-    /// tables still use an int tag id is not opened.
+    /// state kept as bytes. Position ranges and row compression are part of this layout.
+    /// An older stamp is not opened. A format 7 database from before position ranges,
+    /// or whose tag tables still use an int tag id, is not opened.
     /// </summary>
     internal const string CurrentSchemaFormat = "7";
 
@@ -68,6 +69,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
     private readonly EventSession _session;
     private readonly EventStoreAdapter _adapter;
     private readonly string _connectionString;
+    private readonly string _migrationConnectionString;
     private readonly string _tableName;
     private readonly string _registryTableName;
     private readonly string _tagsTableName;
@@ -205,25 +207,18 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
         _qTenants   = SqlIdentifier.Qualify(_schemaName, TenantsTableName);
         _qSchemaInfo = SqlIdentifier.Qualify(_schemaName, SchemaInfoTableName);
         _readHorizon = new ReadHorizonGate(_qTable, _qRegistry, _options, _logger);
+        if (_options.UsesPositionPartitions && PartitionFunctionName.Length > 128)
+        {
+            throw new ArgumentException(
+                "SchemaName and the events table name must be short enough for the partition function name (128 characters).",
+                nameof(tableName));
+        }
 
         // Pool defaults. A pool size set in the connection string is kept.
-        var builder = new SqlConnectionStringBuilder(connectionString ?? throw new ArgumentNullException(nameof(connectionString)));
-        if (builder.MaxPoolSize <= 0 || builder.MaxPoolSize < 100)
-        {
-            builder.MaxPoolSize = 500;
-        }
-        if (builder.MinPoolSize <= 0)
-        {
-            builder.MinPoolSize = 20;
-        }
-        if (builder.ConnectTimeout <= 0)
-        {
-            builder.ConnectTimeout = 60;
-        }
-        builder.Pooling = true;
-        builder.MultipleActiveResultSets = false;
-
-        _connectionString = builder.ConnectionString;
+        _connectionString = BuildPooledConnectionString(connectionString ?? throw new ArgumentNullException(nameof(connectionString)));
+        _migrationConnectionString = string.IsNullOrWhiteSpace(_options.MigrationConnectionString)
+            ? _connectionString
+            : BuildPooledConnectionString(_options.MigrationConnectionString);
 
         // Default property names: positional records need names that match their constructor parameters.
         _jsonOptions = new JsonSerializerOptions
@@ -455,8 +450,24 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
 
     private void SignalCommitted(AppendResult result)
     {
+        if (result.SequencePositions.Count > 0)
+            KeepRangesAhead(result.SequencePositions.Max());
         if (PublishNewEventsSignal)
             _newEvents.NotifyCommittedPositions(result.SequencePositions);
+    }
+
+    private static string BuildPooledConnectionString(string connectionString)
+    {
+        var builder = new SqlConnectionStringBuilder(connectionString);
+        if (builder.MaxPoolSize <= 0 || builder.MaxPoolSize < 100)
+            builder.MaxPoolSize = 500;
+        if (builder.MinPoolSize <= 0)
+            builder.MinPoolSize = 20;
+        if (builder.ConnectTimeout <= 0)
+            builder.ConnectTimeout = 60;
+        builder.Pooling = true;
+        builder.MultipleActiveResultSets = false;
+        return builder.ConnectionString;
     }
 
     private static async Task RollbackQuietlyAsync(SqlTransaction transaction, CancellationToken cancellationToken)
