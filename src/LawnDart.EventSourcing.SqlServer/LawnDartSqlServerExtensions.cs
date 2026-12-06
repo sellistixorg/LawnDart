@@ -134,8 +134,8 @@ public static class LawnDartSqlServerExtensions
             return new SqlServerEventStore(
                 options.ConnectionString,
                 serializer,
-                options.EventStoreTableName,
-                options.StreamRegistryTableName,
+                options.EventsTableName,
+                options.StreamsTableName,
                 options,
                 outbox,
                 logger,
@@ -262,7 +262,7 @@ public static class LawnDartSqlServerExtensions
             var options = sp.GetRequiredKeyedService<SqlServerEventStoreOptions>((string)key!);
             return new SqlServerSnapshotStore(
                 options,
-                options.EventStoreTableName,
+                options.EventsTableName,
                 sp.GetService<ILogger<SqlServerSnapshotStore>>());
         });
 

@@ -62,7 +62,7 @@ and no `OPENJSON` fallback on the `tags` column.
 Metadata is UTF-8 JSON in a `VARBINARY(MAX)` column, and snapshot state is
 `VARBINARY(MAX)` too. Postgres keeps `jsonb` for both.
 
-A subscription read asks for one page (`SqlSubscriptionBatchSize`) up to
+A subscription read asks for one page (`SubscriptionBatchSize`) up to
 the gap-free head. The scan cursor then moves to the highest position
 examined, including positions that did not match the filter. A failed
 read completes the subscription with `EventSubscriptionFailedException`.
@@ -70,7 +70,7 @@ Cancel and dispose still end it without an error.
 
 After a save in this process commits, the store signals the newest global
 position (`ISignalsNewEvents`). The subscription takes a ticket before it
-reads. It then waits on that ticket or `SqlSubscriptionPollInterval`,
+reads. It then waits on that ticket or `SubscriptionPollInterval`,
 whichever comes first, and reads again from its checkpoint. A save that
 commits after the ticket wakes it at once. The signal carries no events.
 When that position is still ahead of the gap-free head, the subscription

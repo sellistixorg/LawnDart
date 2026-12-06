@@ -94,7 +94,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
     /// In-process wake-up for this store. Raised after a save commits.
     /// Call <see cref="NewEventsSignal.Notify"/> on this same object when events
     /// were committed outside this store. Saves from another process are still
-    /// picked up on <see cref="SqlServerEventStoreOptions.SqlSubscriptionPollInterval"/>.
+    /// picked up on <see cref="SqlServerEventStoreOptions.SubscriptionPollInterval"/>.
     /// </summary>
     public NewEventsSignal NewEvents => _newEvents;
 
@@ -945,7 +945,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
     }
 
     private TimeSpan IdleWait(long head, bool held) =>
-        SubscriptionWake.IdleWait(_options.SqlSubscriptionPollInterval, head, _newEvents.Position, held);
+        SubscriptionWake.IdleWait(_options.SubscriptionPollInterval, head, _newEvents.Position, held);
 
     /// <inheritdoc />
     public Task<long> GetMaxSequencePositionAsync(
@@ -1089,10 +1089,10 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
 
         if (_options.SubscriptionChannelCapacity < 1)
             throw new InvalidOperationException("SubscriptionChannelCapacity must be at least 1.");
-        if (_options.SqlSubscriptionBatchSize < 1)
-            throw new InvalidOperationException("SqlSubscriptionBatchSize must be at least 1.");
-        if (_options.SqlSubscriptionPollInterval < TimeSpan.Zero)
-            throw new InvalidOperationException("SqlSubscriptionPollInterval cannot be negative.");
+        if (_options.SubscriptionBatchSize < 1)
+            throw new InvalidOperationException("SubscriptionBatchSize must be at least 1.");
+        if (_options.SubscriptionPollInterval < TimeSpan.Zero)
+            throw new InvalidOperationException("SubscriptionPollInterval cannot be negative.");
 
         filter ??= EventSubscriptionFilter.All();
         if (filter.Kind == EventSubscriptionScope.Query)
@@ -1117,7 +1117,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
     {
         var ct = handle.CancellationToken;
         long lastDelivered = handle.FromSequence - 1;
-        var batchSize = _options.SqlSubscriptionBatchSize;
+        var batchSize = _options.SubscriptionBatchSize;
         var readQuery = ResolveSubscriptionQuery(handle.Filter);
         var matchFilter = _options.Tenancy == Tenancy.Single
             && handle.Filter.Kind == EventSubscriptionScope.Query

@@ -58,10 +58,10 @@ public class SqlServerEventStoreOptions : EventSourcingOptions
     public string? ConnectionString { get; set; }
 
     /// <summary>
-    /// Event store table name.
+    /// Events table name.
     /// Default: "events"
     /// </summary>
-    public string EventStoreTableName { get; set; } = "events";
+    public string EventsTableName { get; set; } = "events";
 
     /// <summary>
     /// Normalized event tags table name. Used for indexed tag lookups.
@@ -73,7 +73,7 @@ public class SqlServerEventStoreOptions : EventSourcingOptions
     /// Stream registry table name.
     /// Default: "streams"
     /// </summary>
-    public string StreamRegistryTableName { get; set; } = "streams";
+    public string StreamsTableName { get; set; } = "streams";
 
     /// <summary>
     /// Controls how tenants share the store. Defaults to <see cref="LawnDart.Tenancy.Shared"/>.
@@ -163,13 +163,13 @@ public class SqlServerEventStoreOptions : EventSourcingOptions
     /// <see cref="LawnDart.EventStore.ISignalsNewEvents"/>. Saves from another process
     /// are still picked up on this timer. Default: 75 ms.
     /// </summary>
-    public TimeSpan SqlSubscriptionPollInterval { get; set; } = TimeSpan.FromMilliseconds(75);
+    public TimeSpan SubscriptionPollInterval { get; set; } = TimeSpan.FromMilliseconds(75);
 
     /// <summary>
     /// Maximum matching events to deliver per catch-up / poll page before looping again.
     /// Default: 500.
     /// </summary>
-    public int SqlSubscriptionBatchSize { get; set; } = 500;
+    public int SubscriptionBatchSize { get; set; } = 500;
 
     /// <summary>
     /// How long one unfinished write may hold the <c>MIN_ACTIVE_ROWVERSION()</c> read horizon.

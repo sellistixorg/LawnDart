@@ -111,7 +111,7 @@ after that position is visible.
 The same object is public. Code outside the store can call `Notify` on it.
 The Postgres listener does that when a wake-up arrives from another process.
 SQL Server uses this signal for saves in this process. Saves from another
-process are still picked up on `SqlSubscriptionPollInterval`. On Postgres,
+process are still picked up on `SubscriptionPollInterval`. On Postgres,
 that cross-process wake-up is the listener, with `BackupPollInterval` as the
 backup read.
 
