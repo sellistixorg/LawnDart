@@ -7,6 +7,23 @@ The session serializes on append and reads them back into objects.
 
 Postgres 15 or newer. Npgsql 10.
 
+## Changing the layout of an existing store
+
+`PositionPartitioning` and `PartitionSize` are fixed when the store is
+first set up. Changing them on the app does not change the database.
+Initialize and verify refuse the old layout and name the section in
+[Position ranges](../POSITION_RANGES.md#changing-the-layout-of-an-existing-store).
+
+A Postgres table cannot become partitioned, or stop being partitioned, in
+place. Every change uses Path A: copy the rows into a new schema or a new
+database and keep `global_position` and the ids. Use a new schema name. Do
+not rename the old schema. Stop writers and drain the outbox first.
+Checkpoints keep working when positions are kept. `RebuildAsync` is the
+fallback when they are not. Snapshots can be left empty.
+
+The statements are in
+[Changing the layout of an existing store](../POSITION_RANGES.md#changing-the-layout-of-an-existing-store).
+
 ## Registration
 
 ```csharp
@@ -32,8 +49,10 @@ Call `InitializeSchemaAsync` on `PostgresEventStore` before the first append.
 Run that call from a deploy or admin step. Normal app startup does not run
 it. The call creates the schema if it is missing. A second call with the same
 position range settings succeeds. A call with ranges turned the other way or
-a different `PartitionSize` is rejected. Drop and recreate the schema to
-change it. The call also creates the next two empty position ranges. An unknown format number in `schema_info`
+a different `PartitionSize` is rejected. To change the layout and keep the
+events, see
+[Changing the layout of an existing store](#changing-the-layout-of-an-existing-store).
+The call also creates the next two empty position ranges. An unknown format number in `schema_info`
 is rejected the same way. The same call records each event name from the
 context catalog in `event_types`. A name that is already there is left as
 it is. Two calls at the same time still leave one row per name.

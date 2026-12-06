@@ -377,7 +377,8 @@ public partial class SqlServerEventStore
 
     private Exception LayoutGap(string found, string gap)
     {
-        if (gap.StartsWith("This schema was created with position ranges", StringComparison.Ordinal))
+        if (gap.StartsWith("This schema was created with position ranges", StringComparison.Ordinal)
+            || gap.StartsWith("row compression on ", StringComparison.Ordinal))
             return new InvalidOperationException(gap);
         var reason = gap.Contains("earlier table layout", StringComparison.Ordinal)
             ? "it has an earlier table layout"
@@ -647,8 +648,13 @@ public partial class SqlServerEventStore
             + (stamp.Partitioning ? "on, " + RangeSizeText(stamp.PartitionSize) : "off")
             + ". This store has position ranges "
             + (wanted ? "on, " + RangeSizeText(_options.PartitionSize) : "off")
-            + ". Set PositionPartitioning and PartitionSize to the stamped values, or recreate the schema.";
+            + ". Set PositionPartitioning and PartitionSize to the stamped values. "
+            + LayoutChangeDoc;
     }
+
+    /// <summary>Doc file and heading for keeping rows when ranges, size, or compression change.</summary>
+    private const string LayoutChangeDoc =
+        "See docs/POSITION_RANGES.md, Changing the layout of an existing store.";
 
     private static string RangeSizeText(long? size)
         => size is { } value ? value.ToString("N0", CultureInfo.InvariantCulture) + " positions each" : "no size";
@@ -716,7 +722,7 @@ public partial class SqlServerEventStore
             return;
         var expected = compressed ? 1 : 0;
         if (values.Any(value => value != expected))
-            gaps.Add("row compression on " + label + " does not match (recreate the database)");
+            gaps.Add("row compression on " + label + " does not match. " + LayoutChangeDoc);
     }
 
     private async Task AddPartitionGapsAsync(

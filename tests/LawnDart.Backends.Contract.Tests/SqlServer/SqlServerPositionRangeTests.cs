@@ -225,7 +225,7 @@ public sealed class SqlServerPositionRangeTests
         });
         var size = await Assert.ThrowsAsync<InvalidOperationException>(() => resized.InitializeSchemaAsync());
         Assert.Contains("position ranges", size.Message, StringComparison.Ordinal);
-        Assert.Contains("recreate", size.Message, StringComparison.Ordinal);
+        Assert.Contains("POSITION_RANGES.md", size.Message, StringComparison.Ordinal);
 
         var off = NewStore(opened.SchemaName, options =>
         {
@@ -235,7 +235,7 @@ public sealed class SqlServerPositionRangeTests
         });
         var turnedOff = await Assert.ThrowsAsync<InvalidOperationException>(() => off.InitializeSchemaAsync());
         Assert.Contains("position ranges", turnedOff.Message, StringComparison.Ordinal);
-        Assert.Contains("recreate", turnedOff.Message, StringComparison.Ordinal);
+        Assert.Contains("POSITION_RANGES.md", turnedOff.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -314,9 +314,9 @@ public sealed class SqlServerPositionRangeTests
             options.AllowTinyPartitionsForTests = true;
             options.RowCompressionOnStreamTags = true;
         });
-        var error = await Assert.ThrowsAsync<IncompatibleEventStoreSchemaException>(() => again.InitializeSchemaAsync());
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => again.InitializeSchemaAsync());
         Assert.Contains("row compression", error.Message, StringComparison.Ordinal);
-        Assert.Contains("recreate", error.Message, StringComparison.Ordinal);
+        Assert.Contains("POSITION_RANGES.md", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]

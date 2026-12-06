@@ -238,7 +238,8 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
                 throw new InvalidOperationException(
                     $"This schema was created with position ranges {(stamp.Partitioning ? "on, " + RangeSizeText(stamp.PartitionSize) : "off")}. " +
                     $"This store has position ranges {(_options.UsesPositionPartitions ? "on, " + RangeSizeText(_options.PartitionSize) : "off")}. " +
-                    "Set PositionPartitioning and PartitionSize to the stamped values, or recreate the schema.");
+                    "Set PositionPartitioning and PartitionSize to the stamped values. " +
+                    "See docs/POSITION_RANGES.md, Changing the layout of an existing store.");
             }
         }
         else if (eventsExist)

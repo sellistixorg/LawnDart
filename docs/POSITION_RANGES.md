@@ -62,8 +62,9 @@ by partition hash (`PartitionFilter`, `QueryItem.ForPartition`,
   both tables are plain tables.
 - The choice and the size are stamped in `schema_info` (`partitioning` and
   `partition_size`) on the first `InitializeSchemaAsync`. A later open with
-  ranges turned the other way, or with a different size, is rejected. Drop
-  and recreate the schema to change the layout.
+  ranges turned the other way, or with a different size, is rejected. To
+  change the layout and keep the events, see
+  [Changing the layout of an existing store](#changing-the-layout-of-an-existing-store).
 
 ### Ranges made ahead of time
 
@@ -290,6 +291,366 @@ says ranges are off and whose tables are not row compressed, is refused.
 Recreate the database. A database created with `PositionPartitioning` set to
 false after this layout exists is a supported layout: plain tables, row
 compression, and the procedure. Format stays 7.
+
+## Changing the layout of an existing store
+
+Three settings decide how a store lays out its events. They are fixed when
+`InitializeSchemaAsync` first writes the store:
+
+| Setting | Databases | What it decides |
+| --- | --- | --- |
+| `PositionPartitioning` | SQL Server, Postgres | Whether `events` and `event_tags` are split into ranges of global position |
+| `PartitionSize` | SQL Server, Postgres | How many positions each range holds |
+| `RowCompressionOnEvents`, `RowCompressionOnEventTags`, `RowCompressionOnStreamTags` | SQL Server | Whether those tables are row compressed |
+
+Ranges and size are written to the `schema_info` stamp. Row compression is
+not stamped. The store reads it from the indexes.
+
+LawnDart does not copy events from one layout to another, and it does not
+switch the layout when you change a setting. `InitializeSchemaAsync` and
+`VerifySchemaAsync` refuse a stamp or a compression choice that does not
+match, and they name this section. Appends and reads do not compare the
+setting. Run verify before traffic so a wrong setting is caught first.
+
+| Change | What the store does |
+| --- | --- |
+| Ranges on to off, or off to on | Initialize throws, and verify reports, the stamped choice and the process choice. Nothing is written. |
+| A different `PartitionSize` with ranges on | The same refusal |
+| Row compression on or off (SQL Server) | Initialize throws, and verify reports, that row compression does not match. The store does not rebuild the indexes. |
+
+| Situation | Path |
+| --- | --- |
+| Any change, either database | A. Copy to a new store |
+| SQL Server, and you accept a maintenance window on one database | B. Rebuild in place |
+| Postgres | A. A table cannot become partitioned, or stop being partitioned, in place. |
+
+Before you start:
+
+1. Take a backup.
+2. Write down the new `PositionPartitioning`, `PartitionSize`, and, on SQL Server, the three compression options.
+3. Stop every writer. The copy has to end at one known newest position.
+4. Let the outbox drain if you use it, so no message is still waiting to be sent.
+5. Note the newest global position. The new store is right when it holds the same events and the same newest position.
+
+### Path A. Copy to a new store
+
+Create the new store beside the old one, copy every row with its original
+values, then point the app at the new store. Keep the old store until the
+new one is verified.
+
+Use a new schema name (`SchemaName`) or a new database. Do not rename the
+old schema. The partition function and scheme on SQL Server, and the
+function bodies on Postgres, are named from the schema, so a renamed schema
+fails verification.
+
+The copy keeps `global_position`, `stream_key`, `version`, `tenant_key`,
+`event_type_id`, `recorded_at`, and `event_id`. Projection checkpoints,
+outbox rows, and snapshots refer to those numbers. It also keeps the ids in
+`event_types`, `tenants`, and `tags`, because the event and tag rows store
+the ids. Set the position sequence, and on SQL Server the stream key
+sequence, above the highest copied value so the next append does not reuse
+a number.
+
+Do not copy `schema_info`. The new store writes its own stamp. On SQL
+Server, do not copy `row_version` or `append_fence`. Do not copy the
+partition function, the scheme, or the range tables. The new store creates
+its own.
+
+1. Run `InitializeSchemaAsync` on a store opened with the new settings and the new schema. It creates the tables, the stamp, and the procedure or function. It also adds the context's event names to `event_types` and the default tenant. The copy replaces `event_types` so the old ids are kept.
+2. Set the position sequence just above the old newest position. With ranges on, call `EnsurePartitionsAsync` on the new store before the event rows go in. It creates every range up to that position and two more.
+3. Copy the small tables, then streams, then `events`, then the tag tables. Copy `events` in position order, one batch at a time, and commit each batch.
+4. Run `VerifySchemaAsync` on the new store and compare the counts below.
+5. Point the app at the new schema or database and start it. The app must already know the event types, the same as any other store.
+
+#### SQL Server
+
+Replace `old_store` and `new_store` with the schema names. `events` has a
+`row_version` column that cannot be written, so list the columns. Never
+`SELECT *`.
+
+```sql
+DELETE FROM [new_store].[event_types];
+SET IDENTITY_INSERT [new_store].[event_types] ON;
+INSERT INTO [new_store].[event_types] ([id], [token])
+SELECT [id], [token] FROM [old_store].[event_types];
+SET IDENTITY_INSERT [new_store].[event_types] OFF;
+DBCC CHECKIDENT (N'new_store.event_types', RESEED);
+
+SET IDENTITY_INSERT [new_store].[tenants] ON;
+INSERT INTO [new_store].[tenants] ([tenant_key], [tenant_id])
+SELECT [tenant_key], [tenant_id] FROM [old_store].[tenants] WHERE [tenant_key] <> 0;
+SET IDENTITY_INSERT [new_store].[tenants] OFF;
+DBCC CHECKIDENT (N'new_store.tenants', RESEED);
+
+SET IDENTITY_INSERT [new_store].[tags] ON;
+INSERT INTO [new_store].[tags] ([tag_id], [tenant_key], [tag])
+SELECT [tag_id], [tenant_key], [tag] FROM [old_store].[tags];
+SET IDENTITY_INSERT [new_store].[tags] OFF;
+DBCC CHECKIDENT (N'new_store.tags', RESEED);
+
+INSERT INTO [new_store].[streams]
+    ([stream_key], [tenant_key], [stream_id], [aggregate_type], [aggregate_id],
+     [current_version], [last_global_position], [created_at], [last_event_at],
+     [event_count], [status])
+SELECT [stream_key], [tenant_key], [stream_id], [aggregate_type], [aggregate_id],
+     [current_version], [last_global_position], [created_at], [last_event_at],
+     [event_count], [status]
+FROM [old_store].[streams];
+
+INSERT INTO [new_store].[stream_tags] ([tag_id], [stream_key])
+SELECT [tag_id], [stream_key] FROM [old_store].[stream_tags];
+
+DECLARE @nextPosition bigint = (SELECT ISNULL(MAX([global_position]), 0) + 1 FROM [old_store].[events]);
+DECLARE @nextStream bigint = (SELECT ISNULL(MAX([stream_key]), 0) + 1 FROM [old_store].[streams]);
+DECLARE @positionSql nvarchar(300) = N'ALTER SEQUENCE [new_store].[event_position] RESTART WITH ' + CAST(@nextPosition AS nvarchar(20));
+DECLARE @streamSql nvarchar(300) = N'ALTER SEQUENCE [new_store].[stream_key_sequence] RESTART WITH ' + CAST(@nextStream AS nvarchar(20));
+EXEC (@positionSql);
+EXEC (@streamSql);
+```
+
+`streams.stream_key` is not an identity column. The sequence
+`stream_key_sequence` hands out the next key. `DBCC CHECKIDENT` with
+`RESEED` and no new value sets the next identity to one past the highest id
+already in the table. `NORESEED` only reports the current value.
+
+`EXEC` of a sequence change needs the text in a variable. A cast written
+inside the `EXEC` parentheses is rejected.
+
+Call `EnsurePartitionsAsync` when the new store has ranges on. Then copy
+events. Repeat the batch until the newest position is covered.
+
+```sql
+DECLARE @from bigint = 1, @to bigint = 1000000;
+
+INSERT INTO [new_store].[events]
+    ([global_position], [stream_key], [version], [recorded_at], [event_type_id],
+     [schema_version], [partition_hash], [codec_id], [tenant_key], [event_id],
+     [payload], [metadata], [tags])
+SELECT [global_position], [stream_key], [version], [recorded_at], [event_type_id],
+     [schema_version], [partition_hash], [codec_id], [tenant_key], [event_id],
+     [payload], [metadata], [tags]
+FROM [old_store].[events]
+WHERE [global_position] BETWEEN @from AND @to
+ORDER BY [global_position];
+
+INSERT INTO [new_store].[event_tags] ([tag_id], [global_position], [event_type_id])
+SELECT [tag_id], [global_position], [event_type_id]
+FROM [old_store].[event_tags]
+WHERE [global_position] BETWEEN @from AND @to
+ORDER BY [global_position];
+```
+
+If you skip `EnsurePartitionsAsync` before the copy, every row lands in the
+last range. A later call moves those rows under a schema lock. Copy every
+tenant, not only `default`. `events_readable` and the grants come from
+`InitializeSchemaAsync`. Grant the app login on the new schema as you did
+on the old one.
+
+#### Postgres
+
+Replace `old_store` and `new_store` with the schema names. The columns are
+in the same order on a partitioned table and a plain table, so `SELECT *`
+keeps them.
+
+```sql
+DELETE FROM new_store.event_types;
+INSERT INTO new_store.event_types OVERRIDING SYSTEM VALUE
+SELECT * FROM old_store.event_types;
+SELECT setval(pg_get_serial_sequence('new_store.event_types', 'id'),
+              (SELECT max(id) FROM new_store.event_types));
+
+INSERT INTO new_store.tenants SELECT * FROM old_store.tenants WHERE tenant_key <> 0;
+SELECT setval(
+    pg_get_serial_sequence('new_store.tenants', 'tenant_key'),
+    GREATEST(COALESCE((SELECT max(tenant_key) FROM new_store.tenants), 1), 1),
+    COALESCE((SELECT max(tenant_key) FROM new_store.tenants), 0) > 0);
+
+INSERT INTO new_store.tags OVERRIDING SYSTEM VALUE SELECT * FROM old_store.tags;
+SELECT setval(pg_get_serial_sequence('new_store.tags', 'tag_id'),
+              (SELECT max(tag_id) FROM new_store.tags));
+
+INSERT INTO new_store.streams OVERRIDING SYSTEM VALUE SELECT * FROM old_store.streams;
+SELECT setval(pg_get_serial_sequence('new_store.streams', 'stream_key'),
+              (SELECT max(stream_key) FROM new_store.streams));
+INSERT INTO new_store.stream_tags SELECT * FROM old_store.stream_tags;
+
+SELECT setval('new_store.event_position',
+              (SELECT max(global_position) FROM old_store.events), true);
+```
+
+`event_types.id`, `tags.tag_id`, and `streams.stream_key` are
+`GENERATED ALWAYS` identity columns. The insert is refused without
+`OVERRIDING SYSTEM VALUE`. `tenants.tenant_key` is `GENERATED BY DEFAULT`.
+Key 0, the default tenant, is already in the new store, so the copy skips
+it. When that is the only tenant, `max(tenant_key)` is 0 and `setval` of 0
+is rejected. The statement above leaves the next tenant key at 1 in that
+case, and one past the highest copied key otherwise.
+
+An identity does not move when you insert explicit ids. Without `setval`
+the next tag or stream reuses an id.
+
+Call `EnsurePartitionsAsync` when the new store has ranges on. A row whose
+position has no range yet is refused. Then:
+
+```sql
+INSERT INTO new_store.events
+SELECT * FROM old_store.events
+WHERE global_position BETWEEN 1 AND 1000000
+ORDER BY global_position;
+
+INSERT INTO new_store.event_tags
+SELECT * FROM old_store.event_tags
+WHERE global_position BETWEEN 1 AND 1000000
+ORDER BY global_position;
+
+ANALYZE new_store.events;
+ANALYZE new_store.event_tags;
+ANALYZE new_store.streams;
+ANALYZE new_store.stream_tags;
+```
+
+Repeat the inserts until the newest position is covered. Each range table
+is created with the store's own storage settings. Do not create range
+tables by hand.
+
+#### Check the copy
+
+```sql
+SELECT COUNT(*), MIN(global_position), MAX(global_position) FROM new_store.events;
+SELECT COUNT(*) FROM new_store.event_tags;
+SELECT COUNT(*), SUM(event_count), MAX(current_version) FROM new_store.streams;
+SELECT tenant_key, COUNT(*) FROM new_store.events GROUP BY tenant_key;
+```
+
+Run the same statements on the old store. Then `VerifySchemaAsync` on the
+new store, and read a stream, a tag, a type, and, when tenants share the
+store, all tenants.
+
+### Path B. Rebuild in place (SQL Server only)
+
+The tables stay where they are. The rebuild rewrites `events` and
+`event_tags` while the app is stopped. An offline rebuild holds a schema
+lock for the whole run, so reads and appends wait. An online rebuild
+(`ONLINE = ON`) is not in every edition. Stop the app for either. The
+rebuild writes a full copy of each index to the log and needs space for
+that copy.
+
+`VerifySchemaAsync` accepts the result when the stamp, the indexes, the
+partition function and scheme, and the procedure match a fresh store with
+the new settings. `InitializeSchemaAsync` replaces
+`ensure_event_partitions` with the body for those settings. It does not
+move rows and it does not switch the layout by itself.
+
+Names: `pf_{schema}_{events table}_position` and
+`ps_{schema}_{events table}_position`. For schema `dbo` and table `events`
+that is `pf_dbo_events_position` and `ps_dbo_events_position`.
+
+#### Row compression
+
+Rebuild every index. `ROW` turns compression on. `NONE` turns it off. The
+store checks `events`, `event_tags`, and `stream_tags`, so all three tables
+are in the statement. The stamp does not change. Set the three options to
+match, then `InitializeSchemaAsync`, `EnsurePartitionsAsync`, and
+`VerifySchemaAsync`.
+
+```sql
+ALTER INDEX ALL ON [dbo].[events] REBUILD WITH (DATA_COMPRESSION = NONE);
+ALTER INDEX ALL ON [dbo].[event_tags] REBUILD WITH (DATA_COMPRESSION = NONE);
+ALTER INDEX ALL ON [dbo].[stream_tags] REBUILD WITH (DATA_COMPRESSION = NONE);
+```
+
+A rebuild of the clustered index alone leaves the other indexes as they
+were.
+
+#### Ranges on to off
+
+Rebuild both tables and every index onto `PRIMARY`. Keep the compression
+you want. With `Tenancy.Shared`, `ix_events_tenant` is present and has to
+move with the others. A clustered rebuild does not move the other indexes,
+so each index has its own statement. The keys stay as they are.
+
+```sql
+CREATE UNIQUE CLUSTERED INDEX [pk_events] ON [dbo].[events] ([global_position])
+    WITH (DROP_EXISTING = ON, DATA_COMPRESSION = ROW) ON [PRIMARY];
+CREATE NONCLUSTERED INDEX [ix_events_stream] ON [dbo].[events] ([stream_key], [version])
+    INCLUDE ([event_type_id], [schema_version], [codec_id], [recorded_at])
+    WITH (DROP_EXISTING = ON, DATA_COMPRESSION = ROW) ON [PRIMARY];
+CREATE NONCLUSTERED INDEX [ix_events_type] ON [dbo].[events] ([event_type_id], [global_position])
+    WITH (DROP_EXISTING = ON, DATA_COMPRESSION = ROW) ON [PRIMARY];
+CREATE NONCLUSTERED INDEX [ix_events_tenant] ON [dbo].[events] ([tenant_key], [global_position])
+    WITH (DROP_EXISTING = ON, DATA_COMPRESSION = ROW) ON [PRIMARY];
+CREATE UNIQUE CLUSTERED INDEX [pk_event_tags] ON [dbo].[event_tags] ([tag_id], [global_position])
+    WITH (DROP_EXISTING = ON, DATA_COMPRESSION = ROW) ON [PRIMARY];
+CREATE NONCLUSTERED INDEX [ix_event_tags_type] ON [dbo].[event_tags] ([tag_id], [event_type_id], [global_position])
+    WITH (DROP_EXISTING = ON, DATA_COMPRESSION = ROW) ON [PRIMARY];
+```
+
+`ix_events_tenant` is only there for `Tenancy.Shared`. Omit that statement
+when the index is not in the store.
+
+Update the stamp, set `PositionPartitioning` to false, and run
+`InitializeSchemaAsync`, `EnsurePartitionsAsync`, and `VerifySchemaAsync`.
+
+```sql
+UPDATE [dbo].[schema_info]
+SET [partitioning] = 0, [partition_size] = NULL, [updated_at] = SYSUTCDATETIME()
+WHERE [component] = N'events';
+```
+
+The old function and scheme are not checked when ranges are off. Drop them
+when nothing uses them: `DROP PARTITION SCHEME`, then
+`DROP PARTITION FUNCTION`.
+
+#### Ranges off to on, or a different size
+
+A different size uses the same steps. The boundaries live in the partition
+function. Turn ranges off first when a function is already there, drop it,
+then create the new one.
+
+The first boundaries are `1`, `PartitionSize + 1`, and `2 * PartitionSize + 1`.
+The numbers below are the default size, 100,000,000.
+
+```sql
+CREATE PARTITION FUNCTION [pf_dbo_events_position] (BIGINT)
+    AS RANGE RIGHT FOR VALUES (1, 100000001, 200000001);
+CREATE PARTITION SCHEME [ps_dbo_events_position]
+    AS PARTITION [pf_dbo_events_position] ALL TO ([PRIMARY]);
+```
+
+Rebuild the indexes with the same statements as ranges on to off, and end
+each one with `ON [ps_dbo_events_position]([global_position])` instead of
+`ON [PRIMARY]`. Move the clustered index first.
+
+```sql
+UPDATE [dbo].[schema_info]
+SET [partitioning] = 1, [partition_size] = 100000000, [updated_at] = SYSUTCDATETIME()
+WHERE [component] = N'events';
+```
+
+Set `PositionPartitioning` and `PartitionSize` and run
+`InitializeSchemaAsync`. Every row still sits in the last range. Call
+`EnsurePartitionsAsync` while the app is stopped. It creates each missing
+range and moves the rows. Run `VerifySchemaAsync` again.
+
+### After the change
+
+Projection checkpoints keep working when positions were kept, which these
+steps do. If a copy used another method and positions changed, every
+checkpoint above the new newest position is wrong. `RebuildAsync` clears
+the checkpoint and the stored views on a single node, and the projection
+reads from the start. A subscription that saved a position in your own code
+has the same rule: keep the positions and it resumes on the new store.
+
+Snapshots are a cache. Leave the new snapshot tables empty, or copy them
+only when positions and stream keys were kept.
+
+Drain the outbox before the copy. A pending row stores the global position
+and the stream id. Copy pending rows only when you must, and keep them as
+they are. Copy the inbox when a message id from before the change must
+still be recognized.
+
+Keep the old store, and do not write to it, until the new one has run for
+as long as you need. Then drop it.
 
 ## Related
 
