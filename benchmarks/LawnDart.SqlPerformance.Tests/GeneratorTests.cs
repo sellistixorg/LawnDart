@@ -77,12 +77,32 @@ public sealed class GeneratorTests
     }
 
     [Fact]
-    public void Workload_set_accepts_all_and_entity_reads()
+    public void Workload_set_accepts_all_entity_reads_and_outbox()
     {
         Assert.Equal(WorkloadSet.All, WorkloadSets.Parse(null));
         Assert.Equal(WorkloadSet.All, WorkloadSets.Parse("all"));
         Assert.Equal(WorkloadSet.EntityReads, WorkloadSets.Parse("entity-reads"));
+        Assert.Equal(WorkloadSet.Outbox, WorkloadSets.Parse("outbox"));
+        Assert.Equal(WorkloadSet.Outbox, WorkloadSets.Parse("OUTBOX"));
         Assert.Throws<ArgumentException>(() => WorkloadSets.Parse("appends"));
+    }
+
+    [Fact]
+    public void Outbox_cases_keep_the_planned_shape()
+    {
+        Assert.Equal([1, 8, 16], OutboxWork.AppendWriters);
+        Assert.Equal(100, OutboxWork.ClaimBatch);
+        Assert.Equal(100_000, OutboxWork.ClaimBacklog);
+        Assert.Equal(50_000, OutboxWork.DrainBacklog);
+        Assert.Equal(1_000_000, OutboxWork.SentRows);
+        Assert.Equal(1_000, OutboxWork.PendingBehindSent);
+        Assert.Equal(1, OutboxWork.NextVersion(-1, 1));
+        Assert.Equal(100, OutboxWork.NextVersion(-1, 100));
+        Assert.Equal(200, OutboxWork.NextVersion(100, 100));
+        Assert.Equal(82, OutboxWork.NextVersion(32, 50));
+        Assert.Equal(100_000, OutboxWork.RowsFor(50, OutboxWork.ClaimBacklog));
+        Assert.Equal(200_000, OutboxWork.RowsFor(2_000, OutboxWork.ClaimBacklog));
+        Assert.Equal(50_000, OutboxWork.RowsFor(1, OutboxWork.DrainBacklog));
     }
 
     [Fact]

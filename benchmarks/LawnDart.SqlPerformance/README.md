@@ -37,7 +37,7 @@ dotnet run --project benchmarks/LawnDart.SqlPerformance -c Release -- run --from
 
 `--samples` sets how many operations a case records. Catch-up still reads the loaded log.
 
-`--cases entity-reads` runs only the usual entity-read cases listed below. The default is all cases.
+`--cases entity-reads` runs only the usual entity-read cases listed below. `--cases outbox` runs only the outbox cases. The default is all cases.
 
 The result file is under `results/`. It records the commit, the database, the size, and the timings.
 
@@ -71,6 +71,15 @@ Catch-up:
 
 - `batch 1000` and `batch 5000`. Read the log in pages of that size.
 - `subscription poll`. One event is appended while another transaction is open. The subscription then waits until that transaction ends. The recorded time and the throughput are that wait. The open transaction and the append are outside the throughput.
+
+## Outbox
+
+These cases run in their own context with the outbox on. The loaded event log stays as the other cases left it. The backlogs are fixed. They do not follow `--size`.
+
+- `outbox append 1`, `outbox append 8`, and `outbox append 16`. That many streams each append one event per round, at the same time. Every event carries an outbound notice, so the append writes an outbox row. The harness writes an untimed series on the first stream before these cases, so the timed appends are not the first use of that path.
+- `outbox claim 100`. One `GetUnprocessedAsync(100)` against 100,000 pending rows. When the sample count needs more rows than that, the harness appends the extra pending rows so each sample still returns 100.
+- `outbox drain`. One processor batch of 100 against a backlog of 50,000 pending rows. The batch claims, publishes, and marks. The publisher counts the rows. When the sample count needs more rows than 50,000, the harness appends the extra pending rows.
+- `outbox claim behind sent`. One `GetUnprocessedAsync(100)` with 1,000 pending rows behind 1,000,000 sent rows. The claim lease is zero, so each sample claims against that same backlog.
 
 ## Compare
 

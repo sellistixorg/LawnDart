@@ -94,7 +94,8 @@ internal sealed class OperationLog
 internal enum WorkloadSet
 {
     All,
-    EntityReads
+    EntityReads,
+    Outbox
 }
 
 internal static class WorkloadSets
@@ -105,7 +106,9 @@ internal static class WorkloadSets
             return WorkloadSet.All;
         if (text.Equals("entity-reads", StringComparison.OrdinalIgnoreCase))
             return WorkloadSet.EntityReads;
-        throw new ArgumentException("Cases must be all or entity-reads.");
+        if (text.Equals("outbox", StringComparison.OrdinalIgnoreCase))
+            return WorkloadSet.Outbox;
+        throw new ArgumentException("Cases must be all, entity-reads, or outbox.");
     }
 }
 
@@ -153,6 +156,9 @@ internal static class Workloads
             return results;
         }
 
+        if (workloads == WorkloadSet.Outbox)
+            return await OutboxWork.RunAsync(endpoint, samples, cancellationToken).ConfigureAwait(false);
+
         var streams = catalog.Streams.Where(stream => stream.Id != catalog.HotStreamId).ToList();
         var loadStreams = streams.Where(stream => stream.SnapshotVersion > 0 && stream.SnapshotVersion < stream.Version).ToList();
         if (loadStreams.Count < 1 || streams.Count < WriteSelection.StreamWriterCounts[^1])
@@ -175,6 +181,7 @@ internal static class Workloads
         var trials = fullCatchUp ? Math.Max(1, samples) : 1;
         results.Add(await PollAsync(endpoint, log, subscriptions, trials, cancellationToken).ConfigureAwait(false));
         results.AddRange(await EntityReadsAsync(endpoint, log, catalog, samples, cancellationToken).ConfigureAwait(false));
+        results.AddRange(await OutboxWork.RunAsync(endpoint, samples, cancellationToken).ConfigureAwait(false));
         return results;
     }
 
