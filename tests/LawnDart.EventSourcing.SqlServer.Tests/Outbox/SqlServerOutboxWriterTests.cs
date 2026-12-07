@@ -1,3 +1,4 @@
+using System.Xml.Linq;
 using LawnDart.EventSourcing.SqlServer;
 using LawnDart.EventSourcing.SqlServer.EventStore;
 using LawnDart.EventSourcing.SqlServer.Outbox;
@@ -411,7 +412,21 @@ public class SqlServerOutboxWriterTests : IAsyncLifetime
             connection);
         var xml = (string?)await plan.ExecuteScalarAsync();
         Assert.False(string.IsNullOrEmpty(xml));
-        Assert.Contains("ix_outbox_pending", xml, StringComparison.OrdinalIgnoreCase);
+        Assert.True(PlanUsesPendingIndex(xml!));
+    }
+
+    private static bool PlanUsesPendingIndex(string xml)
+    {
+        var document = XDocument.Parse(xml);
+        XNamespace showplan = "http://schemas.microsoft.com/sqlserver/2004/07/showplan";
+        return document.Descendants(showplan + "RelOp").Any(op =>
+        {
+            var physical = op.Attribute("PhysicalOp")?.Value;
+            if (physical is not ("Index Seek" or "Index Scan"))
+                return false;
+            return op.Descendants(showplan + "Object").Any(item =>
+                string.Equals(item.Attribute("Index")?.Value, "[ix_outbox_pending]", StringComparison.OrdinalIgnoreCase));
+        });
     }
 
     private static async Task<DateTime> ReadDatabaseNowAsync(SqlConnection connection)

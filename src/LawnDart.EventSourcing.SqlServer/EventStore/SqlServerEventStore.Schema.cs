@@ -15,6 +15,24 @@ public partial class SqlServerEventStore
     /// <summary>Format stamp table. One row per event store, named by its events table.</summary>
     internal const string SchemaInfoTableName = "schema_info";
 
+    /// <summary>
+    /// Creates <c>schema_info</c>. The event store and the outbox writer share this statement.
+    /// </summary>
+    /// <param name="qualified">Schema-qualified table name.</param>
+    /// <returns>The <c>CREATE TABLE</c> statement.</returns>
+    internal static string SchemaInfoTableSql(string qualified)
+        => $"""
+            CREATE TABLE {qualified} (
+                [component] NVARCHAR(128) COLLATE {TagCollation} NOT NULL,
+                [format] INT NOT NULL,
+                [partition_count] INT NOT NULL,
+                [partitioning] BIT NOT NULL,
+                [updated_at] DATETIME2 NOT NULL,
+                [partition_size] BIGINT NULL,
+                CONSTRAINT {SqlIdentifier.Quote("pk_" + SchemaInfoTableName)} PRIMARY KEY CLUSTERED ([component])
+            );
+            """;
+
     /// <summary>Tenant text to whole-number key. Key 0 is the reserved <c>default</c> tenant.</summary>
     internal const string TenantsTableName = "tenants";
 
@@ -158,17 +176,7 @@ public partial class SqlServerEventStore
             );
             """);
 
-        yield return IfNoTable(_qSchemaInfo, $"""
-            CREATE TABLE {_qSchemaInfo} (
-                [component] NVARCHAR(128) COLLATE {TagCollation} NOT NULL,
-                [format] INT NOT NULL,
-                [partition_count] INT NOT NULL,
-                [partitioning] BIT NOT NULL,
-                [updated_at] DATETIME2 NOT NULL,
-                [partition_size] BIGINT NULL,
-                CONSTRAINT {Constraint("pk_", SchemaInfoTableName)} PRIMARY KEY CLUSTERED ([component])
-            );
-            """);
+        yield return IfNoTable(_qSchemaInfo, SchemaInfoTableSql(_qSchemaInfo));
 
         yield return IfNoTable(_qTenants, $"""
             CREATE TABLE {_qTenants} (

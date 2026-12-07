@@ -85,6 +85,28 @@ public sealed class PostgresSchemaCheckTests(PostgresSchemaCheckFixture fixture)
     }
 
     [Fact]
+    public async Task VerifySchemaAsync_MismatchesWhenAnOutboxIndexIsMissing()
+    {
+        var bundle = await fixture.CreateAsync("chk_outbox_idx");
+        var pending = LawnDart.EventSourcing.Postgres.PgIdentifier.Qualify(bundle.Schema, "ix_outbox_pending");
+        var sent = LawnDart.EventSourcing.Postgres.PgIdentifier.Qualify(bundle.Schema, "ix_outbox_sent");
+        await fixture.ExecuteAsync($"""
+            DROP INDEX {pending};
+            DROP INDEX {sent};
+            """);
+
+        var store = await bundle.Store.VerifySchemaAsync();
+        var writer = await bundle.Outbox.VerifySchemaAsync();
+
+        Assert.False(store.Matches);
+        Assert.False(writer.Matches);
+        Assert.Contains("ix_outbox_pending", store.Missing);
+        Assert.Contains("ix_outbox_sent", store.Missing);
+        Assert.Contains("ix_outbox_pending", writer.Missing);
+        Assert.Contains("ix_outbox_sent", writer.Missing);
+    }
+
+    [Fact]
     public async Task VerifySchemaAsync_MismatchesWhenTheTagRegistryIsMissing()
     {
         var bundle = await fixture.CreateAsync("chk_tagreg");

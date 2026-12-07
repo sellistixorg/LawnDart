@@ -37,6 +37,14 @@ public class InMemoryOutboxPositionTests
         await zero.MarkAsProcessedAsync(1);
         Assert.Empty(zero.Snapshot());
 
+        await zero.WriteAsync(Message(Guid.NewGuid(), 9));
+        await zero.MarkAsDeadLetteredAsync(9);
+        await zero.MarkAsProcessedAsync(9);
+        var dead = Assert.Single(zero.Snapshot());
+        Assert.Equal(9, dead.SequencePosition);
+        Assert.NotNull(dead.DeadLetteredAt);
+        Assert.Null(dead.ProcessedAt);
+
         var sweep = new InMemoryOutboxWriter(sentRetention: TimeSpan.FromMinutes(5));
         await sweep.WriteAsync(Message(Guid.NewGuid(), 1));
         await sweep.WriteAsync(Message(Guid.NewGuid(), 2));

@@ -80,8 +80,8 @@ These cases run in their own context with the outbox on. The loaded event log st
 - `outbox claim 100`. One `GetUnprocessedAsync(100)` against 100,000 pending rows. When the sample count needs more rows than that, the harness appends the extra pending rows so each sample still returns 100.
 - `outbox drain`. One processor batch of 100 against a backlog of 50,000 pending rows. The batch claims, publishes, and marks. The publisher counts the rows. When the sample count needs more rows than 50,000, the harness appends the extra pending rows.
 - `outbox claim behind sent`. One `GetUnprocessedAsync(100)` with 1,000 pending rows behind 1,000,000 sent rows. The claim lease is zero, so each sample claims against that same backlog.
-- `outbox sweep 1000`. One `DeleteSentAsync` batch of 1,000 over a fixed backlog of expired sent rows. It runs after the cases above, on its own schema.
-- `outbox steady size`. Writes, claims, and sends 1,000,000 messages with retention zero, and again with a short retention. It records the table size and each index size after 100,000 messages and after 1,000,000 messages. It runs on its own schemas.
+- `outbox sweep 1000`. One `DeleteSentAsync` batch of 1,000. The harness seeds one expired batch for each sample. It runs after the cases above, on its own schema.
+- `outbox steady size`. Writes, claims, and sends 1,000,000 messages with retention zero, and again with a short retention. It records the table size and each index size after 100,000 messages and after 1,000,000 messages. On Postgres a vacuum runs before each size reading. It runs on its own schemas.
 
 ## Compare
 

@@ -710,6 +710,10 @@ public abstract class OutboxContractTests : BackendContractSuite
         var pending = Assert.Single(await writer.GetUnprocessedAsync(10));
         Assert.Equal(2, pending.SequencePosition);
         Assert.Equal(3, Assert.Single(await writer.GetDeadLetteredAsync(10)).SequencePosition);
+
+        await writer.MarkAsProcessedAsync(3);
+        Assert.Equal(2, await OutboxRows.CountAsync(writer));
+        Assert.Equal(3, Assert.Single(await writer.GetDeadLetteredAsync(10)).SequencePosition);
     }
 
     [ContractFact]

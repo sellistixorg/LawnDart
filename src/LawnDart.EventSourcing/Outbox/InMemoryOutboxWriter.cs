@@ -147,7 +147,10 @@ public sealed class InMemoryOutboxWriter : IOutboxWriter
             if (_byPosition.TryGetValue(sequencePosition, out var message))
             {
                 if (OutboxRetention.DeletesOnMark(_sentRetention))
-                    Remove(message);
+                {
+                    if (message.DeadLetteredAt is null)
+                        Remove(message);
+                }
                 else
                     message.ProcessedAt = DateTime.UtcNow;
             }

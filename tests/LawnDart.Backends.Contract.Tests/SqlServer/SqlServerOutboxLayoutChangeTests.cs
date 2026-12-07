@@ -63,8 +63,8 @@ public sealed class SqlServerOutboxLayoutChangeTests(SqlServerContractFixture fi
                 await drop.ExecuteNonQueryAsync();
 
             await using (var create = new SqlCommand($"""
-                CREATE TABLE [{schema}].[outbox] (
-                    Id UNIQUEIDENTIFIER NOT NULL PRIMARY KEY,
+                CREATE TABLE [{schema}].[Outbox] (
+                    Id UNIQUEIDENTIFIER PRIMARY KEY,
                     EventType NVARCHAR(500) NOT NULL,
                     SchemaVersion INT NOT NULL,
                     CodecId TINYINT NOT NULL,
@@ -79,13 +79,23 @@ public sealed class SqlServerOutboxLayoutChangeTests(SqlServerContractFixture fi
                     SequencePosition BIGINT NOT NULL,
                     DeadLetteredAt DATETIME2 NULL,
                     ClaimedUntil DATETIME2 NULL,
-                    PublishedTo BIGINT NOT NULL DEFAULT 0
+                    PublishedTo BIGINT NOT NULL CONSTRAINT [DF_Outbox_PublishedTo] DEFAULT 0
                 );
+                CREATE INDEX [IX_Outbox_ProcessedAt_SequencePosition]
+                ON [{schema}].[Outbox](ProcessedAt, SequencePosition)
+                WHERE ProcessedAt IS NULL;
+                CREATE INDEX [IX_Outbox_CreatedAt]
+                ON [{schema}].[Outbox](CreatedAt);
+                EXEC sys.sp_addextendedproperty
+                    @name = N'LawnDart_OutboxSchemaFormat',
+                    @value = N'3',
+                    @level0type = N'SCHEMA', @level0name = N'{schema}',
+                    @level1type = N'TABLE', @level1name = N'Outbox';
                 """, connection))
                 await create.ExecuteNonQueryAsync();
 
             await using (var insert = new SqlCommand($"""
-                INSERT INTO [{schema}].[outbox] (
+                INSERT INTO [{schema}].[Outbox] (
                     Id, EventType, SchemaVersion, CodecId, Payload, Metadata, CreatedAt,
                     Attempts, StreamId, SequencePosition, PublishedTo)
                 VALUES (@id, N'notice', 1, 1, 0x7B7D, @meta, SYSUTCDATETIME(), 3, @stream, 42, 5);
@@ -103,6 +113,7 @@ public sealed class SqlServerOutboxLayoutChangeTests(SqlServerContractFixture fi
         }
 
         await store.InitializeSchemaAsync();
+        Assert.True((await store.VerifySchemaAsync()).Matches);
         await using (var connection = new SqlConnection(fixture.ConnectionString))
         {
             await connection.OpenAsync();
@@ -121,6 +132,7 @@ public sealed class SqlServerOutboxLayoutChangeTests(SqlServerContractFixture fi
         }
 
         var writer = new SqlServerOutboxWriter(fixture.ConnectionString, schemaName: schema, claimLease: TimeSpan.Zero);
+        Assert.True((await writer.VerifySchemaAsync()).Matches);
         var row = Assert.Single(await writer.GetUnprocessedAsync(10));
         Assert.Equal(42, row.SequencePosition);
         Assert.Equal(eventId, row.Id);

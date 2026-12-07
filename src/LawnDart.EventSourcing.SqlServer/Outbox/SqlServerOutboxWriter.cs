@@ -109,6 +109,7 @@ public class SqlServerOutboxWriter : IOutboxWriter
     /// <summary>
     /// Writes a message using an existing connection and optional transaction.
     /// This allows outbox writes to participate in the event store transaction.
+    /// <see cref="OutboxMessage.SequencePosition"/> must be the event's stored position.
     /// </summary>
     public async Task WriteAsync(
         SqlConnection connection,
@@ -211,7 +212,8 @@ public class SqlServerOutboxWriter : IOutboxWriter
         var sql = OutboxRetention.DeletesOnMark(_sentRetention)
             ? $@"
             DELETE FROM {_qualifiedTableName}
-            WHERE global_position = @Position"
+            WHERE global_position = @Position
+              AND dead_lettered_at IS NULL"
             : $@"
             UPDATE {_qualifiedTableName}
             SET processed_at = SYSUTCDATETIME(),

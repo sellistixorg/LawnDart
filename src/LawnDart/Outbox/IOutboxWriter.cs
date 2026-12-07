@@ -10,7 +10,8 @@ public interface IOutboxWriter
 {
     /// <summary>
     /// Writes an outbox message to the outbox table.
-    /// This should be done in the same transaction as the event store append.
+    /// Do this in the same transaction as the event store append.
+    /// <see cref="OutboxMessage.SequencePosition"/> must be the event's stored position.
     /// </summary>
     /// <param name="message">Outbox message to write.</param>
     /// <param name="cancellationToken">Cancellation token.</param>

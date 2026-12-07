@@ -62,6 +62,8 @@ changes to the public API.
 
 ### Fixed
 
+- Keeping pending rows on Postgres deletes the outbox stamp and renames the old pending index and primary key before initialize. The steps are on the outbox page.
+- `TimeSpan.Zero` sent retention does not delete a dead-lettered row when that row is marked processed.
 - The Postgres event store no longer scans from position zero on its first read after startup when establishing the read horizon; it starts from the highest committed position once active transactions on the initial snapshot finish, keeping the same uncommitted-event guarantees.
 - `InMemoryOutboxWriter.GetUnprocessedAsync` and `GetDeadLetteredAsync` now return copies of stored `OutboxMessage` rows instead of live references, so `OutboxProcessor` counts attempts the same way as SQL Server and Postgres and dead-letters after the configured attempt limit.
 - A hand-registered `MessageSubscription` without an `AddReactor` or `AddEventProcessor` subscriber no longer skips the startup listener check. The check probes the transport and warns or throws as configured.

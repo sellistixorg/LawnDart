@@ -33,7 +33,6 @@ internal static class OutboxWork
     internal const string SteadyZeroSchema = "ob_steady_zero";
     internal const string SteadyShortSchema = "ob_steady_short";
     internal const int SweepBatch = 1000;
-    internal const int SweepBacklog = 10_000;
     internal const int SteadyTotal = 1_000_000;
     internal const int SteadyCheckpoint = 100_000;
 
@@ -341,10 +340,11 @@ internal static class OutboxWork
         try
         {
             var word = Engines.Word(endpoint.Kind);
-            await AppendManyAsync(session.Log, endpoint.Kind, "w", SweepBacklog, word + " outbox sweep 1000 seeded", cancellationToken).ConfigureAwait(false);
-            await SendAllAsync(session.Writer, SweepBacklog, word + " outbox sweep 1000 marked", cancellationToken).ConfigureAwait(false);
-            await StoreFactory.RefreshOutboxStatisticsAsync(endpoint, SweepSchema, cancellationToken).ConfigureAwait(false);
             var rounds = Math.Max(1, samples);
+            var backlog = rounds * SweepBatch;
+            await AppendManyAsync(session.Log, endpoint.Kind, "w", backlog, word + " outbox sweep 1000 seeded", cancellationToken).ConfigureAwait(false);
+            await SendAllAsync(session.Writer, backlog, word + " outbox sweep 1000 marked", cancellationToken).ConfigureAwait(false);
+            await StoreFactory.RefreshOutboxStatisticsAsync(endpoint, SweepSchema, cancellationToken).ConfigureAwait(false);
             var operations = new OperationLog();
             operations.Start();
             for (var round = 0; round < rounds; round++)

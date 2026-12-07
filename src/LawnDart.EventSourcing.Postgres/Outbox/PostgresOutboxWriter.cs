@@ -103,6 +103,7 @@ public sealed class PostgresOutboxWriter : IOutboxWriter
 
     /// <summary>
     /// Writes one row on an open connection. Appends do not call this. The append statement writes those rows.
+    /// <see cref="OutboxMessage.SequencePosition"/> must be the event's stored position.
     /// </summary>
     public async Task WriteAsync(
         NpgsqlConnection connection,
@@ -186,6 +187,7 @@ public sealed class PostgresOutboxWriter : IOutboxWriter
             ? $"""
             DELETE FROM {_qualifiedTableName}
             WHERE global_position = @position
+              AND dead_lettered_at IS NULL
             """
             : $"""
             UPDATE {_qualifiedTableName}

@@ -177,10 +177,10 @@ internal static class SqlServerOutboxSchema
             problems.Add("unique index on event_id");
 
         var pendingFilter = reader.IsDBNull(2) ? "" : reader.GetString(2);
-        if (!FilterMatches(pendingFilter, "processed_at", "IS NULL", "dead_lettered_at", "IS NULL"))
+        if (!FilterMatches(pendingFilter, "processed_at IS NULL", "dead_lettered_at IS NULL"))
             problems.Add(PendingIndex(table) + " filter");
         var sentFilter = reader.IsDBNull(3) ? "" : reader.GetString(3);
-        if (!FilterMatches(sentFilter, "processed_at", "IS NOT NULL"))
+        if (!FilterMatches(sentFilter, "processed_at IS NOT NULL"))
             problems.Add(SentIndex(table) + " filter");
         if (!reader.IsDBNull(4) && reader.GetInt32(4) > 0)
             problems.Add("IX_" + table + "_CreatedAt");
@@ -188,14 +188,18 @@ internal static class SqlServerOutboxSchema
 
     private static bool FilterMatches(string filter, params string[] parts)
     {
-        var text = filter.Replace("[", "", StringComparison.Ordinal).Replace("]", "", StringComparison.Ordinal);
+        var text = filter
+            .Replace("[", "", StringComparison.Ordinal)
+            .Replace("]", "", StringComparison.Ordinal)
+            .Replace("(", "", StringComparison.Ordinal)
+            .Replace(")", "", StringComparison.Ordinal);
         foreach (var part in parts)
         {
             if (!text.Contains(part, StringComparison.OrdinalIgnoreCase))
                 return false;
         }
 
-        return parts.Length > 0 && text.Length > 0;
+        return true;
     }
 
     private static string LockSql(string schema, string table)
@@ -220,15 +224,7 @@ internal static class SqlServerOutboxSchema
         => $"""
             IF OBJECT_ID(N'{SqlIdentifier.Literal(schemaInfo)}', N'U') IS NULL
             BEGIN
-                CREATE TABLE {schemaInfo} (
-                    [component] NVARCHAR(128) COLLATE {SqlServerEventStore.TagCollation} NOT NULL,
-                    [format] INT NOT NULL,
-                    [partition_count] INT NOT NULL,
-                    [partitioning] BIT NOT NULL,
-                    [updated_at] DATETIME2 NOT NULL,
-                    [partition_size] BIGINT NULL,
-                    CONSTRAINT {SqlIdentifier.Quote("pk_" + SqlServerEventStore.SchemaInfoTableName)} PRIMARY KEY CLUSTERED ([component])
-                );
+                {SqlServerEventStore.SchemaInfoTableSql(schemaInfo)}
             END
             """;
 

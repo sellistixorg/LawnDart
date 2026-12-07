@@ -30,7 +30,7 @@ public sealed class IncompatibleOutboxSchemaException : InvalidOperationExceptio
     private static string BuildMessage(string tableName, int? foundFormat, int requiredFormat)
     {
         var found = foundFormat is null
-            ? "no outbox row in schema_info"
+            ? "no format stamp"
             : $"'{foundFormat}'";
         return
             $"Outbox table '{tableName}' is not LawnDart outbox schema format {requiredFormat} " +

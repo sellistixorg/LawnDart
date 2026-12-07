@@ -450,7 +450,9 @@ The new table is empty.
 
 Rename the old table, initialize, and copy. The copy below is the previous
 SQL Server shape (`Id`, `SequencePosition`) and the previous Postgres shape
-(`id`, `sequence_position`).
+(`id`, `sequence_position`). On Postgres, the old pending index and the
+primary key keep their names, and the outbox stamp stays. Rename those and
+delete the stamp before you initialize.
 
 SQL Server:
 
@@ -476,6 +478,9 @@ Postgres:
 
 ```sql
 ALTER TABLE lawndart.outbox RENAME TO outbox_old;
+ALTER INDEX lawndart.ix_outbox_pending RENAME TO ix_outbox_old_pending;
+ALTER TABLE lawndart.outbox_old RENAME CONSTRAINT outbox_pkey TO outbox_old_pkey;
+DELETE FROM lawndart.schema_info WHERE component = 'outbox';
 ```
 
 Initialize, then:

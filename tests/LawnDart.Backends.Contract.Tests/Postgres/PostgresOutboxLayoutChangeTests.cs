@@ -51,9 +51,9 @@ public sealed class PostgresOutboxLayoutChangeTests(PostgresContractFixture fixt
         await using (var connection = new NpgsqlConnection(fixture.AdminConnectionString))
         {
             await connection.OpenAsync();
-            await using (var prepare = new NpgsqlCommand($"""
+            await using (var oldShape = new NpgsqlCommand($"""
                 DROP TABLE {Pg(schema)}.outbox;
-                DELETE FROM {Pg(schema)}.schema_info WHERE component = 'outbox';
+                UPDATE {Pg(schema)}.schema_info SET format = 2 WHERE component = 'outbox';
                 CREATE TABLE {Pg(schema)}.outbox (
                     id uuid PRIMARY KEY,
                     event_type text NOT NULL,
@@ -72,21 +72,42 @@ public sealed class PostgresOutboxLayoutChangeTests(PostgresContractFixture fixt
                     claimed_until timestamptz NULL,
                     published_to bigint NOT NULL DEFAULT 0
                 );
+                CREATE INDEX ix_outbox_pending
+                ON {Pg(schema)}.outbox (sequence_position)
+                WHERE processed_at IS NULL AND dead_lettered_at IS NULL;
+                ALTER TABLE {Pg(schema)}.outbox SET (
+                    autovacuum_vacuum_scale_factor = 0.01,
+                    autovacuum_vacuum_threshold = 1000,
+                    autovacuum_analyze_scale_factor = 0.02,
+                    autovacuum_analyze_threshold = 1000
+                );
+                """, connection))
+                await oldShape.ExecuteNonQueryAsync();
+
+            await using (var insert = new NpgsqlCommand($"""
                 INSERT INTO {Pg(schema)}.outbox (
                     id, event_type, schema_version, codec_id, payload, metadata, created_at,
                     attempts, stream_id, sequence_position, published_to)
                 VALUES (@id, 'notice', 1, 1, decode('7b7d', 'hex'), @meta::jsonb, clock_timestamp(), 3, @stream, 42, 5);
-                ALTER TABLE {Pg(schema)}.outbox RENAME TO outbox_old;
                 """, connection))
             {
-                prepare.Parameters.AddWithValue("id", eventId);
-                prepare.Parameters.AddWithValue("meta", "{}");
-                prepare.Parameters.AddWithValue("stream", stream.ToString());
-                await prepare.ExecuteNonQueryAsync();
+                insert.Parameters.AddWithValue("id", eventId);
+                insert.Parameters.AddWithValue("meta", "{}");
+                insert.Parameters.AddWithValue("stream", stream.ToString());
+                await insert.ExecuteNonQueryAsync();
             }
+
+            await using (var move = new NpgsqlCommand($"""
+                ALTER TABLE {Pg(schema)}.outbox RENAME TO outbox_old;
+                ALTER INDEX {Pg(schema)}.ix_outbox_pending RENAME TO ix_outbox_old_pending;
+                ALTER TABLE {Pg(schema)}.outbox_old RENAME CONSTRAINT outbox_pkey TO outbox_old_pkey;
+                DELETE FROM {Pg(schema)}.schema_info WHERE component = 'outbox';
+                """, connection))
+                await move.ExecuteNonQueryAsync();
         }
 
         await store.InitializeSchemaAsync();
+        Assert.True((await store.VerifySchemaAsync()).Matches);
         await using (var connection = new NpgsqlConnection(fixture.AdminConnectionString))
         {
             await connection.OpenAsync();
@@ -105,6 +126,7 @@ public sealed class PostgresOutboxLayoutChangeTests(PostgresContractFixture fixt
         }
 
         var writer = new PostgresOutboxWriter(fixture.AdminConnectionString, schemaName: schema, claimLease: TimeSpan.Zero);
+        Assert.True((await writer.VerifySchemaAsync()).Matches);
         var row = Assert.Single(await writer.GetUnprocessedAsync(10));
         Assert.Equal(42, row.SequencePosition);
         Assert.Equal(eventId, row.Id);
