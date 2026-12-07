@@ -326,8 +326,10 @@ public sealed class PostgresOutboxInboxTests
         Assert.Contains(rows, row => row.StreamId == streamId);
     }
 
-    [Fact]
-    public async Task OutboxWriter_Format1Table_IsUpgradedInPlace_AndKeepsRows()
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(2, false)]
+    public async Task OutboxWriter_OlderFormat_IsRefused_AndKeepsRows(int format, bool dropPublishedTo)
     {
         var schema = "c" + Guid.NewGuid().ToString("N");
         var writer = (PostgresOutboxWriter)await _fixture.Backend.OpenOutboxAsync(new ContractStoreOptions
@@ -336,37 +338,76 @@ public sealed class PostgresOutboxInboxTests
             Tenancy = Tenancy.Shared,
             OutboxClaimLease = TimeSpan.Zero
         });
-        var message = Message(1);
-        await writer.WriteAsync(message);
+        await writer.WriteAsync(Message(1));
 
         await using (var admin = new NpgsqlConnection(_fixture.AdminConnectionString))
         {
             await admin.OpenAsync();
+            var drop = dropPublishedTo
+                ? $"ALTER TABLE {writer.QualifiedTableName} DROP COLUMN published_to;"
+                : "";
             await using var downgrade = new NpgsqlCommand($"""
-                ALTER TABLE {writer.QualifiedTableName} DROP COLUMN published_to;
-                UPDATE "{schema}".schema_info SET format = 1 WHERE component = 'outbox';
+                {drop}
+                UPDATE "{schema}".schema_info SET format = {format} WHERE component = 'outbox';
                 """, admin);
             await downgrade.ExecuteNonQueryAsync();
         }
 
-        await writer.InitializeSchemaAsync();
+        var ex = await Assert.ThrowsAsync<IncompatibleOutboxSchemaException>(() => writer.InitializeSchemaAsync());
+        Assert.Equal(format, ex.FoundFormat);
+        Assert.Equal(PostgresOutboxSchema.CurrentFormat, ex.RequiredFormat);
+        Assert.Contains("Recreate the outbox table", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(1, await writer.CountRowsAsync());
+    }
 
-        await using (var admin = new NpgsqlConnection(_fixture.AdminConnectionString))
+    [Fact]
+    public async Task Outbox_table_is_position_keyed_with_partial_indexes_and_fillfactor()
+    {
+        var schema = "c" + Guid.NewGuid().ToString("N");
+        var writer = (PostgresOutboxWriter)await _fixture.Backend.OpenOutboxAsync(new ContractStoreOptions
         {
-            await admin.OpenAsync();
-            await using var format = new NpgsqlCommand(
-                $"""SELECT format FROM "{schema}".schema_info WHERE component = 'outbox'""", admin);
-            Assert.Equal(PostgresOutboxSchema.CurrentFormat, Convert.ToInt32(await format.ExecuteScalarAsync()));
-        }
+            SchemaName = schema,
+            Tenancy = Tenancy.Shared
+        });
+        var check = await writer.VerifySchemaAsync();
+        Assert.True(check.Matches);
+        Assert.Equal("7", check.FoundFormat);
 
-        var row = Assert.Single(await writer.GetUnprocessedAsync(10));
-        Assert.Equal(message.Id, row.Id);
-        Assert.Equal(0, row.PublishedTo);
-        await writer.RecordFailureAsync(message.Id, "second publisher down", publishedTo: 0b01);
-        Assert.Equal(0b01, Assert.Single(await writer.GetUnprocessedAsync(10)).PublishedTo);
-
-        await writer.InitializeSchemaAsync();
-        Assert.Equal(0b01, Assert.Single(await writer.GetUnprocessedAsync(10)).PublishedTo);
+        await using var admin = new NpgsqlConnection(_fixture.AdminConnectionString);
+        await admin.OpenAsync();
+        await using var command = new NpgsqlCommand(
+            """
+            SELECT
+                (SELECT pg_get_constraintdef(c.oid)
+                 FROM pg_constraint c
+                 WHERE c.conrelid = to_regclass(@table) AND c.contype = 'p'),
+                EXISTS (
+                    SELECT 1 FROM pg_index i
+                    JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
+                    WHERE i.indrelid = to_regclass(@table) AND i.indisunique AND NOT i.indisprimary AND a.attname = 'event_id'),
+                (SELECT reloptions::text FROM pg_class WHERE oid = to_regclass(@table)),
+                (SELECT pg_get_expr(i.indpred, i.indrelid)
+                 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+                 WHERE i.indrelid = to_regclass(@table) AND c.relname = 'ix_outbox_pending'),
+                (SELECT pg_get_expr(i.indpred, i.indrelid)
+                 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+                 WHERE i.indrelid = to_regclass(@table) AND c.relname = 'ix_outbox_sent')
+            """,
+            admin);
+        command.Parameters.AddWithValue("table", writer.QualifiedTableName);
+        await using var reader = await command.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        Assert.Contains("global_position", reader.GetString(0), StringComparison.Ordinal);
+        Assert.False(reader.GetBoolean(1));
+        var options = reader.GetString(2);
+        Assert.Contains("fillfactor=70", options, StringComparison.Ordinal);
+        Assert.Contains("autovacuum_vacuum_scale_factor=0.01", options, StringComparison.Ordinal);
+        Assert.Contains("autovacuum_vacuum_threshold=1000", options, StringComparison.Ordinal);
+        Assert.Contains("autovacuum_analyze_scale_factor=0.02", options, StringComparison.Ordinal);
+        Assert.Contains("autovacuum_analyze_threshold=1000", options, StringComparison.Ordinal);
+        Assert.Contains("processed_at IS NULL", reader.GetString(3), StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("dead_lettered_at IS NULL", reader.GetString(3), StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("processed_at IS NOT NULL", reader.GetString(4), StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -391,7 +432,7 @@ public sealed class PostgresOutboxInboxTests
     }
 
     [Fact]
-    public async Task SameEventId_OnTwoTenants_WithOutbox_IsRefusedAndNothingIsAppended()
+    public async Task SameEventId_OnTwoTenants_WithOutbox_AppendsBothRows()
     {
         var opened = await _fixture.Backend.OpenEventStoreAsync(Publishing());
         var id = Guid.NewGuid();
@@ -401,14 +442,14 @@ public sealed class PostgresOutboxInboxTests
         var second = "beta:Order:" + Guid.NewGuid().ToString("N");
         var notice = new OutboundEvent("contract.outbox.same-id", payload, metadata);
         await opened.Log.AppendAsync(StreamId.Parse(first), [new AppendEvent("contract.outbox.same-id", payload, metadata, outbound: notice)]);
+        await opened.Log.AppendAsync(StreamId.Parse(second), [new AppendEvent("contract.outbox.same-id", payload, metadata, outbound: notice)]);
 
-        var ex = await Assert.ThrowsAnyAsync<InvalidOperationException>(() =>
-            opened.Log.AppendAsync(StreamId.Parse(second), [new AppendEvent("contract.outbox.same-id", payload, metadata, outbound: notice)]));
-
-        Assert.Contains(id.ToString(), ex.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Single(await opened.Log.ReadStreamAsync(StreamId.Parse(first)));
-        Assert.Empty(await opened.Log.ReadStreamAsync(StreamId.Parse(second)));
-        Assert.Single(await opened.RequireOutbox().GetUnprocessedAsync(10));
+        Assert.Single(await opened.Log.ReadStreamAsync(StreamId.Parse(second)));
+        var rows = await opened.RequireOutbox().GetUnprocessedAsync(10);
+        Assert.Equal(2, rows.Count);
+        Assert.All(rows, row => Assert.Equal(id, row.Id));
+        Assert.Equal(2, rows.Select(row => row.SequencePosition).Distinct().Count());
     }
 
     private static async Task<List<int>> AppendFunctionArgumentCountsAsync(NpgsqlConnection connection, string schema)

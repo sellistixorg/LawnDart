@@ -35,17 +35,21 @@ public interface IOutboxWriter
     Task<IReadOnlyList<OutboxMessage>> GetUnprocessedAsync(int batchSize, CancellationToken cancellationToken = default);
     
     /// <summary>
-    /// Marks a message as processed.
+    /// Marks the row at <paramref name="sequencePosition"/> as processed.
     /// </summary>
-    /// <param name="messageId">ID of the message to mark as processed.</param>
+    /// <param name="sequencePosition">Position of the outbox row. This is the row identity.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>Task representing the async operation.</returns>
-    Task MarkAsProcessedAsync(Guid messageId, CancellationToken cancellationToken = default);
+    /// <remarks>
+    /// Event ids are not unique, so the row is addressed by position.
+    /// When sent retention is <see cref="TimeSpan.Zero"/>, the writer deletes the row instead of marking it.
+    /// </remarks>
+    Task MarkAsProcessedAsync(long sequencePosition, CancellationToken cancellationToken = default);
     
     /// <summary>
-    /// Records a failed processing attempt.
+    /// Records a failed processing attempt on the row at <paramref name="sequencePosition"/>.
     /// </summary>
-    /// <param name="messageId">ID of the message.</param>
+    /// <param name="sequencePosition">Position of the outbox row. This is the row identity.</param>
     /// <param name="error">Error message.</param>
     /// <param name="publishedTo">
     /// Publishers that published the message during this attempt, one bit per publisher.
@@ -54,15 +58,15 @@ public interface IOutboxWriter
     /// </param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>Task representing the async operation.</returns>
-    Task RecordFailureAsync(Guid messageId, string error, long publishedTo = 0, CancellationToken cancellationToken = default);
+    Task RecordFailureAsync(long sequencePosition, string error, long publishedTo = 0, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Marks a message as dead-lettered. The processor will not retry it.
+    /// Marks the row at <paramref name="sequencePosition"/> as dead-lettered. The processor will not retry it.
     /// Does not set <see cref="OutboxMessage.ProcessedAt"/>.
     /// </summary>
-    /// <param name="messageId">ID of the message.</param>
+    /// <param name="sequencePosition">Position of the outbox row. This is the row identity.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
-    Task MarkAsDeadLetteredAsync(Guid messageId, CancellationToken cancellationToken = default);
+    Task MarkAsDeadLetteredAsync(long sequencePosition, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Gets dead-lettered messages, ordered by sequence position.
@@ -78,19 +82,19 @@ public interface IOutboxWriter
     /// publishes it again. <see cref="OutboxMessage.LastError"/> and
     /// <see cref="OutboxMessage.LastAttemptAt"/> stay until the next attempt.
     /// </summary>
-    /// <param name="messageId">ID of the message.</param>
+    /// <param name="sequencePosition">Position of the outbox row. This is the row identity.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>
     /// <see langword="true"/> when a dead-lettered, unprocessed row was reset.
-    /// <see langword="false"/> when the id is unknown, not dead-lettered, or already processed.
+    /// <see langword="false"/> when the position is unknown, not dead-lettered, or already processed.
     /// </returns>
     /// <remarks>
-    /// The row keeps its id. <c>MessageTransportOutboxPublisher</c> uses that
+    /// The row keeps its event id. <c>MessageTransportOutboxPublisher</c> uses that
     /// id as <c>MessageContext.MessageId</c>. A consumer whose inbox already
     /// marked the id processed inside the deduplication window drops the
     /// redelivery. That is the expected at-least-once behavior.
     /// </remarks>
-    Task<bool> ResetDeadLetteredAsync(Guid messageId, CancellationToken cancellationToken = default);
+    Task<bool> ResetDeadLetteredAsync(long sequencePosition, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Returns every dead-lettered, unprocessed message to the publish queue.
@@ -106,6 +110,20 @@ public interface IOutboxWriter
     /// id in its inbox drops that redelivery inside the deduplication window.
     /// </remarks>
     Task<int> ResetAllDeadLetteredAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Deletes up to <paramref name="batchSize"/> sent rows whose processed time is older than this writer's sent retention.
+    /// </summary>
+    /// <param name="batchSize">Maximum number of rows to delete.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The number of rows deleted.</returns>
+    /// <remarks>
+    /// Dead-lettered rows are not deleted. A writer that keeps sent rows returns 0.
+    /// The in-memory, SQL Server, and Postgres writers delete rows older than
+    /// <c>OutboxSentRetention</c>. <see cref="Timeout.InfiniteTimeSpan"/> deletes nothing.
+    /// </remarks>
+    Task<int> DeleteSentAsync(int batchSize, CancellationToken cancellationToken = default)
+        => Task.FromResult(0);
 
     /// <summary>
     /// Initializes the outbox schema (creates tables if they don't exist).

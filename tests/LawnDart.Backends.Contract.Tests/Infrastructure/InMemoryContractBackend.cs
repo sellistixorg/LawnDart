@@ -45,7 +45,7 @@ public sealed class InMemoryContractBackend : IFullContractBackend
     {
         var published = options.EnableOutbox ? ContractOutboxMaps.For(options) : null;
         var connected = options.EnableOutbox
-            ? _outboxes.GetOrAdd(options.SchemaName, _ => new InMemoryOutboxWriter(options.OutboxClaimLease))
+            ? _outboxes.GetOrAdd(options.SchemaName, _ => new InMemoryOutboxWriter(options.OutboxClaimLease, options.OutboxSentRetention))
             : null;
         var storeOptions = new InMemoryEventStoreOptions
         {
@@ -73,7 +73,7 @@ public sealed class InMemoryContractBackend : IFullContractBackend
             SignalCounters = new NewEventsSignalCounters(store.NewEvents),
             Hooks = UnavailableHooks.Instance,
             ReadStoredEventIdsAsync = _ => Task.FromResult(store.StoredEventIds()),
-            Outbox = connected ?? new InMemoryOutboxWriter(options.OutboxClaimLease),
+            Outbox = connected ?? new InMemoryOutboxWriter(options.OutboxClaimLease, options.OutboxSentRetention),
             ReadLogEntries = () => [],
             SetPublishNewEventsSignal = value => store.PublishNewEventsSignal = value,
             MarkStreamArchivedAsync = (streamId, ct) => MarkArchivedAsync(store, streamId, ct)
@@ -95,7 +95,7 @@ public sealed class InMemoryContractBackend : IFullContractBackend
         ContractStoreOptions options,
         CancellationToken cancellationToken = default)
         => Task.FromResult<IOutboxWriter>(
-            _outboxes.GetOrAdd(options.SchemaName, _ => new InMemoryOutboxWriter(options.OutboxClaimLease)));
+            _outboxes.GetOrAdd(options.SchemaName, _ => new InMemoryOutboxWriter(options.OutboxClaimLease, options.OutboxSentRetention)));
 
     public Task<ContractInbox> OpenInboxAsync(
         ContractStoreOptions options,

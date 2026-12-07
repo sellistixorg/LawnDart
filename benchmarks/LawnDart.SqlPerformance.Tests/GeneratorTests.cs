@@ -129,9 +129,9 @@ public sealed class GeneratorTests
 
             var sql = StoreFactory.SqlOutboxOptions(sqlConnection, schema, claimLease: null);
             Assert.Equal(schema, sql.SchemaName);
-            Assert.Equal("Outbox", sql.OutboxTableName);
+            Assert.Equal("outbox", sql.OutboxTableName);
             Assert.Equal(
-                "UPDATE STATISTICS [" + schema + "].[Outbox]",
+                "UPDATE STATISTICS [" + schema + "].[outbox]",
                 StoreFactory.OutboxStatisticsSql(DatabaseKind.SqlServer, sql.SchemaName, sql.OutboxTableName));
         }
 

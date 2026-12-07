@@ -1,6 +1,7 @@
 using System.Globalization;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
+using LawnDart.EventSourcing.SqlServer.Outbox;
 using LawnDart.EventSourcing.SqlServer.Snapshots;
 using LawnDart.Sql;
 
@@ -60,6 +61,8 @@ public partial class SqlServerEventStore
             await ThrowIfIncompatibleAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
             foreach (var statement in CreateStatements())
                 await ExecuteSchemaAsync(connection, transaction, statement, cancellationToken).ConfigureAwait(false);
+            await SqlServerOutboxSchema.EnsureAsync(
+                connection, transaction, _schemaName, _options.OutboxTableName, cancellationToken).ConfigureAwait(false);
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
         catch
@@ -564,6 +567,8 @@ public partial class SqlServerEventStore
     /// The stamp is the <c>schema_info</c> row for the events table. A database made by an
     /// earlier release has no such row, and its extended property stamp is reported as the found format.
     /// A stamp of the current format on another table layout is reported as a mismatch.
+    /// The outbox table, its indexes, and its <c>schema_info</c> row are part of the same check.
+    /// An outbox stamp that is not format 7 is listed as a missing entry that says to recreate the outbox table.
     /// It also throws <see cref="InvalidOperationException"/> when <c>SchemaName</c> is not set,
     /// the default schema holds no store, and <c>dbo</c> holds one.
     /// </remarks>
@@ -613,6 +618,11 @@ public partial class SqlServerEventStore
             foreach (var gap in await CollectLayoutGapsAsync(connection, null, current, includeHeadRange: true, cancellationToken).ConfigureAwait(false))
                 missing.Add(gap);
         }
+
+        var outbox = await SqlServerOutboxSchema.CheckAsync(
+            connection, _schemaName, _options.OutboxTableName, cancellationToken).ConfigureAwait(false);
+        foreach (var problem in outbox.Problems)
+            missing.Add(problem);
 
         return SqlSchemaProbe.Finish(CurrentSchemaFormat, found, missing);
     }

@@ -79,7 +79,8 @@ public static class LawnDartPostgresExtensions
                 sp.GetService<ILogger<PostgresOutboxWriter>>(),
                 options.SchemaName,
                 options.OutboxClaimLease,
-                options.MigrationConnectionString));
+                options.MigrationConnectionString,
+                options.OutboxSentRetention));
 
         services.AddKeyedSingleton<IEventStore>(contextName, (sp, _) =>
         {
@@ -140,7 +141,7 @@ public static class LawnDartPostgresExtensions
                 // with the context's event types, before any publisher error.
                 var store = sp.GetRequiredKeyedService<IEventStore>(contextName);
                 var outboxWriter = sp.GetRequiredKeyedService<IOutboxWriter>(contextName);
-                return OutboxHost.Create(sp, contextName, outboxWriter, (store as ISignalsNewEvents)?.NewEvents);
+                return OutboxHost.Create(sp, contextName, outboxWriter, (store as ISignalsNewEvents)?.NewEvents, options.OutboxSentRetention);
             });
         }
 

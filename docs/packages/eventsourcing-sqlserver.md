@@ -94,9 +94,8 @@ second row. A typed append stores `IEvent.Id`, including when several appends sh
 `EventMetadata` object. A raw append uses metadata `EventId` when that
 value is a GUID. Otherwise the store mints one before the commit and
 reuses it if the commit is retried inside the same call. The outbox row
-uses that same id. With the outbox on, the outbox table keeps its own
-primary key on the id, so a repeated id throws `InvalidOperationException`
-that names the outbox table. Earlier releases threw
+copies that same id. The outbox primary key is the position, so a repeated
+id is two outbox rows. Earlier releases threw
 `EventAlreadyAppendedException`. That type is removed.
 
 The store does not retry an append after `Commit` has been attempted. When
@@ -287,10 +286,17 @@ context declares with `PublishEvents`. The row is the integration event:
 payload bytes (`VARBINARY`), payload-format number `CodecId` (`TINYINT`), and
 `SchemaVersion` (`INT`), none of them with a column default. An undeclared
 event is stored and gets no row. There is no publish-everything option.
-Opening an older outbox table throws and names drop-and-recreate.
+The table is `outbox`. Columns use the same names as Postgres, including
+`global_position` and `event_id`. The primary key is clustered on
+`global_position`. `ix_outbox_pending` and `ix_outbox_sent` are filtered
+indexes. The stamp is a `schema_info` row, component `outbox`, format 7.
+An older outbox table is refused. Recreate it. See
+[Changing the layout of an existing outbox](../OUTBOX_PATTERN.md#changing-the-layout-of-an-existing-outbox).
 `EnableOutbox = true` writes those rows whether or not an `IOutboxWriter` was
 injected. `OutboxClaimLease`
-(default 30 seconds) is how long a claim hides a row. A row that exhausts
+(default 30 seconds) is how long a claim hides a row. `OutboxSentRetention`
+(default 7 days) is how long a sent row stays. The app login needs `SELECT`,
+`INSERT`, `UPDATE`, and `DELETE` on the outbox. A row that exhausts
 publish attempts is dead-lettered. `ResetDeadLetteredAsync` and
 `ResetAllDeadLetteredAsync` clear that state on this context's table so
 the processor publishes the row again. See
@@ -379,7 +385,7 @@ on Postgres and in memory. A stream that was addressed with two different spelli
 the same id is two streams now.
 
 Event ids are not unique. Code that caught `EventAlreadyAppendedException` no longer
-gets it. The same id appended twice is stored twice. The outbox keeps its own primary key on the id.
+gets it. The same id appended twice is stored twice. The outbox primary key is the position.
 
 Call `InitializeSchemaAsync` on the SQL event store once on each database
 before the new process reads. Run that call from a deploy or admin step.
@@ -387,20 +393,20 @@ Normal app startup does not run it. At startup, call `VerifySchemaAsync` on
 the event store, the outbox writer, and the snapshot store. It reads the
 stamp and the objects. It does not create or change them. See
 [Schema initialization](../SCHEMA_INITIALIZATION.md).
-Call `InitializeSchemaAsync` on the outbox writer when
-`EnableOutbox` is on. Call `InitializeSqlInboxStoreAsync` when the inbox
+The event store initialize creates the outbox. Call `InitializeSchemaAsync`
+on the outbox writer when you set the outbox up on its own, including before
+the event store. Both use the setup connection. Call `InitializeSqlInboxStoreAsync` when the inbox
 is SQL Server. A second call on a table that is already current returns.
 
-Outbox format 1 becomes 3 by adding nullable `ClaimedUntil` and
-`PublishedTo` (default 0). Outbox format 2 becomes 3 by adding `PublishedTo`.
-`PublishedTo` records which outbox publishers already published a row. Inbox format
+Outbox format is 7. The stamp is a `schema_info` row, component `outbox`.
+An older stamp, including the extended property from an earlier release, is
+refused. Recreate the outbox table. `published_to` records which outbox
+publishers already published a row. Inbox format
 1 becomes 2 by making `ProcessedAt` nullable and adding nullable
-`ClaimedAt`. The outbox and inbox tables keep their layout in this release.
-The SQL Server inbox schema now defaults the same way as the event store: `lawndart` for
+`ClaimedAt`. The SQL Server inbox schema now defaults the same way as the event store: `lawndart` for
 the default context, the context name otherwise.
 
-The outbox and inbox stamps move forward only. There is no downgrade. A missing outbox stamp, or any outbox stamp other than 1, 2, or 3,
-throws. A missing inbox stamp, or any inbox stamp other than 1 or 2, throws.
+A missing inbox stamp, or any inbox stamp other than 1 or 2, throws.
 
 ## Related
 

@@ -187,9 +187,9 @@ an unconditional append can still be saved twice. An append that fails because
 a range was attached a moment earlier did not commit, and the store tries it
 again in a new transaction.
 
-With the outbox on, the outbox row id is the source event id, so that id is
-still unique in the whole schema for published events. See
-[Backend differences](BACKEND_DIFFERENCES.md).
+With the outbox on, the outbox row stores the source event id and is keyed
+by position. The outbox is not partitioned. See
+[Changing the layout of an existing outbox](OUTBOX_PATTERN.md#changing-the-layout-of-an-existing-outbox).
 
 ### Many ranges and locks
 
@@ -330,6 +330,8 @@ Before you start:
 2. Write down the new `PositionPartitioning`, `PartitionSize`, and, on SQL Server, the three compression options.
 3. Stop every writer. The copy has to end at one known newest position.
 4. Let the outbox drain if you use it, so no message is still waiting to be sent.
+   The outbox itself is recreated on its own. See
+   [Changing the layout of an existing outbox](OUTBOX_PATTERN.md#changing-the-layout-of-an-existing-outbox).
 5. Note the newest global position. The new store is right when it holds the same events and the same newest position.
 
 ### Path A. Copy to a new store

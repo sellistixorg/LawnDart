@@ -34,13 +34,39 @@ public class EventSourcingOptions
     /// Default: 30 seconds.
     /// </summary>
     /// <remarks>
-    /// SQL Server stores the deadline in <c>ClaimedUntil</c>, in whole seconds
+    /// SQL Server stores the deadline in <c>claimed_until</c>, in whole seconds
     /// rounded up. Postgres stores <c>claimed_until</c> as a timestamp with the
     /// full time span. The in-memory writer uses the full time span.
     /// <see cref="TimeSpan.Zero"/> expires the claim at once, so the next poll
     /// can take the row.
     /// </remarks>
     public TimeSpan OutboxClaimLease { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// How long a sent outbox row is kept. Default: 7 days.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="TimeSpan.Zero"/> deletes the row when it is marked sent.
+    /// <see cref="Timeout.InfiniteTimeSpan"/> keeps sent rows and does not sweep them.
+    /// Any other negative value is rejected when the context is registered.
+    /// Dead-lettered rows are not deleted. Each context has its own value.
+    /// The in-memory writer, SQL Server, and Postgres use the same rule.
+    /// </remarks>
+    public TimeSpan OutboxSentRetention { get; set; } = TimeSpan.FromDays(7);
+
+    /// <summary>
+    /// Rejects a sent retention that is negative and is not <see cref="Timeout.InfiniteTimeSpan"/>.
+    /// </summary>
+    public void EnsureOutboxSentRetention()
+    {
+        if (OutboxSentRetention < TimeSpan.Zero && OutboxSentRetention != Timeout.InfiniteTimeSpan)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(OutboxSentRetention),
+                OutboxSentRetention,
+                "OutboxSentRetention must be zero, positive, or Timeout.InfiniteTimeSpan.");
+        }
+    }
 
     /// <summary>
     /// Log once per tag type, in this context, when a queried tag does not

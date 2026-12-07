@@ -135,7 +135,7 @@ public sealed class PostgresContractBackend : IFullContractBackend
             SignalCounters = new NewEventsSignalCounters(store.NewEvents),
             Hooks = new PostgresContractHooks(store, _connectionString, _migrationConnectionString ?? _connectionString),
             ReadStoredEventIdsAsync = ct => ReadStoredEventIdsAsync(store, ct),
-            Outbox = CreateOutbox(options.SchemaName, options.OutboxClaimLease),
+            Outbox = CreateOutbox(options.SchemaName, options.OutboxClaimLease, options.OutboxSentRetention),
             ReadLogEntries = () => logger.Entries,
             SetPublishNewEventsSignal = value => store.PublishNewEventsSignal = value,
             MarkStreamArchivedAsync = (streamId, ct) => MarkArchivedAsync(store, streamId, ct)
@@ -174,7 +174,7 @@ public sealed class PostgresContractBackend : IFullContractBackend
 
     public async Task<IOutboxWriter> OpenOutboxAsync(ContractStoreOptions options, CancellationToken cancellationToken = default)
     {
-        var writer = CreateOutbox(options.SchemaName, options.OutboxClaimLease);
+        var writer = CreateOutbox(options.SchemaName, options.OutboxClaimLease, options.OutboxSentRetention);
         await _ready.GetOrAdd(
             _connectionString + "|outbox|" + options.SchemaName,
             _ => writer.InitializeSchemaAsync(cancellationToken)).ConfigureAwait(false);
@@ -254,12 +254,13 @@ public sealed class PostgresContractBackend : IFullContractBackend
         };
     }
 
-    private PostgresOutboxWriter CreateOutbox(string schema, TimeSpan? claimLease)
+    private PostgresOutboxWriter CreateOutbox(string schema, TimeSpan? claimLease, TimeSpan? sentRetention)
         => new(
             _connectionString,
             schemaName: schema,
             claimLease: claimLease,
-            migrationConnectionString: _migrationConnectionString ?? _connectionString);
+            migrationConnectionString: _migrationConnectionString ?? _connectionString,
+            sentRetention: sentRetention);
 
     private PostgresInboxStore CreateInbox(string schema, MessagingOptions messaging)
         => new(

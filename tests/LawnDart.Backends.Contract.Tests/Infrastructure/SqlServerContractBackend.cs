@@ -82,7 +82,7 @@ public sealed class SqlServerContractBackend : IFullContractBackend
             SchemaName = schema,
             ContextName = schema,
             EnableOutbox = options.EnableOutbox,
-            OutboxTableName = "Outbox",
+            OutboxSentRetention = options.OutboxSentRetention ?? TimeSpan.FromDays(7),
             SubscriptionPollInterval = options.SubscriptionPollInterval ?? TimeSpan.FromMilliseconds(50),
             SubscriptionBatchSize = options.SubscriptionBatchSize ?? 500,
             SubscriptionChannelCapacity = options.SubscriptionChannelCapacity ?? 10_000,
@@ -95,9 +95,10 @@ public sealed class SqlServerContractBackend : IFullContractBackend
 
         var outbox = new SqlServerOutboxWriter(
             connectionString,
-            "Outbox",
+            "outbox",
             schemaName: schema,
-            claimLease: options.OutboxClaimLease);
+            claimLease: options.OutboxClaimLease,
+            sentRetention: options.OutboxSentRetention);
         if (options.EnableOutbox || options.IncludeOutboxReader)
         {
             await _ready.GetOrAdd(
@@ -176,9 +177,10 @@ public sealed class SqlServerContractBackend : IFullContractBackend
     {
         var writer = new SqlServerOutboxWriter(
             _connectionString,
-            "Outbox",
+            "outbox",
             schemaName: options.SchemaName,
-            claimLease: options.OutboxClaimLease);
+            claimLease: options.OutboxClaimLease,
+            sentRetention: options.OutboxSentRetention);
         await _ready.GetOrAdd(
             _connectionString + "|outbox|" + options.SchemaName,
             _ => writer.InitializeSchemaAsync(cancellationToken)).ConfigureAwait(false);

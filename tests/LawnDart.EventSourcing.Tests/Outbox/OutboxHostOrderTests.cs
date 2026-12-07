@@ -21,7 +21,7 @@ public class OutboxHostOrderTests
         var inner = new InMemoryOutboxWriter();
         var id = Guid.NewGuid();
         var marked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var signaling = new MarkSignalOutboxWriter(inner, id, marked);
+        var signaling = new MarkSignalOutboxWriter(inner, targetPosition: 1, marked);
         using var host = BuildHost(
             reactor,
             subscribe: true,
@@ -308,7 +308,7 @@ public class OutboxHostOrderTests
 
     private sealed class MarkSignalOutboxWriter(
         InMemoryOutboxWriter inner,
-        Guid targetId,
+        long targetPosition,
         TaskCompletionSource marked) : IOutboxWriter
     {
         public Task InitializeSchemaAsync(CancellationToken cancellationToken = default)
@@ -324,25 +324,24 @@ public class OutboxHostOrderTests
             int batchSize, CancellationToken cancellationToken = default)
             => inner.GetUnprocessedAsync(batchSize, cancellationToken);
 
-        public async Task MarkAsProcessedAsync(Guid messageId, CancellationToken cancellationToken = default)
+        public async Task MarkAsProcessedAsync(long messageId, CancellationToken cancellationToken = default)
         {
             await inner.MarkAsProcessedAsync(messageId, cancellationToken).ConfigureAwait(false);
-            if (messageId == targetId)
+            if (messageId == targetPosition)
                 marked.TrySetResult();
         }
 
-        public Task RecordFailureAsync(
-            Guid messageId, string error, long publishedTo = 0, CancellationToken cancellationToken = default)
+        public Task RecordFailureAsync(long messageId, string error, long publishedTo = 0, CancellationToken cancellationToken = default)
             => inner.RecordFailureAsync(messageId, error, publishedTo, cancellationToken);
 
-        public Task MarkAsDeadLetteredAsync(Guid messageId, CancellationToken cancellationToken = default)
+        public Task MarkAsDeadLetteredAsync(long messageId, CancellationToken cancellationToken = default)
             => inner.MarkAsDeadLetteredAsync(messageId, cancellationToken);
 
         public Task<IReadOnlyList<OutboxMessage>> GetDeadLetteredAsync(
             int batchSize, CancellationToken cancellationToken = default)
             => inner.GetDeadLetteredAsync(batchSize, cancellationToken);
 
-        public Task<bool> ResetDeadLetteredAsync(Guid messageId, CancellationToken cancellationToken = default)
+        public Task<bool> ResetDeadLetteredAsync(long messageId, CancellationToken cancellationToken = default)
             => inner.ResetDeadLetteredAsync(messageId, cancellationToken);
 
         public Task<int> ResetAllDeadLetteredAsync(CancellationToken cancellationToken = default)

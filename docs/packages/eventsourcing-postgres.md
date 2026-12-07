@@ -164,8 +164,8 @@ expected version on a stream append and the condition on a dynamic consistency
 boundary append are what stop a repeat. An unconditional append retried after
 a lost reply can be saved twice. Use an expected version or a condition to make
 retries safe. See [Position ranges](../POSITION_RANGES.md#event-ids-and-retried-appends).
-With the outbox on, a published event id is unique in the schema, and a repeat
-throws `InvalidOperationException` that names the outbox table. See [Outbox](#outbox).
+With the outbox on, a repeated event id is still two rows. The outbox primary
+key is the position. See [Outbox](#outbox).
 
 One sequence, `event_position`, numbers every event in the schema. A losing
 version check does not take a number.
@@ -315,13 +315,10 @@ snapshot.
 `EnableOutbox` writes an outbox row for each event this context declares with
 `PublishEvents`, in the same append statement as the events. An undeclared
 event is stored and gets no row. There is no publish-everything option. A
-rolled-back append leaves no outbox row. The row id is the source event id.
+rolled-back append leaves no outbox row. The row id is the source event id
+and is not unique. The primary key is `global_position`.
 The payload is the integration event. Metadata is the reduced notice, stored
 as jsonb. See [Outbox pattern](../OUTBOX_PATTERN.md).
-
-With the outbox on, that source event id is unique in the whole schema. A
-repeat of a published event id, on any stream or tenant, throws
-`InvalidOperationException`. With the outbox off, event ids are not unique.
 
 `GetUnprocessedAsync` claims rows in position order. It sets `claimed_until`
 to the current time plus `OutboxClaimLease` (default 30 seconds) and skips a
@@ -329,18 +326,22 @@ row another claim already holds. A claim that has expired can be claimed
 again. `TimeSpan.Zero` lets the next poll claim the row again. Marking a row
 processed, or recording a failure, clears the claim. A dead-lettered row stays
 out of the claim until it is reset. Reset clears the dead-letter time and sets
-attempts to 0.
+attempts to 0. `OutboxSentRetention` (default 7 days) deletes sent rows.
+Dead-lettered rows stay.
 
-The table is `outbox` in the context schema. It is not partitioned. An index
-on `sequence_position` covers rows that are not processed and not dead-lettered.
-When the table is created, autovacuum uses a vacuum scale factor of 0.01, a
-vacuum threshold of 1000, an analyze scale factor of 0.02, and an analyze
-threshold of 1000.
+The table is `outbox` in the context schema. It is not partitioned. The
+primary key is `global_position`. `ix_outbox_pending` covers rows that are
+not processed and not dead-lettered. `ix_outbox_sent` covers processed rows.
+The table is created with `fillfactor = 70`. Autovacuum uses a vacuum scale
+factor of 0.01, a vacuum threshold of 1000, an analyze scale factor of 0.02,
+and an analyze threshold of 1000. Those settings are applied again on every
+initialize. The app role grant already includes `DELETE`.
 
 `InitializeSchemaAsync` adds the table when it is missing. The outbox format
-stamp is 2. A format 1 outbox table gains `published_to` (default 0), which
-records which outbox publishers already published a row. The events format
-stamp stays at 1. A process still running 0.7.0-alpha.1 calls the original
+stamp is 7, a `schema_info` row with component `outbox`. Any other stamp is
+refused. Recreate the outbox table. See
+[Changing the layout of an existing outbox](../OUTBOX_PATTERN.md#changing-the-layout-of-an-existing-outbox).
+A process still running 0.7.0-alpha.1 calls the original
 append function and can keep appending. That process does not write outbox
 rows, and the store does not report that.
 

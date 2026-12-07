@@ -162,6 +162,9 @@ public sealed class ContractStoreOptions
 
     public TimeSpan? OutboxClaimLease { get; init; }
 
+    /// <summary>Sent-row retention for the outbox writer. Null uses the writer default of 7 days.</summary>
+    public TimeSpan? OutboxSentRetention { get; init; }
+
     public TimeSpan? InboxClaimLease { get; init; }
 
     public TimeSpan? InboxDeduplicationWindow { get; init; }
@@ -331,6 +334,7 @@ public static class ContractStores
         bool? readCommittedSnapshot = null,
         bool validateNames = true,
         TimeSpan? outboxClaimLease = null,
+        TimeSpan? outboxSentRetention = null,
         TimeSpan? inboxClaimLease = null,
         TimeSpan? inboxDeduplicationWindow = null,
         IReadOnlyList<Type>? eventTypes = null,
@@ -350,6 +354,7 @@ public static class ContractStores
             PublishNewEventsSignal = publishNewEventsSignal,
             ReadCommittedSnapshot = readCommittedSnapshot,
             OutboxClaimLease = outboxClaimLease,
+            OutboxSentRetention = outboxSentRetention,
             InboxClaimLease = inboxClaimLease,
             InboxDeduplicationWindow = inboxDeduplicationWindow,
             EventTypes = eventTypes,

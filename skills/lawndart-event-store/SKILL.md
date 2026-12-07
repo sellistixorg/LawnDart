@@ -34,6 +34,7 @@ ctx.WithEventTypes<BookAdded>();
 ```
 
 When `EnableOutbox` is true, call `PublishEvents` after `WithEventTypes`.
+The outbox row is addressed by position. The event id is the message id and is not unique.
 An event leaves the context only when it is declared. `Translate<TInternal, TPublic>`
 is the normal case: the stored event stays internal, and the outbox row is a
 separate integration event. Return null to publish nothing for that event.

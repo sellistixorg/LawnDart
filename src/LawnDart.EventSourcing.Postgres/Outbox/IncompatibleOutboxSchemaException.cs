@@ -2,7 +2,7 @@ namespace LawnDart.EventSourcing.Postgres.Outbox;
 
 /// <summary>
 /// The outbox table exists but is not this process's schema format.
-/// Drop and recreate the table.
+/// Nothing is changed. Recreate the outbox table.
 /// </summary>
 public sealed class IncompatibleOutboxSchemaException : InvalidOperationException
 {
@@ -18,7 +18,7 @@ public sealed class IncompatibleOutboxSchemaException : InvalidOperationExceptio
     /// <summary>Format this process writes on a fresh create.</summary>
     public int RequiredFormat { get; }
 
-    /// <summary>Creates the exception. The message names drop and recreate.</summary>
+    /// <summary>Creates the exception. The message says to recreate the outbox table.</summary>
     public IncompatibleOutboxSchemaException(string tableName, int? foundFormat, int requiredFormat)
         : base(BuildMessage(tableName, foundFormat, requiredFormat))
     {
@@ -34,6 +34,6 @@ public sealed class IncompatibleOutboxSchemaException : InvalidOperationExceptio
             : $"'{foundFormat}'";
         return
             $"Outbox table '{tableName}' is not LawnDart outbox schema format {requiredFormat} " +
-            $"(found {found}). Drop and recreate the table.";
+            $"(found {found}). Recreate the outbox table.";
     }
 }

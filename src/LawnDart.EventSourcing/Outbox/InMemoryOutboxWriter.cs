@@ -1,3 +1,4 @@
+using System.Globalization;
 using LawnDart;
 using LawnDart.Outbox;
 
@@ -9,25 +10,35 @@ namespace LawnDart.EventSourcing.Outbox;
 /// <remarks>
 /// Messages live in memory for the lifetime of the writer. There is no schema
 /// to initialize. Concurrent calls are serialized with a lock.
+/// Rows are addressed by <see cref="OutboxMessage.SequencePosition"/>.
+/// A second write of a position already held is rejected.
 /// </remarks>
 public sealed class InMemoryOutboxWriter : IOutboxWriter
 {
     private readonly TimeSpan _claimLease;
+    private readonly TimeSpan _sentRetention;
     private readonly List<OutboxMessage> _messages = [];
-    private readonly Dictionary<Guid, DateTime> _claims = [];
+    private readonly Dictionary<long, OutboxMessage> _byPosition = [];
+    private readonly Dictionary<long, DateTime> _claims = [];
     private readonly object _lock = new();
 
-    /// <summary>Copies the messages currently held. Tests read attempt counts after a host run.</summary>
+    /// <summary>Copies the messages currently held, in the order they were written. Tests read attempt counts after a host run.</summary>
     internal OutboxMessage[] Snapshot()
     {
         lock (_lock)
             return _messages.Select(Clone).ToArray();
     }
 
-    /// <summary>Creates a writer. <paramref name="claimLease"/> defaults to 30 seconds.</summary>
-    public InMemoryOutboxWriter(TimeSpan? claimLease = null)
+    /// <summary>
+    /// Creates a writer. <paramref name="claimLease"/> defaults to 30 seconds.
+    /// <paramref name="sentRetention"/> defaults to 7 days.
+    /// <see cref="TimeSpan.Zero"/> deletes a row when it is marked sent.
+    /// <see cref="Timeout.InfiniteTimeSpan"/> keeps sent rows.
+    /// </summary>
+    public InMemoryOutboxWriter(TimeSpan? claimLease = null, TimeSpan? sentRetention = null)
     {
         _claimLease = claimLease ?? TimeSpan.FromSeconds(30);
+        _sentRetention = OutboxRetention.Normalize(sentRetention);
     }
 
     /// <summary>
@@ -58,7 +69,7 @@ public sealed class InMemoryOutboxWriter : IOutboxWriter
         ArgumentNullException.ThrowIfNull(message);
         cancellationToken.ThrowIfCancellationRequested();
         lock (_lock)
-            _messages.Add(Clone(message));
+            Add(Clone(message));
         return Task.CompletedTask;
     }
 
@@ -73,8 +84,20 @@ public sealed class InMemoryOutboxWriter : IOutboxWriter
             ArgumentNullException.ThrowIfNull(message);
             copies.Add(Clone(message));
         }
+
         lock (_lock)
-            _messages.AddRange(copies);
+        {
+            var seen = new HashSet<long>();
+            foreach (var copy in copies)
+            {
+                if (!seen.Add(copy.SequencePosition) || _byPosition.ContainsKey(copy.SequencePosition))
+                    throw AlreadyHeld(copy.SequencePosition);
+            }
+
+            foreach (var copy in copies)
+                Add(copy);
+        }
+
         return Task.CompletedTask;
     }
 
@@ -88,13 +111,13 @@ public sealed class InMemoryOutboxWriter : IOutboxWriter
             var now = DateTime.UtcNow;
             var unprocessed = _messages
                 .Where(m => m.ProcessedAt is null && m.DeadLetteredAt is null)
-                .Where(m => !_claims.TryGetValue(m.Id, out var until) || until <= now)
+                .Where(m => !_claims.TryGetValue(m.SequencePosition, out var until) || until <= now)
                 .OrderBy(m => m.SequencePosition)
                 .Take(batchSize)
                 .ToList();
             var lease = now + _claimLease;
             foreach (var message in unprocessed)
-                _claims[message.Id] = lease;
+                _claims[message.SequencePosition] = lease;
             return Task.FromResult<IReadOnlyList<OutboxMessage>>(unprocessed.Select(Clone).ToList());
         }
     }
@@ -116,41 +139,46 @@ public sealed class InMemoryOutboxWriter : IOutboxWriter
     }
 
     /// <inheritdoc/>
-    public Task MarkAsProcessedAsync(Guid messageId, CancellationToken cancellationToken = default)
+    public Task MarkAsProcessedAsync(long sequencePosition, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         lock (_lock)
         {
-            var message = _messages.FirstOrDefault(m => m.Id == messageId);
-            if (message is not null)
-                message.ProcessedAt = DateTime.UtcNow;
-            _claims.Remove(messageId);
+            if (_byPosition.TryGetValue(sequencePosition, out var message))
+            {
+                if (OutboxRetention.DeletesOnMark(_sentRetention))
+                    Remove(message);
+                else
+                    message.ProcessedAt = DateTime.UtcNow;
+            }
+
+            _claims.Remove(sequencePosition);
         }
+
         return Task.CompletedTask;
     }
 
     /// <inheritdoc/>
-    public Task MarkAsDeadLetteredAsync(Guid messageId, CancellationToken cancellationToken = default)
+    public Task MarkAsDeadLetteredAsync(long sequencePosition, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         lock (_lock)
         {
-            var message = _messages.FirstOrDefault(m => m.Id == messageId);
-            if (message is not null && message.DeadLetteredAt is null)
+            if (_byPosition.TryGetValue(sequencePosition, out var message) && message.DeadLetteredAt is null)
                 message.DeadLetteredAt = DateTime.UtcNow;
-            _claims.Remove(messageId);
+            _claims.Remove(sequencePosition);
         }
+
         return Task.CompletedTask;
     }
 
     /// <inheritdoc/>
-    public Task<bool> ResetDeadLetteredAsync(Guid messageId, CancellationToken cancellationToken = default)
+    public Task<bool> ResetDeadLetteredAsync(long sequencePosition, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         lock (_lock)
         {
-            var message = _messages.FirstOrDefault(m => m.Id == messageId);
-            if (message is null || !CanReset(message))
+            if (!_byPosition.TryGetValue(sequencePosition, out var message) || !CanReset(message))
                 return Task.FromResult(false);
 
             message.DeadLetteredAt = null;
@@ -180,18 +208,14 @@ public sealed class InMemoryOutboxWriter : IOutboxWriter
         }
     }
 
-    private static bool CanReset(OutboxMessage? message)
-        => message is not null && message.DeadLetteredAt is not null && message.ProcessedAt is null;
-
     /// <inheritdoc/>
     public Task RecordFailureAsync(
-        Guid messageId, string error, long publishedTo = 0, CancellationToken cancellationToken = default)
+        long sequencePosition, string error, long publishedTo = 0, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         lock (_lock)
         {
-            var message = _messages.FirstOrDefault(m => m.Id == messageId);
-            if (message is not null)
+            if (_byPosition.TryGetValue(sequencePosition, out var message))
             {
                 message.PublishedTo |= publishedTo;
                 message.Attempts++;
@@ -199,10 +223,79 @@ public sealed class InMemoryOutboxWriter : IOutboxWriter
                 message.LastAttemptAt = DateTime.UtcNow;
             }
 
-            _claims.Remove(messageId);
+            _claims.Remove(sequencePosition);
         }
+
         return Task.CompletedTask;
     }
+
+    /// <inheritdoc/>
+    public Task<int> DeleteSentAsync(int batchSize, CancellationToken cancellationToken = default)
+    {
+        if (batchSize < 1)
+            throw new ArgumentOutOfRangeException(nameof(batchSize), batchSize, "Batch size must be at least 1.");
+        cancellationToken.ThrowIfCancellationRequested();
+        if (OutboxRetention.KeepsForever(_sentRetention))
+            return Task.FromResult(0);
+
+        lock (_lock)
+        {
+            var cutoff = DateTime.UtcNow - _sentRetention;
+            var expired = _messages
+                .Where(m => m.ProcessedAt is { } sent && sent < cutoff)
+                .OrderBy(m => m.ProcessedAt)
+                .Take(batchSize)
+                .ToList();
+            foreach (var message in expired)
+                Remove(message);
+            return Task.FromResult(expired.Count);
+        }
+    }
+
+    /// <summary>
+    /// Moves one sent row's processed time back by <paramref name="age"/>, using the process clock.
+    /// </summary>
+    internal void AgeSentRow(long sequencePosition, TimeSpan age)
+    {
+        lock (_lock)
+        {
+            if (!_byPosition.TryGetValue(sequencePosition, out var message) || message.ProcessedAt is null)
+            {
+                throw new InvalidOperationException(
+                    $"Outbox position {sequencePosition.ToString(CultureInfo.InvariantCulture)} is not a sent row.");
+            }
+
+            message.ProcessedAt = DateTime.UtcNow - age;
+        }
+    }
+
+    /// <summary>Counts the rows this writer holds.</summary>
+    internal int CountRows()
+    {
+        lock (_lock)
+            return _messages.Count;
+    }
+
+    private static bool CanReset(OutboxMessage? message)
+        => message is not null && message.DeadLetteredAt is not null && message.ProcessedAt is null;
+
+    private void Add(OutboxMessage message)
+    {
+        if (_byPosition.ContainsKey(message.SequencePosition))
+            throw AlreadyHeld(message.SequencePosition);
+        _messages.Add(message);
+        _byPosition.Add(message.SequencePosition, message);
+    }
+
+    private void Remove(OutboxMessage message)
+    {
+        _messages.Remove(message);
+        _byPosition.Remove(message.SequencePosition);
+        _claims.Remove(message.SequencePosition);
+    }
+
+    private static InvalidOperationException AlreadyHeld(long position)
+        => new($"The outbox already holds position {position.ToString(CultureInfo.InvariantCulture)}.");
 
     private static OutboxMessage Clone(OutboxMessage message)
         => new()

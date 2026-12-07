@@ -6,8 +6,14 @@ LawnDart.EventStore.EventSubscriptionFailedException.EventSubscriptionFailedExce
 LawnDart.EventStore.EventSubscriptionFailedException.SubscriberId.get -> string!
 LawnDart.EventStore.QueryResult.TypesResolved.get -> bool
 LawnDart.EventStore.QueryResult.TypesResolved.init -> void
+LawnDart.Outbox.IOutboxWriter.DeleteSentAsync(int batchSize, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<int>!
+LawnDart.Outbox.IOutboxWriter.MarkAsDeadLetteredAsync(long sequencePosition, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+LawnDart.Outbox.IOutboxWriter.MarkAsProcessedAsync(long sequencePosition, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
 LawnDart.Outbox.IOutboxWriter.ResetAllDeadLetteredAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<int>!
-LawnDart.Outbox.IOutboxWriter.ResetDeadLetteredAsync(System.Guid messageId, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<bool>!
+LawnDart.Outbox.IOutboxWriter.ResetDeadLetteredAsync(long sequencePosition, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<bool>!
+*REMOVED*LawnDart.Outbox.IOutboxWriter.MarkAsDeadLetteredAsync(System.Guid messageId, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+*REMOVED*LawnDart.Outbox.IOutboxWriter.MarkAsProcessedAsync(System.Guid messageId, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+*REMOVED*LawnDart.Outbox.IOutboxWriter.ResetDeadLetteredAsync(System.Guid messageId, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<bool>!
 LawnDart.Dcb.DcbProjector<TState>.UseTagFormat(LawnDart.Tagging.ITagFormat! format, Microsoft.Extensions.Logging.ILogger? logger = null, bool warnOnUnknownTag = true) -> void
 LawnDart.Dcb.DcbReactor<TEvent>.UseTagFormat(LawnDart.Tagging.ITagFormat! format, Microsoft.Extensions.Logging.ILogger? logger = null, bool warnOnUnknownTag = true) -> void
 LawnDart.Tagging.ITagFormat
@@ -191,7 +197,8 @@ static LawnDart.Publishing.PublishedEventMap.NothingDeclaredMessage(string! cont
 ~override LawnDart.Publishing.PublishContext.Equals(object obj) -> bool
 ~override LawnDart.Publishing.PublishContext.ToString() -> string
 *REMOVED*LawnDart.Outbox.IOutboxWriter.RecordFailureAsync(System.Guid messageId, string! error, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
-LawnDart.Outbox.IOutboxWriter.RecordFailureAsync(System.Guid messageId, string! error, long publishedTo = 0, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+*REMOVED*LawnDart.Outbox.IOutboxWriter.RecordFailureAsync(System.Guid messageId, string! error, long publishedTo = 0, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
+LawnDart.Outbox.IOutboxWriter.RecordFailureAsync(long sequencePosition, string! error, long publishedTo = 0, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
 LawnDart.Outbox.OutboxMessage.PublishedTo.get -> long
 LawnDart.Outbox.OutboxMessage.PublishedTo.set -> void
 LawnDart.Aggregates.IAggregateRepository.CreateAsync<T>(LawnDart.EventStore.StreamId streamId, System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task<T!>!
