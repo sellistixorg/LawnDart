@@ -372,16 +372,25 @@ public class SqlServerOutboxWriterTests : IAsyncLifetime
     {
         var writer = new SqlServerOutboxWriter(_connectionString!, schemaName: "planbox", claimLease: TimeSpan.Zero);
         await writer.InitializeSchemaAsync();
-        var pending = new List<OutboxMessage>();
-        for (var i = 1; i <= 2000; i++)
-            pending.Add(Row(i));
-        await writer.WriteBatchAsync(pending);
+        // Sent rows sit at the low positions, so a scan from the start of the
+        // clustered key steps over them. The pending index does not.
         var sent = new List<OutboxMessage>();
-        for (var i = 2001; i <= 4000; i++)
+        for (var i = 1; i <= 8000; i++)
             sent.Add(Row(i));
         await writer.WriteBatchAsync(sent);
-        for (var i = 2001; i <= 4000; i++)
-            await writer.MarkAsProcessedAsync(i);
+        await using (var mark = new SqlConnection(_connectionString))
+        {
+            await mark.OpenAsync();
+            await using var update = new SqlCommand(
+                "UPDATE [planbox].[outbox] SET processed_at = SYSUTCDATETIME() WHERE global_position <= 8000",
+                mark);
+            await update.ExecuteNonQueryAsync();
+        }
+
+        var pending = new List<OutboxMessage>();
+        for (var i = 8001; i <= 9000; i++)
+            pending.Add(Row(i));
+        await writer.WriteBatchAsync(pending);
 
         await using var connection = new SqlConnection(_connectionString);
         await connection.OpenAsync();

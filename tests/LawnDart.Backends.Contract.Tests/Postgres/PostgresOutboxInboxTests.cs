@@ -59,9 +59,9 @@ public sealed class PostgresOutboxInboxTests
         await using var connection = new NpgsqlConnection(_fixture.ConnectionString);
         await connection.OpenAsync();
         await using var expire = new NpgsqlCommand(
-            $"UPDATE {writer.QualifiedTableName} SET claimed_until = clock_timestamp() - interval '1 second' WHERE id = @id",
+            $"UPDATE {writer.QualifiedTableName} SET claimed_until = clock_timestamp() - interval '1 second' WHERE global_position = @position",
             connection);
-        expire.Parameters.AddWithValue("id", message.Id);
+        expire.Parameters.AddWithValue("position", message.SequencePosition);
         Assert.Equal(1, await expire.ExecuteNonQueryAsync());
 
         Assert.Equal(message.Id, Assert.Single(await writer.GetUnprocessedAsync(10)).Id);
@@ -319,7 +319,7 @@ public sealed class PostgresOutboxInboxTests
 
         await inbox.Store.MarkProcessedAsync("after-events", DateTimeOffset.UtcNow);
         Assert.True(await inbox.Store.IsProcessedAsync("after-events"));
-        await writer.WriteAsync(Message(1));
+        await writer.WriteAsync(Message(1_000_000_000));
         var streamId = "acme:Order:" + Guid.NewGuid().ToString("N");
         await opened.Store.AppendAsync(StreamId.Parse(streamId), [ContractEvent.Tick()]);
         var rows = await opened.RequireOutbox().GetUnprocessedAsync(10);

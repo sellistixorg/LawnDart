@@ -379,7 +379,7 @@ internal static class OutboxWork
         var session = await StoreFactory.OpenOutboxAsync(
             endpoint,
             schema,
-            claimLease: TimeSpan.Zero,
+            claimLease: null,
             notifyOnAppend: false,
             cancellationToken,
             sentRetention: retention).ConfigureAwait(false);
