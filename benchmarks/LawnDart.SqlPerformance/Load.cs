@@ -5,10 +5,13 @@ using LawnDart.EventStore;
 using LawnDart.Snapshots;
 using LawnDart.EventSourcing.Postgres;
 using LawnDart.EventSourcing.Postgres.EventStore;
+using LawnDart.EventSourcing.Postgres.Outbox;
 using LawnDart.EventSourcing.Postgres.Snapshots;
 using LawnDart.EventSourcing.SqlServer;
 using LawnDart.EventSourcing.SqlServer.EventStore;
+using LawnDart.EventSourcing.SqlServer.Outbox;
 using LawnDart.EventSourcing.SqlServer.Snapshots;
+using LawnDart.Outbox;
 using Microsoft.Data.SqlClient;
 using Npgsql;
 
@@ -80,6 +83,111 @@ internal static class StoreFactory
         await store.InitializeSchemaAsync(cancellationToken).ConfigureAwait(false);
         return store;
     }
+
+    /// <summary>
+    /// Store options for an outbox case. Same settings as <see cref="SqlOptions"/>,
+    /// with the outbox on and a schema of its own.
+    /// </summary>
+    public static SqlServerEventStoreOptions SqlOutboxOptions(string connectionString, string schema, TimeSpan? claimLease)
+    {
+        var options = SqlOptions(connectionString);
+        options.SchemaName = schema;
+        options.ContextName = schema;
+        options.EnableOutbox = true;
+        if (claimLease is not null)
+            options.OutboxClaimLease = claimLease.Value;
+        return options;
+    }
+
+    /// <summary>
+    /// Store options for an outbox case. Same settings as <see cref="PgOptions"/>,
+    /// with the outbox on and a schema of its own.
+    /// </summary>
+    public static PostgresEventStoreOptions PgOutboxOptions(
+        string connectionString,
+        string schema,
+        TimeSpan? claimLease,
+        bool notifyOnAppend)
+    {
+        var options = PgOptions(connectionString);
+        options.SchemaName = schema;
+        options.ContextName = schema;
+        options.EnableOutbox = true;
+        options.NotifyOnAppend = notifyOnAppend;
+        if (claimLease is not null)
+            options.OutboxClaimLease = claimLease.Value;
+        return options;
+    }
+
+    public static IOutboxWriter CreateOutboxWriter(EngineEndpoint endpoint, string schema, TimeSpan? claimLease)
+    {
+        if (endpoint.Kind == DatabaseKind.Postgres)
+        {
+            var options = PgOutboxOptions(endpoint.DatabaseConnectionString, schema, claimLease, notifyOnAppend: false);
+            return new PostgresOutboxWriter(
+                endpoint.DatabaseConnectionString,
+                tableName: options.OutboxTableName,
+                logger: null,
+                schemaName: options.SchemaName,
+                claimLease: options.OutboxClaimLease);
+        }
+
+        var sql = SqlOutboxOptions(endpoint.DatabaseConnectionString, schema, claimLease);
+        return new SqlServerOutboxWriter(
+            endpoint.DatabaseConnectionString,
+            tableName: sql.OutboxTableName,
+            logger: null,
+            schemaName: sql.SchemaName,
+            claimLease: sql.OutboxClaimLease);
+    }
+
+    public static async Task<OutboxBenchStore> OpenOutboxAsync(
+        EngineEndpoint endpoint,
+        string schema,
+        TimeSpan? claimLease,
+        bool notifyOnAppend,
+        CancellationToken cancellationToken)
+    {
+        if (endpoint.Kind == DatabaseKind.Postgres)
+        {
+            var options = PgOutboxOptions(endpoint.DatabaseConnectionString, schema, claimLease, notifyOnAppend);
+            var store = new PostgresEventStore(endpoint.DatabaseConnectionString, options: options);
+            await store.InitializeSchemaAsync(cancellationToken).ConfigureAwait(false);
+            var writer = new PostgresOutboxWriter(
+                endpoint.DatabaseConnectionString,
+                tableName: options.OutboxTableName,
+                logger: null,
+                schemaName: options.SchemaName,
+                claimLease: options.OutboxClaimLease);
+            await writer.InitializeSchemaAsync(cancellationToken).ConfigureAwait(false);
+            return new OutboxBenchStore(store, writer);
+        }
+
+        var sql = SqlOutboxOptions(endpoint.DatabaseConnectionString, schema, claimLease);
+        var sqlStore = new SqlServerEventStore(endpoint.DatabaseConnectionString, options: sql);
+        await sqlStore.InitializeSchemaAsync(cancellationToken).ConfigureAwait(false);
+        var sqlWriter = new SqlServerOutboxWriter(
+            endpoint.DatabaseConnectionString,
+            tableName: sql.OutboxTableName,
+            logger: null,
+            schemaName: sql.SchemaName,
+            claimLease: sql.OutboxClaimLease);
+        await sqlWriter.InitializeSchemaAsync(cancellationToken).ConfigureAwait(false);
+        return new OutboxBenchStore(sqlStore, sqlWriter);
+    }
+}
+
+internal sealed class OutboxBenchStore
+{
+    public OutboxBenchStore(IEventLog log, IOutboxWriter writer)
+    {
+        Log = log;
+        Writer = writer;
+    }
+
+    public IEventLog Log { get; }
+
+    public IOutboxWriter Writer { get; }
 }
 
 internal static class Loader
