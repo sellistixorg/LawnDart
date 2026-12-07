@@ -27,13 +27,16 @@ public partial class SqlServerEventStore
 
     /// <summary>
     /// Creates the event store tables, sequences, indexes and the format stamp if they don't exist.
+    /// A position range or row compression mismatch throws <see cref="InvalidOperationException"/>.
     /// </summary>
     /// <remarks>
     /// Run this from a deploy job or an admin tool, once per deploy.
     /// Normal app startup should not call it. Everything is created in one transaction,
     /// under a lock, so two nodes that run it together create the objects once.
-    /// A database that holds another format, or the same format with another table
-    /// layout, is refused with <see cref="IncompatibleEventStoreSchemaException"/> and is not changed.
+    /// A database that holds another format is refused with
+    /// <see cref="IncompatibleEventStoreSchemaException"/> and is not changed.
+    /// A position range or row compression mismatch throws <see cref="InvalidOperationException"/>
+    /// and is not changed.
     /// </remarks>
     public async Task InitializeSchemaAsync(CancellationToken cancellationToken = default)
     {
@@ -43,7 +46,7 @@ public partial class SqlServerEventStore
                 EXEC('CREATE SCHEMA {SqlIdentifier.Literal(SqlIdentifier.Quote(_schemaName))} AUTHORIZATION dbo');
             END";
 
-        var connection = new SqlConnection(_connectionString);
+        var connection = new SqlConnection(_migrationConnectionString);
         await using var connectionDisposal = connection.ConfigureAwait(false);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
         await ExecuteSchemaAsync(connection, null, schemaSql, cancellationToken).ConfigureAwait(false);
@@ -83,6 +86,7 @@ public partial class SqlServerEventStore
         await SqlServerSnapshotSchema.EnsureCreatedAsync(
             connection, _schemaName, dcbSnapTable, eventSnapTable, cancellationToken).ConfigureAwait(false);
         await WarmEventTypesAsync(connection, cancellationToken).ConfigureAwait(false);
+        await EnsureRangesAsync(_migrationConnectionString, position: null, moveRows: false, cancellationToken).ConfigureAwait(false);
 
         _logger?.LogInformation("Initialized event store schema for table {TableName}", _tableName);
     }
@@ -193,6 +197,10 @@ public partial class SqlServerEventStore
             );
             """);
 
+        if (_options.UsesPositionPartitions)
+            yield return CreatePartitionObjectsSql();
+
+        var eventsOn = OnPositionClause();
         yield return IfNoTable(_qTable, $"""
             CREATE TABLE {_qTable} (
                 [global_position] BIGINT NOT NULL,
@@ -209,26 +217,26 @@ public partial class SqlServerEventStore
                 [payload] VARBINARY(MAX) NOT NULL,
                 [metadata] VARBINARY(MAX) NULL,
                 [tags] NVARCHAR(MAX) NULL,
-                CONSTRAINT {Constraint("pk_", _tableName)} PRIMARY KEY CLUSTERED ([global_position])
-            );
+                CONSTRAINT {Constraint("pk_", _tableName)} PRIMARY KEY CLUSTERED ([global_position]){RowCompressionClause(_options.RowCompressionOnEvents)}
+            ){eventsOn};
             """);
 
         yield return IfNoIndex(_qTable, StreamKeyIndexName, $"""
             CREATE NONCLUSTERED INDEX [{StreamKeyIndexName}]
                 ON {_qTable} ([stream_key], [version])
-                INCLUDE ([event_type_id], [schema_version], [codec_id], [recorded_at]);
+                INCLUDE ([event_type_id], [schema_version], [codec_id], [recorded_at]){IndexStorage(_options.RowCompressionOnEvents, _options.UsesPositionPartitions)};
             """);
 
         yield return IfNoIndex(_qTable, TypeIndexName, $"""
             CREATE NONCLUSTERED INDEX [{TypeIndexName}]
-                ON {_qTable} ([event_type_id], [global_position]);
+                ON {_qTable} ([event_type_id], [global_position]){IndexStorage(_options.RowCompressionOnEvents, _options.UsesPositionPartitions)};
             """);
 
         if (_options.Tenancy == Tenancy.Shared)
         {
             yield return IfNoIndex(_qTable, TenantIndexName, $"""
                 CREATE NONCLUSTERED INDEX [{TenantIndexName}]
-                    ON {_qTable} ([tenant_key], [global_position]);
+                    ON {_qTable} ([tenant_key], [global_position]){IndexStorage(_options.RowCompressionOnEvents, _options.UsesPositionPartitions)};
                 """);
         }
 
@@ -237,13 +245,13 @@ public partial class SqlServerEventStore
                 [tag_id] BIGINT NOT NULL,
                 [global_position] BIGINT NOT NULL,
                 [event_type_id] INT NOT NULL,
-                CONSTRAINT {Constraint("pk_", _tagsTableName)} PRIMARY KEY CLUSTERED ([tag_id], [global_position])
-            );
+                CONSTRAINT {Constraint("pk_", _tagsTableName)} PRIMARY KEY CLUSTERED ([tag_id], [global_position]){RowCompressionClause(_options.RowCompressionOnEventTags)}
+            ){eventsOn};
             """);
 
         yield return IfNoIndex(_qTags, EventTagsTypeIndexName, $"""
             CREATE NONCLUSTERED INDEX [{EventTagsTypeIndexName}]
-                ON {_qTags} ([tag_id], [event_type_id], [global_position]);
+                ON {_qTags} ([tag_id], [event_type_id], [global_position]){IndexStorage(_options.RowCompressionOnEventTags, _options.UsesPositionPartitions)};
             """);
 
         yield return IfNoTable(_qRegistry, $"""
@@ -278,13 +286,13 @@ public partial class SqlServerEventStore
             CREATE TABLE {_qStreamTags} (
                 [tag_id] BIGINT NOT NULL,
                 [stream_key] BIGINT NOT NULL,
-                CONSTRAINT {Constraint("pk_", _streamTagsTableName)} PRIMARY KEY CLUSTERED ([tag_id], [stream_key])
-            );
+                CONSTRAINT {Constraint("pk_", _streamTagsTableName)} PRIMARY KEY CLUSTERED ([tag_id], [stream_key]){RowCompressionClause(_options.RowCompressionOnStreamTags)}
+            ) ON [PRIMARY];
             """);
 
         yield return IfNoIndex(_qStreamTags, StreamTagsByStreamIndexName, $"""
             CREATE NONCLUSTERED INDEX [{StreamTagsByStreamIndexName}]
-                ON {_qStreamTags} ([stream_key], [tag_id]);
+                ON {_qStreamTags} ([stream_key], [tag_id]){IndexStorage(_options.RowCompressionOnStreamTags, partitioned: false)};
             """);
 
         yield return IfNoTable(_qFence, $"""
@@ -324,11 +332,19 @@ public partial class SqlServerEventStore
                     INNER JOIN {SqlIdentifier.Literal(_qTypes)} t ON t.id = e.event_type_id');
             """;
 
+        yield return EnsurePartitionsProcedureSql();
+        yield return EnsurePartitionsMarkerSql();
+
+        var partitioningBit = _options.UsesPositionPartitions ? "1" : "0";
+        var partitionSizeSql = _options.UsesPositionPartitions
+            ? _options.PartitionSize.ToString(CultureInfo.InvariantCulture)
+            : "NULL";
+        var component = "N'" + SqlIdentifier.Literal(_tableName) + "'";
         yield return $"""
-            IF NOT EXISTS (SELECT 1 FROM {_qSchemaInfo} WHERE [component] = @component)
+            IF NOT EXISTS (SELECT 1 FROM {_qSchemaInfo} WHERE [component] = {component})
                 INSERT INTO {_qSchemaInfo} ([component], [format], [partition_count], [partitioning], [updated_at], [partition_size])
-                VALUES (@component, {CurrentSchemaFormat}, 0, 0, SYSUTCDATETIME(), NULL);
-            """.Replace("@component", "N'" + SqlIdentifier.Literal(_tableName) + "'", StringComparison.Ordinal);
+                VALUES ({component}, {CurrentSchemaFormat}, 0, {partitioningBit}, SYSUTCDATETIME(), {partitionSizeSql});
+            """;
     }
 
     // ── Refusal by structure ─────────────────────────────────────────────────
@@ -342,16 +358,16 @@ public partial class SqlServerEventStore
         SqlTransaction? transaction,
         CancellationToken cancellationToken)
     {
-        var stamp = await ReadStampedFormatAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
-        if (stamp is not null)
+        var stamp = await ReadStampAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+        if (stamp is { } foundStamp)
         {
-            var found = stamp.Value.ToString(CultureInfo.InvariantCulture);
+            var found = foundStamp.Format.ToString(CultureInfo.InvariantCulture);
             if (!string.Equals(found, CurrentSchemaFormat, StringComparison.Ordinal))
                 throw new IncompatibleEventStoreSchemaException(_qTable, found, CurrentSchemaFormat);
 
-            if (!await HasCurrentLayoutAsync(connection, transaction, cancellationToken).ConfigureAwait(false))
-                throw new IncompatibleEventStoreSchemaException(
-                    _qTable, found, CurrentSchemaFormat, "it has an earlier table layout");
+            var gaps = await CollectLayoutGapsAsync(connection, transaction, foundStamp, includeHeadRange: false, cancellationToken).ConfigureAwait(false);
+            if (gaps.Count > 0)
+                throw LayoutGap(found, gaps[0]);
             return;
         }
 
@@ -362,22 +378,42 @@ public partial class SqlServerEventStore
         }
     }
 
-    private async Task<int?> ReadStampedFormatAsync(
+    private Exception LayoutGap(string found, string gap)
+    {
+        if (gap.StartsWith("This schema was created with position ranges", StringComparison.Ordinal)
+            || gap.StartsWith("row compression on ", StringComparison.Ordinal))
+            return new InvalidOperationException(gap);
+        var reason = gap.Contains("earlier table layout", StringComparison.Ordinal)
+            ? "it has an earlier table layout"
+            : gap;
+        return new IncompatibleEventStoreSchemaException(_qTable, found, CurrentSchemaFormat, reason);
+    }
+
+    private readonly record struct EventStoreStamp(int Format, bool Partitioning, long? PartitionSize);
+
+    private async Task<EventStoreStamp?> ReadStampAsync(
         SqlConnection connection,
         SqlTransaction? transaction,
         CancellationToken cancellationToken)
     {
         var sql = $"""
             IF OBJECT_ID(N'{SqlIdentifier.Literal(_qSchemaInfo)}', N'U') IS NULL
-                SELECT CAST(NULL AS INT)
+                SELECT CAST(NULL AS int) AS [format], CAST(NULL AS bit) AS [partitioning], CAST(NULL AS bigint) AS [partition_size]
             ELSE
-                SELECT TOP (1) [format] FROM {_qSchemaInfo} WHERE [component] = @component
+                SELECT TOP (1) [format], [partitioning], [partition_size]
+                FROM {_qSchemaInfo} WHERE [component] = @component
             """;
         var command = transaction is null ? new SqlCommand(sql, connection) : new SqlCommand(sql, connection, transaction);
         await using var commandDisposal = command.ConfigureAwait(false);
         command.Parameters.Add(new SqlParameter("@component", System.Data.SqlDbType.NVarChar, 128) { Value = _tableName });
-        var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return result is null or DBNull ? null : Convert.ToInt32(result, CultureInfo.InvariantCulture);
+        var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await using var readerDisposal = reader.ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false) || reader.IsDBNull(0))
+            return null;
+        return new EventStoreStamp(
+            reader.GetInt32(0),
+            reader.GetBoolean(1),
+            reader.IsDBNull(2) ? null : reader.GetInt64(2));
     }
 
     private async Task<bool> AnyStoreTableExistsAsync(
@@ -545,9 +581,9 @@ public partial class SqlServerEventStore
         if (!tableExists)
             missing.Add(_tableName);
 
-        var stamped = await ReadStampedFormatAsync(connection, null, cancellationToken).ConfigureAwait(false);
-        if (stamped is not null)
-            found = stamped.Value.ToString(CultureInfo.InvariantCulture);
+        var stamp = await ReadStampAsync(connection, null, cancellationToken).ConfigureAwait(false);
+        if (stamp is { } stamped)
+            found = stamped.Format.ToString(CultureInfo.InvariantCulture);
         else if (tableExists)
             found = await ReadLegacyFormatAsync(connection, null, cancellationToken).ConfigureAwait(false);
 
@@ -572,13 +608,439 @@ public partial class SqlServerEventStore
         await SqlSchemaProbe.AddMissingAsync(connection, _schemaName, dcb, "U", missing, cancellationToken).ConfigureAwait(false);
         await SqlSchemaProbe.AddMissingAsync(connection, _schemaName, events, "U", missing, cancellationToken).ConfigureAwait(false);
 
-        if (missing.Count == 0
-            && string.Equals(found, CurrentSchemaFormat, StringComparison.Ordinal)
-            && !await HasCurrentLayoutAsync(connection, null, cancellationToken).ConfigureAwait(false))
+        if (string.Equals(found, CurrentSchemaFormat, StringComparison.Ordinal) && stamp is { } current)
         {
-            missing.Add("format " + CurrentSchemaFormat + " with an earlier table layout (recreate the database)");
+            foreach (var gap in await CollectLayoutGapsAsync(connection, null, current, includeHeadRange: true, cancellationToken).ConfigureAwait(false))
+                missing.Add(gap);
         }
 
         return SqlSchemaProbe.Finish(CurrentSchemaFormat, found, missing);
+    }
+
+    private async Task<List<string>> CollectLayoutGapsAsync(
+        SqlConnection connection,
+        SqlTransaction? transaction,
+        EventStoreStamp stamp,
+        bool includeHeadRange,
+        CancellationToken cancellationToken)
+    {
+        var gaps = new List<string>();
+        if (!await HasCurrentLayoutAsync(connection, transaction, cancellationToken).ConfigureAwait(false)
+            || !await HasEnsureMarkerAsync(connection, transaction, cancellationToken).ConfigureAwait(false))
+        {
+            gaps.Add("format " + CurrentSchemaFormat + " with an earlier table layout (recreate the database)");
+            return gaps;
+        }
+
+        var wanted = _options.UsesPositionPartitions;
+        if (stamp.Partitioning != wanted || (wanted && stamp.PartitionSize != _options.PartitionSize))
+        {
+            gaps.Add(PositionRangeMismatchMessage(stamp));
+            return gaps;
+        }
+
+        await AddCompressionGapsAsync(connection, transaction, gaps, cancellationToken).ConfigureAwait(false);
+        await AddPartitionGapsAsync(connection, transaction, gaps, includeHeadRange, cancellationToken).ConfigureAwait(false);
+        return gaps;
+    }
+
+    private string PositionRangeMismatchMessage(EventStoreStamp stamp)
+    {
+        var wanted = _options.UsesPositionPartitions;
+        return "This schema was created with position ranges "
+            + (stamp.Partitioning ? "on, " + RangeSizeText(stamp.PartitionSize) : "off")
+            + ". This store has position ranges "
+            + (wanted ? "on, " + RangeSizeText(_options.PartitionSize) : "off")
+            + ". Set PositionPartitioning and PartitionSize to the stamped values. "
+            + LayoutChangeDoc;
+    }
+
+    /// <summary>Doc file and heading for keeping rows when ranges, size, or compression change.</summary>
+    private const string LayoutChangeDoc =
+        "See docs/POSITION_RANGES.md, Changing the layout of an existing store.";
+
+    private static string RangeSizeText(long? size)
+        => size is { } value ? value.ToString("N0", CultureInfo.InvariantCulture) + " positions each" : "no size";
+
+    private async Task<bool> HasEnsureMarkerAsync(
+        SqlConnection connection,
+        SqlTransaction? transaction,
+        CancellationToken cancellationToken)
+    {
+        var sql = $"""
+            SELECT CASE WHEN EXISTS (
+                SELECT 1
+                FROM sys.extended_properties ep
+                INNER JOIN sys.objects o ON o.object_id = ep.major_id
+                INNER JOIN sys.schemas s ON s.schema_id = o.schema_id
+                WHERE ep.class = 1 AND ep.minor_id = 0
+                  AND ep.name = N'{SqlIdentifier.Literal(EnsurePartitionsMarkerName)}'
+                  AND s.name = N'{SqlIdentifier.Literal(_schemaName)}'
+                  AND o.name = N'{SqlIdentifier.Literal(EnsurePartitionsProcedureName)}'
+                  AND o.type = N'P')
+            THEN 1 ELSE 0 END
+            """;
+        return await ScalarFlagAsync(connection, transaction, sql, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task AddCompressionGapsAsync(
+        SqlConnection connection,
+        SqlTransaction? transaction,
+        List<string> gaps,
+        CancellationToken cancellationToken)
+    {
+        await AddCompressionGapAsync(connection, transaction, gaps, _qTable, "events", _options.RowCompressionOnEvents, cancellationToken).ConfigureAwait(false);
+        await AddCompressionGapAsync(connection, transaction, gaps, _qTags, "event_tags", _options.RowCompressionOnEventTags, cancellationToken).ConfigureAwait(false);
+        await AddCompressionGapAsync(connection, transaction, gaps, _qStreamTags, "stream_tags", _options.RowCompressionOnStreamTags, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task AddCompressionGapAsync(
+        SqlConnection connection,
+        SqlTransaction? transaction,
+        List<string> gaps,
+        string qualified,
+        string label,
+        bool compressed,
+        CancellationToken cancellationToken)
+    {
+        var sql = $"""
+            SELECT p.data_compression
+            FROM sys.indexes i
+            INNER JOIN sys.partitions p ON p.object_id = i.object_id AND p.index_id = i.index_id
+            WHERE i.object_id = OBJECT_ID(N'{SqlIdentifier.Literal(qualified)}')
+              AND i.index_id > 0
+              AND i.is_hypothetical = 0
+            """;
+        List<int>? values;
+        try
+        {
+            values = await ReadIntsAsync(connection, transaction, sql, cancellationToken).ConfigureAwait(false);
+        }
+        catch (SqlException ex) when (ex.Number is 229 or 230)
+        {
+            return;
+        }
+
+        if (values.Count == 0)
+            return;
+        var expected = compressed ? 1 : 0;
+        if (values.Any(value => value != expected))
+            gaps.Add("row compression on " + label + " does not match. " + LayoutChangeDoc);
+    }
+
+    private async Task AddPartitionGapsAsync(
+        SqlConnection connection,
+        SqlTransaction? transaction,
+        List<string> gaps,
+        bool includeHeadRange,
+        CancellationToken cancellationToken)
+    {
+        if (_options.UsesPositionPartitions)
+        {
+            if (!await PartitionFunctionMatchesAsync(connection, transaction, cancellationToken).ConfigureAwait(false))
+                gaps.Add(PartitionFunctionName);
+            if (!await PartitionSchemeMatchesAsync(connection, transaction, cancellationToken).ConfigureAwait(false))
+                gaps.Add(PartitionSchemeName);
+            await AddAlignmentGapAsync(connection, transaction, gaps, _qTable, "events", aligned: true, cancellationToken).ConfigureAwait(false);
+            await AddAlignmentGapAsync(connection, transaction, gaps, _qTags, "event_tags", aligned: true, cancellationToken).ConfigureAwait(false);
+            if (includeHeadRange)
+                await AddHeadRangeGapAsync(connection, transaction, gaps, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            await AddAlignmentGapAsync(connection, transaction, gaps, _qTable, "events", aligned: false, cancellationToken).ConfigureAwait(false);
+            await AddAlignmentGapAsync(connection, transaction, gaps, _qTags, "event_tags", aligned: false, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<bool> PartitionFunctionMatchesAsync(
+        SqlConnection connection,
+        SqlTransaction? transaction,
+        CancellationToken cancellationToken)
+    {
+        var sql = """
+            SELECT CASE WHEN EXISTS (
+                SELECT 1
+                FROM sys.partition_functions pf
+                INNER JOIN sys.partition_parameters pp ON pp.function_id = pf.function_id
+                INNER JOIN sys.types ty ON ty.system_type_id = pp.system_type_id AND ty.user_type_id = ty.system_type_id
+                WHERE pf.name = @name
+                  AND pf.boundary_value_on_right = 1
+                  AND ty.name = N'bigint')
+            THEN 1 ELSE 0 END
+            """;
+        var command = transaction is null ? new SqlCommand(sql, connection) : new SqlCommand(sql, connection, transaction);
+        await using var commandDisposal = command.ConfigureAwait(false);
+        command.Parameters.Add(new SqlParameter("@name", PartitionFunctionName));
+        var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        return result is not null and not DBNull && Convert.ToInt32(result, CultureInfo.InvariantCulture) == 1;
+    }
+
+    private async Task<bool> PartitionSchemeMatchesAsync(
+        SqlConnection connection,
+        SqlTransaction? transaction,
+        CancellationToken cancellationToken)
+    {
+        var sql = """
+            SELECT CASE WHEN EXISTS (
+                SELECT 1
+                FROM sys.partition_schemes ps
+                INNER JOIN sys.partition_functions pf ON pf.function_id = ps.function_id
+                WHERE ps.name = @scheme AND pf.name = @function)
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM sys.partition_schemes ps
+                    INNER JOIN sys.destination_data_spaces dds ON dds.partition_scheme_id = ps.data_space_id
+                    INNER JOIN sys.filegroups fg ON fg.data_space_id = dds.data_space_id
+                    WHERE ps.name = @scheme AND fg.name <> N'PRIMARY')
+            THEN 1 ELSE 0 END
+            """;
+        var command = transaction is null ? new SqlCommand(sql, connection) : new SqlCommand(sql, connection, transaction);
+        await using var commandDisposal = command.ConfigureAwait(false);
+        command.Parameters.Add(new SqlParameter("@scheme", PartitionSchemeName));
+        command.Parameters.Add(new SqlParameter("@function", PartitionFunctionName));
+        var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        return result is not null and not DBNull && Convert.ToInt32(result, CultureInfo.InvariantCulture) == 1;
+    }
+
+    private async Task AddAlignmentGapAsync(
+        SqlConnection connection,
+        SqlTransaction? transaction,
+        List<string> gaps,
+        string qualified,
+        string label,
+        bool aligned,
+        CancellationToken cancellationToken)
+    {
+        var sql = aligned
+            ? $"""
+                SELECT i.name
+                FROM sys.indexes i
+                INNER JOIN sys.data_spaces ds ON ds.data_space_id = i.data_space_id
+                WHERE i.object_id = OBJECT_ID(N'{SqlIdentifier.Literal(qualified)}')
+                  AND i.index_id > 0 AND i.is_hypothetical = 0
+                  AND NOT (ds.type = N'PS' AND ds.name = @scheme)
+                """
+            : $"""
+                SELECT i.name
+                FROM sys.indexes i
+                INNER JOIN sys.data_spaces ds ON ds.data_space_id = i.data_space_id
+                WHERE i.object_id = OBJECT_ID(N'{SqlIdentifier.Literal(qualified)}')
+                  AND i.index_id > 0 AND i.is_hypothetical = 0
+                  AND ds.type = N'PS'
+                """;
+        var command = transaction is null ? new SqlCommand(sql, connection) : new SqlCommand(sql, connection, transaction);
+        await using var commandDisposal = command.ConfigureAwait(false);
+        if (aligned)
+            command.Parameters.Add(new SqlParameter("@scheme", PartitionSchemeName));
+        var names = new List<string>();
+        var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await using var readerDisposal = reader.ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            names.Add(reader.GetString(0));
+        if (names.Count > 0)
+            gaps.Add(label + " index " + names[0] + (aligned ? " is not aligned" : " is partitioned"));
+    }
+
+    private async Task AddHeadRangeGapAsync(
+        SqlConnection connection,
+        SqlTransaction? transaction,
+        List<string> gaps,
+        CancellationToken cancellationToken)
+    {
+        var newest = await NewestPositionAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+        if (newest is not { } position)
+            return;
+
+        var boundaries = await ReadBoundariesAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+        AddMissingRangeGaps(gaps, position, _options.PartitionSize, boundaries);
+    }
+
+    /// <summary>How many missing ranges <see cref="AddMissingRangeGaps"/> names before it counts the rest.</summary>
+    internal const int MaxReportedMissingRanges = 8;
+
+    /// <summary>
+    /// Reports ranges whose boundary is absent, from the boundaries that exist.
+    /// Names at most <see cref="MaxReportedMissingRanges"/> of them, then a count of the rest.
+    /// </summary>
+    internal static void AddMissingRangeGaps(List<string> gaps, long position, long size, IEnumerable<long> boundaries)
+    {
+        if (size < 1)
+            return;
+
+        var head = (Math.Max(position, 1) - 1) / size;
+        var present = new List<long>();
+        var nextBoundary = NextHeadBoundary(head, size);
+        var hasNext = false;
+        foreach (var boundary in boundaries)
+        {
+            if (nextBoundary is { } expected && boundary == expected)
+                hasNext = true;
+            if (boundary < 1 || (boundary - 1) % size != 0)
+                continue;
+            var range = (boundary - 1) / size;
+            if (range >= 0 && range <= head)
+                present.Add(range);
+        }
+
+        present.Sort();
+        long next = 0;
+        var reported = 0;
+        long hidden = 0;
+        foreach (var range in present)
+        {
+            if (range < next)
+                continue;
+            AddRangeGapSpan(gaps, next, range - 1, ref reported, ref hidden);
+            next = range + 1;
+        }
+
+        if (next <= head)
+            AddRangeGapSpan(gaps, next, head, ref reported, ref hidden);
+        if (hidden == 1)
+            gaps.Add("1 more position range is missing");
+        else if (hidden > 1)
+            gaps.Add(hidden.ToString(CultureInfo.InvariantCulture) + " more position ranges are missing");
+
+        if (position >= 1 && nextBoundary is { } required && !hasNext)
+            gaps.Add("position range " + head.ToString(CultureInfo.InvariantCulture) + " is the last range and it holds rows");
+    }
+
+    private static long? NextHeadBoundary(long head, long size)
+    {
+        if (head < 0 || size < 1 || head > (long.MaxValue / size) - 1)
+            return null;
+        return ((head + 1) * size) + 1;
+    }
+
+    private static void AddRangeGapSpan(List<string> gaps, long from, long to, ref int reported, ref long hidden)
+    {
+        if (to < from)
+            return;
+        var count = to - from;
+        if (count < long.MaxValue)
+            count++;
+        var room = MaxReportedMissingRanges - reported;
+        if (room < 0)
+            room = 0;
+        var show = count < room ? (int)count : room;
+        for (var i = 0; i < show; i++)
+            gaps.Add("position range " + (from + i).ToString(CultureInfo.InvariantCulture) + " is missing");
+        reported += show;
+        hidden += count - show;
+    }
+
+    private async Task<HashSet<long>> ReadBoundariesAsync(
+        SqlConnection connection,
+        SqlTransaction? transaction,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT CONVERT(bigint, rv.value)
+            FROM sys.partition_range_values rv
+            INNER JOIN sys.partition_functions pf ON pf.function_id = rv.function_id
+            WHERE pf.name = @name
+            """;
+        var command = transaction is null ? new SqlCommand(sql, connection) : new SqlCommand(sql, connection, transaction);
+        await using var commandDisposal = command.ConfigureAwait(false);
+        command.Parameters.Add(new SqlParameter("@name", PartitionFunctionName));
+        var values = new HashSet<long>();
+        var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await using var readerDisposal = reader.ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            values.Add(reader.GetInt64(0));
+        return values;
+    }
+
+    private async Task<long?> NewestPositionAsync(
+        SqlConnection connection,
+        SqlTransaction? transaction,
+        CancellationToken cancellationToken)
+    {
+        long? sequence = null;
+        long? stored = null;
+        if (await HasObjectPermissionAsync(connection, transaction, _qSequence, "SELECT", cancellationToken).ConfigureAwait(false))
+        {
+            var sql = $"""
+                SELECT
+                    last_used_value,
+                    CONVERT(bigint, current_value),
+                    CONVERT(bigint, start_value),
+                    CONVERT(bigint, increment)
+                FROM sys.sequences
+                WHERE object_id = OBJECT_ID(N'{SqlIdentifier.Literal(_qSequence)}')
+                """;
+            var command = transaction is null ? new SqlCommand(sql, connection) : new SqlCommand(sql, connection, transaction);
+            await using var commandDisposal = command.ConfigureAwait(false);
+            var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            await using var readerDisposal = reader.ConfigureAwait(false);
+            if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                if (!reader.IsDBNull(0))
+                    sequence = Convert.ToInt64(reader.GetValue(0), CultureInfo.InvariantCulture);
+                else if (!reader.IsDBNull(2) && reader.GetInt64(2) > 1)
+                    sequence = reader.GetInt64(2) - (reader.IsDBNull(3) ? 1 : reader.GetInt64(3));
+                else
+                    sequence = 0;
+            }
+        }
+
+        if (await HasObjectPermissionAsync(connection, transaction, _qTable, "SELECT", cancellationToken).ConfigureAwait(false))
+        {
+            var sql = $"SELECT ISNULL(MAX([global_position]), 0) FROM {_qTable}";
+            var command = transaction is null ? new SqlCommand(sql, connection) : new SqlCommand(sql, connection, transaction);
+            await using var commandDisposal = command.ConfigureAwait(false);
+            var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+            if (result is not null and not DBNull)
+                stored = Convert.ToInt64(result, CultureInfo.InvariantCulture);
+        }
+
+        if (sequence is null && stored is null)
+            return null;
+        return Math.Max(sequence ?? 0, stored ?? 0);
+    }
+
+    private async Task<bool> HasObjectPermissionAsync(
+        SqlConnection connection,
+        SqlTransaction? transaction,
+        string qualified,
+        string permission,
+        CancellationToken cancellationToken)
+    {
+        const string sql = "SELECT HAS_PERMS_BY_NAME(@name, N'OBJECT', @permission)";
+        var command = transaction is null ? new SqlCommand(sql, connection) : new SqlCommand(sql, connection, transaction);
+        await using var commandDisposal = command.ConfigureAwait(false);
+        command.Parameters.Add(new SqlParameter("@name", qualified));
+        command.Parameters.Add(new SqlParameter("@permission", permission));
+        var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        return result is not null and not DBNull && Convert.ToInt32(result, CultureInfo.InvariantCulture) == 1;
+    }
+
+    private static async Task<bool> ScalarFlagAsync(
+        SqlConnection connection,
+        SqlTransaction? transaction,
+        string sql,
+        CancellationToken cancellationToken)
+    {
+        var command = transaction is null ? new SqlCommand(sql, connection) : new SqlCommand(sql, connection, transaction);
+        await using var commandDisposal = command.ConfigureAwait(false);
+        var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        return result is not null and not DBNull && Convert.ToInt32(result, CultureInfo.InvariantCulture) == 1;
+    }
+
+    private static async Task<List<int>> ReadIntsAsync(
+        SqlConnection connection,
+        SqlTransaction? transaction,
+        string sql,
+        CancellationToken cancellationToken)
+    {
+        var command = transaction is null ? new SqlCommand(sql, connection) : new SqlCommand(sql, connection, transaction);
+        await using var commandDisposal = command.ConfigureAwait(false);
+        var values = new List<int>();
+        var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await using var readerDisposal = reader.ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            values.Add(Convert.ToInt32(reader.GetValue(0), CultureInfo.InvariantCulture));
+        return values;
     }
 }

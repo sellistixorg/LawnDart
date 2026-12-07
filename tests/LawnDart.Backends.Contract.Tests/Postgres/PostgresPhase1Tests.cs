@@ -87,6 +87,9 @@ public sealed class PostgresPhase1Tests
             });
         var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => again.InitializeSchemaAsync());
         Assert.Contains("position ranges", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("POSITION_RANGES.md", ex.Message, StringComparison.Ordinal);
+        var sizeCheck = await again.VerifySchemaAsync();
+        Assert.Contains(sizeCheck.Missing, item => item.Contains("POSITION_RANGES.md", StringComparison.Ordinal));
 
         var off = new PostgresEventStore(
             _fixture.ConnectionString,
@@ -100,6 +103,9 @@ public sealed class PostgresPhase1Tests
             });
         ex = await Assert.ThrowsAsync<InvalidOperationException>(() => off.InitializeSchemaAsync());
         Assert.Contains("position ranges", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("POSITION_RANGES.md", ex.Message, StringComparison.Ordinal);
+        var offCheck = await off.VerifySchemaAsync();
+        Assert.Contains(offCheck.Missing, item => item.Contains("POSITION_RANGES.md", StringComparison.Ordinal));
     }
 
     [Fact]

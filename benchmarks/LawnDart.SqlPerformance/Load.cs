@@ -24,8 +24,22 @@ internal static class StoreFactory
         Tenancy = Tenancy.Shared,
         ValidateNames = true,
         EnableOutbox = false,
-        ReadHorizonGracePeriod = TimeSpan.FromMinutes(5)
+        ReadHorizonGracePeriod = TimeSpan.FromMinutes(5),
+        PartitionSize = SqlPartitionSize()
     };
+
+    /// <summary>
+    /// Events range size for SQL Server runs. <c>LAWNDART_SQLPERF_SQL_PARTITION_SIZE</c> sets a smaller size
+    /// so reads cross ranges; the default is the store default.
+    /// </summary>
+    public static long SqlPartitionSize()
+        => long.TryParse(
+            Environment.GetEnvironmentVariable("LAWNDART_SQLPERF_SQL_PARTITION_SIZE"),
+            NumberStyles.Integer,
+            CultureInfo.InvariantCulture,
+            out var size) && size > 0
+            ? size
+            : SqlServerEventStoreOptions.DefaultPartitionSize;
 
     public static PostgresEventStoreOptions PgOptions(string connectionString) => new()
     {
@@ -418,9 +432,13 @@ internal static class Loader
 
     private static async Task LoadSqlServerAsync(EngineEndpoint endpoint, DatasetPlan plan, CancellationToken cancellationToken)
     {
-        await StoreFactory.OpenSqlAsync(endpoint.DatabaseConnectionString, cancellationToken).ConfigureAwait(false);
+        var created = await StoreFactory.OpenSqlAsync(endpoint.DatabaseConnectionString, cancellationToken).ConfigureAwait(false);
         await using var connection = new SqlConnection(endpoint.DatabaseConnectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        var nextPosition = (plan.Size + 1).ToString(CultureInfo.InvariantCulture);
+        // Ranges have to exist before the rows are copied in. A later split of a filled range would move rows.
+        await ExecSqlAsync(connection, "ALTER SEQUENCE dbo.event_position RESTART WITH " + nextPosition, cancellationToken).ConfigureAwait(false);
+        await created.EnsurePartitionsAsync(cancellationToken).ConfigureAwait(false);
         var types = await InsertSqlTypesAsync(connection, cancellationToken).ConfigureAwait(false);
         var generator = new EventGenerator(plan);
         var streamKeys = new Dictionary<string, long>(StringComparer.Ordinal);
@@ -439,6 +457,7 @@ internal static class Loader
 
         var next = (plan.Size + 1).ToString(CultureInfo.InvariantCulture);
         await ExecSqlAsync(connection, "ALTER SEQUENCE dbo.event_position RESTART WITH " + next, cancellationToken).ConfigureAwait(false);
+        await created.EnsurePartitionsAsync(cancellationToken).ConfigureAwait(false);
         await ExecSqlAsync(
             connection,
             "ALTER SEQUENCE dbo.stream_key_sequence RESTART WITH " + nextStreamKey.ToString(CultureInfo.InvariantCulture),

@@ -154,6 +154,59 @@ A write adds the tenant row when it is missing. `events.tenant_key` holds the ke
 With `Tenancy.Shared` an index on (`tenant_key`, `global_position`) serves tenant scans.
 `ix_events_type` on (`event_type_id`, `global_position`) serves type filters.
 
+## Position ranges
+
+`events` and `event_tags` are split into ranges of global position when
+`PositionPartitioning` is null or true. `PartitionSize` is the number of
+positions in one range. The default is 100,000,000, and it must be from
+10,000 to 10^15. `Tenancy.Isolated` is refused at startup in this release,
+so a null setting means ranges are on. Both values are stamped in
+`schema_info` (`partitioning`, `partition_size`, `partition_count` 0).
+A later open with the other choice, or with a different size, is rejected.
+To change the layout and keep the events, see
+[Changing the layout of an existing store](#changing-the-layout-of-an-existing-store).
+
+The split is one `RANGE RIGHT` partition function and one scheme, shared by
+both tables. Every range is on `PRIMARY`. The function and scheme names
+include the schema and the events table, because those objects belong to the
+database: `pf_lawndart_events_position` and `ps_lawndart_events_position`
+for the defaults. Range `n` holds positions `n * PartitionSize + 1` through
+`(n + 1) * PartitionSize`. A position past the last boundary is stored in
+the last range. An append does not fail because a range is missing.
+
+The store keeps two empty ranges above the newest position.
+`InitializeSchemaAsync` creates them on the setup connection
+(`MigrationConnectionString`, or `ConnectionString` when that is null).
+Appends add the next empty ranges in the background. The background check
+stops at the first boundary that already has rows, and it does not split
+later empty boundaries past that one. `InitializeSchemaAsync` does not
+report a hole and does not repair one. `EnsurePartitionsAsync` is the repair.
+It creates every missing boundary from the first range through the two empty
+ranges ahead, including a gap in the middle and a range that already holds
+rows. That takes a schema lock and moves those rows, so run it when the
+database is quiet. The work runs in `ensure_event_partitions`, which runs as
+its owner. The app login needs `EXECUTE` on that procedure. Setup grants
+`EXECUTE` to `PUBLIC`. `VerifySchemaAsync` checks the function and the scheme.
+When a background split fails, the store
+logs one warning and waits 30 seconds. It also logs one warning when the
+newest position enters the last range.
+
+`RowCompressionOnEvents`, `RowCompressionOnEventTags`, and
+`RowCompressionOnStreamTags` default to true. Set one to false to create
+that table without row compression. `stream_tags` is not split into ranges.
+A later open with a different compression choice is rejected.
+
+`VerifySchemaAsync` checks the stamp, the function, the scheme, that the
+indexes are aligned, the procedure marker
+`LawnDart:ensure_event_partitions:1`, and row compression. It also checks
+ranges from the first through the one that holds the newest position.
+When many ranges are missing it names the first ones and how many more.
+It does not pass while a range is missing, or while those newest rows still
+sit in the last range. A missing function or scheme is reported as itself.
+These ranges are
+only a storage layout. They are not the projection work split by partition
+hash. See [Position ranges](../POSITION_RANGES.md).
+
 The stream registry is always on. `EnableStreamRegistry` and `AutoMaintainRegistry` are
 removed. An append locks that
 stream's registry row until it commits, so a second append of the same
@@ -276,14 +329,45 @@ InMemory remains the documented default for local work and Academy.
 
 Tags for that list live in `stream_tags` (`tag_id`, `stream_key`). The primary key is (`tag_id`, `stream_key`), and `ix_stream_tags_stream` serves the other direction. The tag text lives in `tags`, once per tenant. A tag page joins `tags` on the text, then `stream_tags`, then active streams, and continues from the last stream id. `GetStreamsByTagAsync` requires `tags.tenant_key` to equal `streams.tenant_key`. An append writes the stream's tag rows in its own transaction. There is no trigger and no backfill.
 
+## Changing the layout of an existing store
+
+`PositionPartitioning`, `PartitionSize`, and the three row compression
+options are fixed when the store is first set up. Changing them on the app
+does not change the database. Initialize and verify refuse the old layout
+and name `docs/POSITION_RANGES.md`.
+
+Path A copies the rows into a new schema or a new database and keeps
+`global_position` and the ids. Use a new schema name. Do not rename the old
+schema. Path B rebuilds the SQL Server tables in place: every index of
+`events` and `event_tags` moves onto the partition scheme or onto
+`PRIMARY`, compression is rebuilt on `events`, `event_tags`, and
+`stream_tags`, and the `schema_info` stamp is updated by hand.
+`InitializeSchemaAsync` then replaces `ensure_event_partitions`. It does
+not switch the layout for you. The rebuild rewrites the data with the app
+stopped.
+
+Stop writers and drain the outbox first. Checkpoints keep working when
+positions are kept. `RebuildAsync` is the fallback when they are not.
+Snapshots can be left empty.
+
+The statements, and the Postgres path, are in
+[Changing the layout of an existing store](../POSITION_RANGES.md#changing-the-layout-of-an-existing-store).
+
 ## Upgrading from an earlier release
 
 There is no in-place upgrade to format 7. An earlier format 2, 3, 4, 5 or 6 store,
 a format 7 store whose tag tables still use an int `tag_id` and no `tenant_key`,
-and any schema with store tables and no stamp, is left as it is. `InitializeSchemaAsync` and
-`VerifySchemaAsync` do not change it. Initialize throws and names drop and recreate.
-Back up the database, drop the store tables, and run `InitializeSchemaAsync` again.
-This process does not copy the rows.
+a format 7 store created before position ranges (including one with ranges off
+and no row compression), and any schema with store tables and no stamp, is left
+as it is. `InitializeSchemaAsync` and `VerifySchemaAsync` do not change it.
+Initialize throws and names drop and recreate. Back up the database, drop the
+store tables, and run `InitializeSchemaAsync` again. This process does not copy
+the rows. A format 7 store whose only difference is position ranges, range
+size, or row compression can keep its rows. See
+[Changing the layout of an existing store](#changing-the-layout-of-an-existing-store).
+A new database created with `PositionPartitioning` set to false is
+still supported: the tables are not split, and row compression is on unless
+you turn it off per table. Format stays 7.
 
 The default schema moved from `dbo` to `lawndart`. To keep reading a store in `dbo`
 that was created by an earlier release, set `SchemaName = "dbo"`. Without it the store

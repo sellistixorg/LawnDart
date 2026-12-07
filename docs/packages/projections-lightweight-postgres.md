@@ -130,7 +130,7 @@ held it tries to take the lead again.
 
 View, checkpoint, and lease tables are not partitioned. The event store
 partition layout is in
-[Postgres partitions and tenants](../POSTGRES_PARTITIONS.md).
+[Position ranges](../POSITION_RANGES.md).
 
 Which connection string is the app connection, which is the lock, and which
 is schema setup, is in [Postgres hosting](../POSTGRES_HOSTING.md).

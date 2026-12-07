@@ -106,7 +106,8 @@ public sealed partial class PostgresEventStore
         {
             problems.Add(
                 "position ranges " + (stampedRanges.Value ? "on, " + RangeSizeText(stampedSize) : "off")
-                + " (options: " + (wanted ? "on, " + RangeSizeText(_options.PartitionSize) : "off") + ")");
+                + " (options: " + (wanted ? "on, " + RangeSizeText(_options.PartitionSize) : "off")
+                + "). See docs/POSITION_RANGES.md, Changing the layout of an existing store.");
             return problems;
         }
 

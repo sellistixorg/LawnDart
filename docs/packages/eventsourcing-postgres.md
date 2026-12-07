@@ -32,8 +32,10 @@ Call `InitializeSchemaAsync` on `PostgresEventStore` before the first append.
 Run that call from a deploy or admin step. Normal app startup does not run
 it. The call creates the schema if it is missing. A second call with the same
 position range settings succeeds. A call with ranges turned the other way or
-a different `PartitionSize` is rejected. Drop and recreate the schema to
-change it. The call also creates the next two empty position ranges. An unknown format number in `schema_info`
+a different `PartitionSize` is rejected. To change the layout and keep the
+events, see
+[Changing the layout of an existing store](#changing-the-layout-of-an-existing-store).
+The call also creates the next two empty position ranges. An unknown format number in `schema_info`
 is rejected the same way. The same call records each event name from the
 context catalog in `event_types`. A name that is already there is left as
 it is. Two calls at the same time still leave one row per name.
@@ -57,6 +59,25 @@ transaction pooler. `MigrationConnectionString` creates and upgrades tables.
 Point that one at Postgres directly. Which string goes where, and what the
 pooler warning means, is in [Postgres hosting](../POSTGRES_HOSTING.md).
 
+## Changing the layout of an existing store
+
+`PositionPartitioning` and `PartitionSize` are fixed when the store is
+first set up. Changing them on the app does not change the database.
+Initialize and verify refuse the old layout and name
+`docs/POSITION_RANGES.md`.
+
+A Postgres table cannot become partitioned, or stop being partitioned, in
+place. Copy the rows into a new schema or a new database and keep
+`global_position` and the ids. Use a new schema name. Do not rename the
+old schema. The wake-up channel is named from the schema, so listeners on
+the old schema do not wake for the new one. Stop writers and drain the
+outbox first. Checkpoints keep working when positions are kept.
+`RebuildAsync` is the fallback when they are not. Snapshots can be left
+empty.
+
+The statements are in
+[Changing the layout of an existing store](../POSITION_RANGES.md#changing-the-layout-of-an-existing-store).
+
 ## Schema
 
 Tables live in `SchemaName`. `UsePostgres` sets that to `lawndart` for the
@@ -69,7 +90,7 @@ positions, and it must be from 10,000 to 10^15. `PositionPartitioning` turns
 ranges on or off; when it is null, ranges are on. `Tenancy.Isolated` is refused
 at startup in this release. Both are chosen when the schema is created. The
 store adds new ranges ahead of the newest position by itself, as long as the app
-login has the grants in [Postgres partitions and tenants](../POSTGRES_PARTITIONS.md#grants-for-the-app-role).
+login has the grants in [Position ranges](../POSITION_RANGES.md#grants-for-the-app-role).
 `EnsurePartitionsAsync` does the same on demand. A stream read looks in every
 range, so many small ranges cost more per read. On a direct or session-pooled
 app connection, the store prepares the stream read and tag read commands so
@@ -80,7 +101,7 @@ pooler that shares a connection between transactions, including one the
 detection misses. Set it to `true` when the connection is direct, or a
 session pooler that keeps the connection, and the detection would skip the
 prepared statement. The tenant key and the range
-layout are in [Postgres partitions and tenants](../POSTGRES_PARTITIONS.md).
+layout are in [Position ranges](../POSITION_RANGES.md).
 These ranges are only a storage layout. They are not the projection work split
 by partition hash (`PartitionFilter`, `QueryItem.ForPartition`,
 `ConsistentHashPartitioningService`).
@@ -142,7 +163,7 @@ Event ids are not unique. The same event id on two streams is two rows. The
 expected version on a stream append and the condition on a dynamic consistency
 boundary append are what stop a repeat. An unconditional append retried after
 a lost reply can be saved twice. Use an expected version or a condition to make
-retries safe. See [Postgres partitions and tenants](../POSTGRES_PARTITIONS.md#event-ids-and-retried-appends).
+retries safe. See [Position ranges](../POSITION_RANGES.md#event-ids-and-retried-appends).
 With the outbox on, a published event id is unique in the schema, and a repeat
 throws `InvalidOperationException` that names the outbox table. See [Outbox](#outbox).
 
@@ -356,5 +377,5 @@ The inbox is `LawnDart.Messaging.Postgres`. See
 `LawnDart.Projections.Lightweight.Postgres`. Schema setup is in
 [Schema initialization](../SCHEMA_INITIALIZATION.md). Hosting, including
 PgBouncer, is in [Postgres hosting](../POSTGRES_HOSTING.md). Partitions and
-tenants are in [Postgres partitions and tenants](../POSTGRES_PARTITIONS.md).
+tenants are in [Position ranges](../POSITION_RANGES.md).
 Backend differences are in [Backend differences](../BACKEND_DIFFERENCES.md).

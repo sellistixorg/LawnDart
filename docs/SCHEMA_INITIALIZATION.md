@@ -90,14 +90,16 @@ Package: `LawnDart.EventSourcing.SqlServer`.
 
 | Call | What it writes |
 |---|---|
-| `SqlServerEventStore.InitializeSchemaAsync` | Schema, events, streams, tags, `ix_event_tags_type`, and snapshot tables |
+| `SqlServerEventStore.InitializeSchemaAsync` | Schema, events, streams, tags, `ix_event_tags_type`, the position partition function and scheme when ranges are on, `ensure_event_partitions`, and snapshot tables |
 | `SqlServerOutboxWriter.InitializeSchemaAsync` | Outbox table |
 | `SqlServerSnapshotStore.InitializeSchemaAsync` | `event_snapshots` and `dcb_snapshots` |
 
-Schema format stays 7. `tags` stores each tag text once per tenant with a bigint `tag_id`. `event_tags` and `stream_tags` store that id. `ix_event_tags_type` is on (`tag_id`, `event_type_id`, `global_position`). A format 7 database whose tag tables still use an int `tag_id` and no `tenant_key` is refused. Drop and recreate.
+Schema format stays 7. `tags` stores each tag text once per tenant with a bigint `tag_id`. `event_tags` and `stream_tags` store that id. `ix_event_tags_type` is on (`tag_id`, `event_type_id`, `global_position`). With position ranges on, `events` and `event_tags` share one `RANGE RIGHT` partition function. A row past the last boundary lands in the last range, so an append does not fail for a missing range. The function and scheme names include the schema and the events table because those objects belong to the database. Row compression is on `events`, `event_tags`, and `stream_tags` unless the matching option is false. A format 7 database whose tag tables still use an int `tag_id` and no `tenant_key`, or a format 7 database created before position ranges, is refused. Recreate the database.
 
 The event store call also creates the snapshot tables. The outbox writer is
-a separate call. Use a connection that can change the schema.
+a separate call. `MigrationConnectionString` is the setup connection. When it
+is unset, `ConnectionString` does that work. The app login needs `EXECUTE`
+on `ensure_event_partitions`. Setup grants that to `PUBLIC`.
 
 ### Inbox
 
@@ -221,7 +223,7 @@ and `EXECUTE` on `append_to_stream`. Setup grants `EXECUTE` on
 own for it; schema `USAGE` still decides who can reach it. The function runs as
 the setup owner, so the app login never needs to create tables. A login set up
 by hand that lacks these grants can fail an append that needs a new position
-range. See [Postgres partitions and tenants](POSTGRES_PARTITIONS.md#grants-for-the-app-role).
+range. See [Position ranges](POSITION_RANGES.md#grants-for-the-app-role).
 
 A login that only reads needs `CONNECT` on the database, `USAGE` on the
 schema, and `SELECT` on `schema_info`. The check also reads `pg_catalog`
@@ -233,7 +235,7 @@ need `USAGE` on the schema.
 
 | Call | What it reads |
 |---|---|
-| `SqlServerEventStore.VerifySchemaAsync`, `VerifySqlServerEventStoreAsync` | The `schema_info` stamp, the tables, the sequences, `pk_events`, `ix_events_stream`, `ix_events_type`, `ix_events_tenant` (shared tenancy), `ix_streams_aggregate_type`, `ix_streams_stream_id`, `ix_stream_tags_stream`, and `ix_event_tags_type`. A format 7 database whose tag tables still use an int `tag_id` and no `tenant_key` does not match. |
+| `SqlServerEventStore.VerifySchemaAsync`, `VerifySqlServerEventStoreAsync` | The `schema_info` stamp, position range settings, the tables, the sequences, `pk_events`, `ix_events_stream`, `ix_events_type`, `ix_events_tenant` (shared tenancy), `ix_streams_aggregate_type`, `ix_streams_stream_id`, `ix_stream_tags_stream`, `ix_event_tags_type`, the partition function and scheme when ranges are on, aligned indexes, `ensure_event_partitions` and its marker, and row compression. It reports missing ranges through the one that holds the newest position, and when those newest rows still sit in the last range. When many ranges are missing it names the first ones and how many more. A missing function or scheme is reported as itself. A format 7 database with an earlier table layout does not match, including one created before position ranges, and `InitializeSchemaAsync` asks you to recreate the database. |
 | `SqlServerOutboxWriter.VerifySchemaAsync` | Outbox stamp `LawnDart_OutboxSchemaFormat` and the outbox table |
 | `SqlServerSnapshotStore.VerifySchemaAsync` | `event_snapshots` and `dcb_snapshots` |
 | `SqlViewStore.VerifySchemaAsync`, `SqlCheckpointStore.VerifySchemaAsync`, `VerifySqlProjectionStoresAsync` | `ProjectionViews` and `ProjectionCheckpoints` |
@@ -242,7 +244,7 @@ need `USAGE` on the schema.
 A login that only reads needs a database user. Grant `VIEW DEFINITION` on
 the schema to that user. That grant shows the objects. The SQL Server event
 store also keeps its format stamp in a row of `schema_info`, so that user needs
-`SELECT` on that one table. The check reads no other table rows. Without the grant, the check throws and
+`SELECT` on that one table. Without the schema grant, the check throws and
 says the login lacks permission to read the schema definition. When the
 schema is not there, the message says the schema does not exist, or the
 login cannot read its definition.

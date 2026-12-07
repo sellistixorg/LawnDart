@@ -119,6 +119,30 @@ public sealed class SqlServerSchemaCheckTests(SqlServerSchemaCheckFixture fixtur
     }
 
     [Fact]
+    public async Task VerifySchemaAsync_RefusesAnEarlierFormat7Layout()
+    {
+        var bundle = await fixture.CreateAsync("chk_7b");
+        await fixture.ExecuteAsync($"DROP PROCEDURE {Qualify(bundle.Schema, SqlServerEventStore.EnsurePartitionsProcedureName)}");
+        await fixture.ExecuteAsync($"""
+            ALTER INDEX ALL ON {Qualify(bundle.Schema, "events")} REBUILD WITH (DATA_COMPRESSION = NONE);
+            ALTER INDEX ALL ON {Qualify(bundle.Schema, "event_tags")} REBUILD WITH (DATA_COMPRESSION = NONE);
+            ALTER INDEX ALL ON {Qualify(bundle.Schema, "stream_tags")} REBUILD WITH (DATA_COMPRESSION = NONE);
+            UPDATE {Qualify(bundle.Schema, "schema_info")}
+            SET [partitioning] = 0, [partition_size] = NULL
+            WHERE [component] = N'events';
+            """);
+
+        var result = await bundle.Store.VerifySchemaAsync();
+        Assert.False(result.Matches);
+        Assert.Contains(result.Missing, item => item.Contains("recreate the database", StringComparison.Ordinal));
+
+        var again = fixture.Open(fixture.AdminConnectionString, bundle.Schema);
+        var error = await Assert.ThrowsAsync<IncompatibleEventStoreSchemaException>(() => again.Store.InitializeSchemaAsync());
+        Assert.Contains("earlier table layout", error.Message, StringComparison.Ordinal);
+        Assert.Contains("recreate", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task VerifySchemaAsync_MismatchesOnAnOlderStamp()
     {
         var bundle = await fixture.CreateAsync("chk_stamp");
