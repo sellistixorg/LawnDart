@@ -175,6 +175,54 @@ internal static class StoreFactory
         await sqlWriter.InitializeSchemaAsync(cancellationToken).ConfigureAwait(false);
         return new OutboxBenchStore(sqlStore, sqlWriter);
     }
+
+    /// <summary>
+    /// Builds the statement that refreshes statistics on one outbox table.
+    /// Postgres uses <c>ANALYZE</c>. SQL Server uses <c>UPDATE STATISTICS</c>.
+    /// The schema and the table are quoted for that engine.
+    /// </summary>
+    public static string OutboxStatisticsSql(DatabaseKind kind, string schema, string table)
+    {
+        if (string.IsNullOrWhiteSpace(schema))
+            throw new ArgumentException("Schema name is required.", nameof(schema));
+        if (string.IsNullOrWhiteSpace(table))
+            throw new ArgumentException("Table name is required.", nameof(table));
+
+        if (kind == DatabaseKind.Postgres)
+            return "ANALYZE " + DatabaseNames.QuotePostgres(schema) + "." + DatabaseNames.QuotePostgres(table);
+        if (kind == DatabaseKind.SqlServer)
+            return "UPDATE STATISTICS " + DatabaseNames.QuoteSqlServer(schema) + "." + DatabaseNames.QuoteSqlServer(table);
+
+        throw new ArgumentOutOfRangeException(nameof(kind), kind, "The harness supports Postgres and SQL Server.");
+    }
+
+    /// <summary>
+    /// Runs <see cref="OutboxStatisticsSql"/> against the outbox table for <paramref name="schema"/>.
+    /// The schema and table name come from the outbox store options for <paramref name="endpoint"/>.
+    /// </summary>
+    public static async Task RefreshOutboxStatisticsAsync(
+        EngineEndpoint endpoint,
+        string schema,
+        CancellationToken cancellationToken)
+    {
+        if (endpoint.Kind == DatabaseKind.Postgres)
+        {
+            var options = PgOutboxOptions(endpoint.DatabaseConnectionString, schema, claimLease: null, notifyOnAppend: false);
+            var statement = OutboxStatisticsSql(DatabaseKind.Postgres, options.SchemaName, options.OutboxTableName);
+            await using var connection = new NpgsqlConnection(endpoint.DatabaseConnectionString);
+            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+            await using var command = new NpgsqlCommand(statement, connection) { CommandTimeout = 0 };
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        var sql = SqlOutboxOptions(endpoint.DatabaseConnectionString, schema, claimLease: null);
+        var sqlStatement = OutboxStatisticsSql(endpoint.Kind, sql.SchemaName, sql.OutboxTableName);
+        await using var sqlConnection = new SqlConnection(endpoint.DatabaseConnectionString);
+        await sqlConnection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var sqlCommand = new SqlCommand(sqlStatement, sqlConnection) { CommandTimeout = 0 };
+        await sqlCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
 }
 
 internal sealed class OutboxBenchStore

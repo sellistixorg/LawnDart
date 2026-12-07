@@ -106,6 +106,47 @@ public sealed class GeneratorTests
     }
 
     [Fact]
+    public void Outbox_statistics_statement_quotes_the_configured_names()
+    {
+        const string pgConnection = "Host=127.0.0.1;Username=postgres;Password=postgres;Database=bench";
+        const string sqlConnection = "Server=127.0.0.1;User Id=sa;Password=Test123!;Initial Catalog=bench;TrustServerCertificate=True";
+        var schemas = new[]
+        {
+            OutboxWork.AppendSchema,
+            OutboxWork.ClaimSchema,
+            OutboxWork.DrainSchema,
+            OutboxWork.SentSchema
+        };
+
+        foreach (var schema in schemas)
+        {
+            var pg = StoreFactory.PgOutboxOptions(pgConnection, schema, claimLease: null, notifyOnAppend: false);
+            Assert.Equal(schema, pg.SchemaName);
+            Assert.Equal("outbox", pg.OutboxTableName);
+            Assert.Equal(
+                "ANALYZE \"" + schema + "\".\"outbox\"",
+                StoreFactory.OutboxStatisticsSql(DatabaseKind.Postgres, pg.SchemaName, pg.OutboxTableName));
+
+            var sql = StoreFactory.SqlOutboxOptions(sqlConnection, schema, claimLease: null);
+            Assert.Equal(schema, sql.SchemaName);
+            Assert.Equal("Outbox", sql.OutboxTableName);
+            Assert.Equal(
+                "UPDATE STATISTICS [" + schema + "].[Outbox]",
+                StoreFactory.OutboxStatisticsSql(DatabaseKind.SqlServer, sql.SchemaName, sql.OutboxTableName));
+        }
+
+        Assert.Equal(
+            "ANALYZE \"ob\"\"claim\".\"out\"\"box\"",
+            StoreFactory.OutboxStatisticsSql(DatabaseKind.Postgres, "ob\"claim", "out\"box"));
+        Assert.Equal(
+            "UPDATE STATISTICS [ob]]claim].[Out]]box]",
+            StoreFactory.OutboxStatisticsSql(DatabaseKind.SqlServer, "ob]claim", "Out]box"));
+        Assert.Throws<ArgumentException>(() => StoreFactory.OutboxStatisticsSql(DatabaseKind.Postgres, " ", "outbox"));
+        Assert.Throws<ArgumentException>(() => StoreFactory.OutboxStatisticsSql(DatabaseKind.SqlServer, "ob_claim", ""));
+        Assert.Throws<ArgumentOutOfRangeException>(() => StoreFactory.OutboxStatisticsSql((DatabaseKind)9, "ob_claim", "outbox"));
+    }
+
+    [Fact]
     public void Default_one_million_entity_reads_are_outside_the_write_set()
     {
         var catalog = new EventGenerator(DatasetPlan.Default).Catalog();
