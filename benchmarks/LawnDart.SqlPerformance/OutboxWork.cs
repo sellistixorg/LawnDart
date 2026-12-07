@@ -453,10 +453,11 @@ internal static class OutboxWork
         Console.WriteLine(
             "outbox steady size " + label
             + " after " + written.ToString(CultureInfo.InvariantCulture)
-            + " table=" + sizes.Table.ToString(CultureInfo.InvariantCulture)
+            + " heap=" + sizes.Heap.ToString(CultureInfo.InvariantCulture)
             + " primary=" + sizes.Primary.ToString(CultureInfo.InvariantCulture)
             + " pending=" + sizes.Pending.ToString(CultureInfo.InvariantCulture)
-            + " sent=" + sizes.Sent.ToString(CultureInfo.InvariantCulture));
+            + " sent=" + sizes.Sent.ToString(CultureInfo.InvariantCulture)
+            + " total=" + sizes.Total.ToString(CultureInfo.InvariantCulture));
     }
 
     private static async Task<OutboxSizes> PostgresSizesAsync(string connectionString, string schema, CancellationToken cancellationToken)
@@ -510,11 +511,7 @@ internal static class OutboxWork
             if (string.Equals(name, tableName, StringComparison.Ordinal))
                 table = bytes;
             else if (string.Equals(name, primaryName, StringComparison.Ordinal))
-            {
                 primary = bytes;
-                if (table == 0)
-                    table = bytes;
-            }
             else if (string.Equals(name, "ix_outbox_pending", StringComparison.Ordinal))
                 pending = bytes;
             else if (string.Equals(name, "ix_outbox_sent", StringComparison.Ordinal))
@@ -524,7 +521,10 @@ internal static class OutboxWork
         return new OutboxSizes(table, primary, pending, sent);
     }
 
-    private readonly record struct OutboxSizes(long Table, long Primary, long Pending, long Sent);
+    private readonly record struct OutboxSizes(long Heap, long Primary, long Pending, long Sent)
+    {
+        public long Total => Heap + Primary + Pending + Sent;
+    }
 
     private static async Task AppendManyAsync(
         IEventLog log,
