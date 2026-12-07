@@ -14,6 +14,7 @@ namespace LawnDart.SqlPerformance;
 /// Outbox cases on a context of their own, with the outbox on.
 /// The loaded event log stays as the other cases left it.
 /// A timed step is an append, <c>GetUnprocessedAsync</c>, or one processor batch.
+/// Table statistics are refreshed after seeding and before the timed samples.
 /// </summary>
 internal static class OutboxWork
 {
@@ -107,6 +108,9 @@ internal static class OutboxWork
                     + " rows, expected " + WarmAppends.ToString(CultureInfo.InvariantCulture) + ".");
             }
 
+            // Table statistics, after seeding and before the timed samples.
+            await StoreFactory.RefreshOutboxStatisticsAsync(endpoint, AppendSchema, cancellationToken).ConfigureAwait(false);
+
             var results = new List<CaseResult>();
             var cursor = 0;
             foreach (var writers in AppendWriters)
@@ -191,6 +195,8 @@ internal static class OutboxWork
             var word = Engines.Word(endpoint.Kind);
             Console.WriteLine(word + " outbox claim 100 seeding " + backlog.ToString(CultureInfo.InvariantCulture) + " pending rows");
             await AppendManyAsync(session.Log, endpoint.Kind, "c", backlog, progressLabel: null, cancellationToken).ConfigureAwait(false);
+            // Table statistics, after seeding and before the timed samples.
+            await StoreFactory.RefreshOutboxStatisticsAsync(endpoint, ClaimSchema, cancellationToken).ConfigureAwait(false);
             var operations = new OperationLog();
             operations.Start();
             for (var round = 0; round < rounds; round++)
@@ -228,6 +234,8 @@ internal static class OutboxWork
             var word = Engines.Word(endpoint.Kind);
             Console.WriteLine(word + " outbox drain seeding " + backlog.ToString(CultureInfo.InvariantCulture) + " pending rows");
             await AppendManyAsync(session.Log, endpoint.Kind, "d", backlog, progressLabel: null, cancellationToken).ConfigureAwait(false);
+            // Table statistics, after seeding and before the timed samples.
+            await StoreFactory.RefreshOutboxStatisticsAsync(endpoint, DrainSchema, cancellationToken).ConfigureAwait(false);
             var publisher = new CountingPublisher();
             var processor = new OutboxBatchProcessor(session.Writer, publisher, ClaimBatch);
             var operations = new OperationLog();
@@ -278,6 +286,8 @@ internal static class OutboxWork
                 + PendingBehindSent.ToString(CultureInfo.InvariantCulture) + " pending rows");
             await AppendManyAsync(
                 session.Log, endpoint.Kind, "p", PendingBehindSent, progressLabel: null, cancellationToken).ConfigureAwait(false);
+            // Table statistics, after sent rows are marked and pending rows are appended, before the timed samples.
+            await StoreFactory.RefreshOutboxStatisticsAsync(endpoint, SentSchema, cancellationToken).ConfigureAwait(false);
 
             // The claim lease is zero so each sample claims against this same backlog.
             var measuring = StoreFactory.CreateOutboxWriter(endpoint, SentSchema, TimeSpan.Zero);

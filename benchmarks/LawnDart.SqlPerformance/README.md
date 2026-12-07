@@ -74,7 +74,7 @@ Catch-up:
 
 ## Outbox
 
-These cases run in their own context with the outbox on. The loaded event log stays as the other cases left it. The backlogs are fixed. They do not follow `--size`.
+These cases run in their own context with the outbox on. The loaded event log stays as the other cases left it. The backlogs are fixed. They do not follow `--size`. Table statistics on the outbox table are refreshed after seeding and before the timed samples.
 
 - `outbox append 1`, `outbox append 8`, and `outbox append 16`. That many streams each append one event per round, at the same time. Every event carries an outbound notice, so the append writes an outbox row. The harness writes an untimed series on the first stream before these cases, so the timed appends are not the first use of that path.
 - `outbox claim 100`. One `GetUnprocessedAsync(100)` against 100,000 pending rows. When the sample count needs more rows than that, the harness appends the extra pending rows so each sample still returns 100.
