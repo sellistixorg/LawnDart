@@ -372,8 +372,8 @@ public class SqlServerOutboxWriterTests : IAsyncLifetime
     {
         var writer = new SqlServerOutboxWriter(_connectionString!, schemaName: "planbox", claimLease: TimeSpan.Zero);
         await writer.InitializeSchemaAsync();
-        // Sent rows sit at the low positions, so a scan from the start of the
-        // clustered key steps over them. The pending index does not.
+        // Sent rows sit at the low positions. The claim names ix_outbox_pending,
+        // and the plan has to use it.
         var sent = new List<OutboxMessage>();
         for (var i = 1; i <= 8000; i++)
             sent.Add(Row(i));

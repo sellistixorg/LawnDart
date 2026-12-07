@@ -18,7 +18,7 @@ public sealed class PostgresOutboxLayoutChangeTests(PostgresContractFixture fixt
     {
         var schema = "ob" + Guid.NewGuid().ToString("N");
         var store = await OpenAsync(schema);
-        var stream = StreamId.For("acme", "Order", Guid.NewGuid().ToString("N"));
+        var stream = StreamId.For("Order", Guid.NewGuid().ToString("N"));
         await store.AppendAsync(stream, [new AppendEvent("kept", "{}"u8.ToArray(), "{}"u8.ToArray())]);
 
         await using (var connection = new NpgsqlConnection(fixture.AdminConnectionString))
@@ -43,7 +43,7 @@ public sealed class PostgresOutboxLayoutChangeTests(PostgresContractFixture fixt
     {
         var schema = "ob" + Guid.NewGuid().ToString("N");
         var store = await OpenAsync(schema);
-        var stream = StreamId.For("acme", "Order", Guid.NewGuid().ToString("N"));
+        var stream = StreamId.For("Order", Guid.NewGuid().ToString("N"));
         await store.AppendAsync(stream, [new AppendEvent("kept", "{}"u8.ToArray(), "{}"u8.ToArray())]);
         var eventId = Guid.NewGuid();
 

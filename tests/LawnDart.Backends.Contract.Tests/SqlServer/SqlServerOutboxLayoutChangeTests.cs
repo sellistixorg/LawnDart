@@ -20,7 +20,7 @@ public sealed class SqlServerOutboxLayoutChangeTests(SqlServerContractFixture fi
         var schema = "ob" + Guid.NewGuid().ToString("N");
         var store = await OpenAsync(schema);
         var id = Guid.NewGuid();
-        var stream = StreamId.For("acme", "Order", id.ToString("N"));
+        var stream = StreamId.For("Order", id.ToString("N"));
         await store.AppendAsync(stream, [new AppendEvent("kept", "{}"u8.ToArray(), "{}"u8.ToArray())]);
         var writer = new SqlServerOutboxWriter(fixture.ConnectionString, schemaName: schema);
         await writer.WriteAsync(Pending(42, id));
@@ -46,7 +46,7 @@ public sealed class SqlServerOutboxLayoutChangeTests(SqlServerContractFixture fi
     {
         var schema = "ob" + Guid.NewGuid().ToString("N");
         var store = await OpenAsync(schema);
-        var stream = StreamId.For("acme", "Order", Guid.NewGuid().ToString("N"));
+        var stream = StreamId.For("Order", Guid.NewGuid().ToString("N"));
         await store.AppendAsync(stream, [new AppendEvent("kept", "{}"u8.ToArray(), "{}"u8.ToArray())]);
         var eventId = Guid.NewGuid();
 

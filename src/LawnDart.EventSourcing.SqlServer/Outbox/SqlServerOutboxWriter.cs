@@ -145,11 +145,14 @@ public class SqlServerOutboxWriter : IOutboxWriter
     /// <inheritdoc/>
     public async Task<IReadOnlyList<OutboxMessage>> GetUnprocessedAsync(int batchSize, CancellationToken cancellationToken = default)
     {
+        var pendingIndex = SqlIdentifier.Quote(SqlServerOutboxSchema.PendingIndex(_tableName));
+        // The filtered index is eligible, and a clustered scan is cheaper on a small
+        // table, so the optimizer skips it. The hint keeps the claim on that index.
         var sql = $@"
             DECLARE @now datetime2 = SYSUTCDATETIME();
             ;WITH claim AS (
                 SELECT TOP (@BatchSize) *
-                FROM {_qualifiedTableName} WITH (UPDLOCK, READPAST, ROWLOCK)
+                FROM {_qualifiedTableName} WITH (UPDLOCK, READPAST, ROWLOCK, INDEX({pendingIndex}))
                 WHERE processed_at IS NULL
                   AND dead_lettered_at IS NULL
                   AND (claimed_until IS NULL OR claimed_until <= @now)

@@ -172,7 +172,7 @@ publishers. With more than 64 publishers, host startup throws.
 copied onto the row, and it is the published message id. Event ids are not
 unique, so two rows can share an id. `GetUnprocessedAsync` claims each row
 for `OutboxClaimLease` (default 30 seconds), in position order. On SQL Server
-the deadline is `claimed_until`, taken with `UPDLOCK, READPAST`. On Postgres
+the deadline is `claimed_until`, taken with `UPDLOCK, READPAST, ROWLOCK` on `ix_outbox_pending`. On Postgres
 the deadline is `claimed_until`, taken with `FOR UPDATE SKIP LOCKED`. A second
 processor does not publish that row. Set the lease to `TimeSpan.Zero` when the
 next poll should claim the row again. A failed publish clears the claim.
