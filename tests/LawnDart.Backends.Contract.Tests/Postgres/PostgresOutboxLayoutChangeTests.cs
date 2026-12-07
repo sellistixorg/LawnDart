@@ -35,7 +35,8 @@ public sealed class PostgresOutboxLayoutChangeTests(PostgresContractFixture fixt
         Assert.True((await store.VerifySchemaAsync()).Matches);
         var writer = new PostgresOutboxWriter(fixture.AdminConnectionString, schemaName: schema);
         Assert.Equal(0, await writer.CountRowsAsync());
-        Assert.Single(await store.ReadStreamAsync(stream));
+        var kept = Assert.Single(await ((IEventLog)store).ReadStreamAsync(stream));
+        Assert.Equal("kept", kept.EventType);
     }
 
     [Fact]
@@ -109,7 +110,8 @@ public sealed class PostgresOutboxLayoutChangeTests(PostgresContractFixture fixt
         Assert.Equal(eventId, row.Id);
         Assert.Equal(3, row.Attempts);
         Assert.Equal(5, row.PublishedTo);
-        Assert.Single(await store.ReadStreamAsync(stream));
+        var kept = Assert.Single(await ((IEventLog)store).ReadStreamAsync(stream));
+        Assert.Equal("kept", kept.EventType);
     }
 
     private async Task<PostgresEventStore> OpenAsync(string schema)

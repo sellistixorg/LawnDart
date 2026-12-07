@@ -38,7 +38,8 @@ public sealed class SqlServerOutboxLayoutChangeTests(SqlServerContractFixture fi
         await store.InitializeSchemaAsync();
         Assert.True((await store.VerifySchemaAsync()).Matches);
         Assert.Equal(0, await writer.CountRowsAsync());
-        Assert.Single(await store.ReadStreamAsync(stream));
+        var kept = Assert.Single(await ((IEventLog)store).ReadStreamAsync(stream));
+        Assert.Equal("kept", kept.EventType);
     }
 
     [Fact]
@@ -111,7 +112,8 @@ public sealed class SqlServerOutboxLayoutChangeTests(SqlServerContractFixture fi
         Assert.Equal(eventId, row.Id);
         Assert.Equal(3, row.Attempts);
         Assert.Equal(5, row.PublishedTo);
-        Assert.Single(await store.ReadStreamAsync(stream));
+        var kept = Assert.Single(await ((IEventLog)store).ReadStreamAsync(stream));
+        Assert.Equal("kept", kept.EventType);
     }
 
     private async Task<SqlServerEventStore> OpenAsync(string schema)
