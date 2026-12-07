@@ -54,9 +54,15 @@ public sealed class SqlServerOutboxLayoutChangeTests(SqlServerContractFixture fi
         await using (var connection = new SqlConnection(fixture.ConnectionString))
         {
             await connection.OpenAsync();
-            await using (var prepare = new SqlCommand($"""
+            // SQL Server compiles each batch against the table that already exists.
+            // Drop first, then create, then insert, so the insert sees the old columns.
+            await using (var drop = new SqlCommand($"""
                 DROP TABLE [{schema}].[outbox];
                 DELETE FROM [{schema}].[schema_info] WHERE [component] = N'outbox';
+                """, connection))
+                await drop.ExecuteNonQueryAsync();
+
+            await using (var create = new SqlCommand($"""
                 CREATE TABLE [{schema}].[outbox] (
                     Id UNIQUEIDENTIFIER NOT NULL PRIMARY KEY,
                     EventType NVARCHAR(500) NOT NULL,
@@ -75,17 +81,25 @@ public sealed class SqlServerOutboxLayoutChangeTests(SqlServerContractFixture fi
                     ClaimedUntil DATETIME2 NULL,
                     PublishedTo BIGINT NOT NULL DEFAULT 0
                 );
+                """, connection))
+                await create.ExecuteNonQueryAsync();
+
+            await using (var insert = new SqlCommand($"""
                 INSERT INTO [{schema}].[outbox] (
                     Id, EventType, SchemaVersion, CodecId, Payload, Metadata, CreatedAt,
                     Attempts, StreamId, SequencePosition, PublishedTo)
-                VALUES (@id, N'notice', 1, 1, 0x7B7D, @meta, SYSUTCDATETIME(), 3, N'{stream}', 42, 5);
-                EXEC sp_rename N'{schema}.outbox', N'outbox_old';
+                VALUES (@id, N'notice', 1, 1, 0x7B7D, @meta, SYSUTCDATETIME(), 3, @stream, 42, 5);
                 """, connection))
             {
-                prepare.Parameters.AddWithValue("@id", eventId);
-                prepare.Parameters.AddWithValue("@meta", "{}");
-                await prepare.ExecuteNonQueryAsync();
+                insert.Parameters.AddWithValue("@id", eventId);
+                insert.Parameters.AddWithValue("@meta", "{}");
+                insert.Parameters.AddWithValue("@stream", stream.ToString());
+                await insert.ExecuteNonQueryAsync();
             }
+
+            await using (var rename = new SqlCommand(
+                $"EXEC sp_rename N'{schema}.outbox', N'outbox_old';", connection))
+                await rename.ExecuteNonQueryAsync();
         }
 
         await store.InitializeSchemaAsync();
