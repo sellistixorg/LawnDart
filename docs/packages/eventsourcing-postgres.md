@@ -326,7 +326,8 @@ row another claim already holds. A claim that has expired can be claimed
 again. `TimeSpan.Zero` lets the next poll claim the row again. Marking a row
 processed, or recording a failure, clears the claim. A dead-lettered row stays
 out of the claim until it is reset. Reset clears the dead-letter time and sets
-attempts to 0. `OutboxSentRetention` (default 7 days) deletes sent rows.
+attempts to 0. The sweep deletes sent rows after `OutboxSentRetention`
+(default 7 days). `TimeSpan.Zero` deletes the row when it is marked sent.
 Dead-lettered rows stay.
 
 The table is `outbox` in the context schema. It is not partitioned. The

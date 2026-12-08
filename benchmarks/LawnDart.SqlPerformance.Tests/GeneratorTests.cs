@@ -84,6 +84,7 @@ public sealed class GeneratorTests
         Assert.Equal(WorkloadSet.EntityReads, WorkloadSets.Parse("entity-reads"));
         Assert.Equal(WorkloadSet.Outbox, WorkloadSets.Parse("outbox"));
         Assert.Equal(WorkloadSet.Outbox, WorkloadSets.Parse("OUTBOX"));
+        Assert.Equal(WorkloadSet.Ci, WorkloadSets.Parse("ci"));
         Assert.Throws<ArgumentException>(() => WorkloadSets.Parse("appends"));
     }
 

@@ -46,6 +46,7 @@ public class EventSourcingOptions
     /// How long a sent outbox row is kept. Default: 7 days.
     /// </summary>
     /// <remarks>
+    /// A positive value is deleted by the sweep after that window.
     /// <see cref="TimeSpan.Zero"/> deletes the row when it is marked sent.
     /// <see cref="Timeout.InfiniteTimeSpan"/> keeps sent rows and does not sweep them.
     /// Any other negative value is rejected when the context is registered.

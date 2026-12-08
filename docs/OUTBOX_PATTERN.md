@@ -180,6 +180,7 @@ next poll should claim the row again. A failed publish clears the claim.
 `ResetDeadLetteredAsync` take that position.
 
 `OutboxSentRetention` (default 7 days) is how long a sent row stays.
+The sweep deletes it after that window.
 `TimeSpan.Zero` deletes the row when it is marked sent.
 `Timeout.InfiniteTimeSpan` keeps sent rows and does not sweep them. Any other
 negative value is rejected when the context is registered. Dead-lettered rows

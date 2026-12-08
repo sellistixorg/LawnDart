@@ -331,11 +331,11 @@ internal static class Program
     private static void Usage()
     {
         Console.WriteLine("Commands: self-check, load, save, restore, run, check, compare, compare-commits.");
-        Console.WriteLine("Flags: --database postgres|sqlserver|both --size --seed --tenants --samples --cases all|entity-reads|outbox --save --from-saved --label --commit --left --right --baseline --candidate.");
+        Console.WriteLine("Flags: --database postgres|sqlserver|both --size --seed --tenants --samples --cases all|entity-reads|outbox|ci --save --from-saved --label --commit --left --right --baseline --candidate.");
         Console.WriteLine("Size accepts an event count, 1M, 10M, 100M, or 1B. The default size is 1M. Entity-read cases need at least 384 events.");
         Console.WriteLine("load writes rows. save keeps that database. restore brings it back. run times the workloads and writes a local result file.");
         Console.WriteLine("check loads and runs each workload without printing timings.");
-        Console.WriteLine("--cases entity-reads runs only the usual entity-read cases. --cases outbox runs only the outbox cases. The default is all.");
+        Console.WriteLine("--cases entity-reads runs only the usual entity-read cases. --cases outbox runs only the outbox cases. --cases ci runs every case except outbox sweep 1000 and outbox steady size. The default is all.");
         Console.WriteLine("compare reads two local result files for the same database. compare-commits runs two commits against the saved database.");
         Console.WriteLine("Set LAWNDART_SQLPERF_PG or LAWNDART_SQLPERF_SQL to use a database that is already running.");
     }

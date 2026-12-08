@@ -63,13 +63,17 @@ internal static class OutboxWork
     public static async Task<List<CaseResult>> RunAsync(
         EngineEndpoint endpoint,
         int samples,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool includeRecorded = true)
     {
         var results = new List<CaseResult>();
         results.AddRange(await AppendCasesAsync(endpoint, samples, cancellationToken).ConfigureAwait(false));
         results.Add(await ClaimAsync(endpoint, samples, cancellationToken).ConfigureAwait(false));
         results.Add(await DrainAsync(endpoint, samples, cancellationToken).ConfigureAwait(false));
         results.Add(await ClaimBehindSentAsync(endpoint, samples, cancellationToken).ConfigureAwait(false));
+        if (!includeRecorded)
+            return results;
+
         results.Add(await SweepAsync(endpoint, samples, cancellationToken).ConfigureAwait(false));
         results.Add(await SteadySizeAsync(endpoint, cancellationToken).ConfigureAwait(false));
         return results;

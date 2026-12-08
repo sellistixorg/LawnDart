@@ -95,7 +95,8 @@ internal enum WorkloadSet
 {
     All,
     EntityReads,
-    Outbox
+    Outbox,
+    Ci
 }
 
 internal static class WorkloadSets
@@ -108,7 +109,9 @@ internal static class WorkloadSets
             return WorkloadSet.EntityReads;
         if (text.Equals("outbox", StringComparison.OrdinalIgnoreCase))
             return WorkloadSet.Outbox;
-        throw new ArgumentException("Cases must be all, entity-reads, or outbox.");
+        if (text.Equals("ci", StringComparison.OrdinalIgnoreCase))
+            return WorkloadSet.Ci;
+        throw new ArgumentException("Cases must be all, entity-reads, outbox, or ci.");
     }
 }
 
@@ -181,7 +184,11 @@ internal static class Workloads
         var trials = fullCatchUp ? Math.Max(1, samples) : 1;
         results.Add(await PollAsync(endpoint, log, subscriptions, trials, cancellationToken).ConfigureAwait(false));
         results.AddRange(await EntityReadsAsync(endpoint, log, catalog, samples, cancellationToken).ConfigureAwait(false));
-        results.AddRange(await OutboxWork.RunAsync(endpoint, samples, cancellationToken).ConfigureAwait(false));
+        results.AddRange(await OutboxWork.RunAsync(
+            endpoint,
+            samples,
+            cancellationToken,
+            includeRecorded: workloads != WorkloadSet.Ci).ConfigureAwait(false));
         return results;
     }
 

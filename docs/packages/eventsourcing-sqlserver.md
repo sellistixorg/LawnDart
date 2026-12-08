@@ -294,8 +294,9 @@ An older outbox table is refused. Recreate it. See
 [Changing the layout of an existing outbox](../OUTBOX_PATTERN.md#changing-the-layout-of-an-existing-outbox).
 `EnableOutbox = true` writes those rows whether or not an `IOutboxWriter` was
 injected. `OutboxClaimLease`
-(default 30 seconds) is how long a claim hides a row. `OutboxSentRetention`
-(default 7 days) is how long a sent row stays. The app login needs `SELECT`,
+(default 30 seconds) is how long a claim hides a row. The sweep deletes a
+sent row after `OutboxSentRetention` (default 7 days). `TimeSpan.Zero`
+deletes the row when it is marked sent. The app login needs `SELECT`,
 `INSERT`, `UPDATE`, and `DELETE` on the outbox. A row that exhausts
 publish attempts is dead-lettered. `ResetDeadLetteredAsync` and
 `ResetAllDeadLetteredAsync` clear that state on this context's table so
