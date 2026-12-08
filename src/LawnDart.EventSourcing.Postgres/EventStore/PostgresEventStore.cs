@@ -535,17 +535,6 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
         if (read.Kind == AppendReadKind.Partial)
             throw UnknownOutcome(original);
 
-        if (read.Kind == AppendReadKind.Elsewhere)
-        {
-            if (original is ConcurrencyException or OutboxEventIdInUseException)
-            {
-                ExceptionDispatchInfo.Capture(original).Throw();
-                throw original;
-            }
-
-            throw new OutboxEventIdInUseException(read.ForeignEventId);
-        }
-
         if (missingIsUnknown)
             throw UnknownOutcome(original);
 

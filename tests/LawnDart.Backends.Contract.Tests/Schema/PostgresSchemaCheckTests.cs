@@ -25,7 +25,7 @@ public sealed class PostgresSchemaCheckTests(PostgresSchemaCheckFixture fixture)
         var bundle = await fixture.CreateAsync("chk_match");
 
         AssertMatch(await bundle.Store.VerifySchemaAsync(), "7");
-        AssertMatch(await bundle.Outbox.VerifySchemaAsync(), "2");
+        AssertMatch(await bundle.Outbox.VerifySchemaAsync(), "7");
         AssertMatch(await bundle.Snapshots.VerifySchemaAsync(), null);
         AssertMatch(await bundle.Views.VerifySchemaAsync(), null);
         AssertMatch(await bundle.Checkpoints.VerifySchemaAsync(), null);
@@ -82,6 +82,28 @@ public sealed class PostgresSchemaCheckTests(PostgresSchemaCheckFixture fixture)
 
         await bundle.Store.InitializeSchemaAsync();
         Assert.True((await bundle.Store.VerifySchemaAsync()).Matches);
+    }
+
+    [Fact]
+    public async Task VerifySchemaAsync_MismatchesWhenAnOutboxIndexIsMissing()
+    {
+        var bundle = await fixture.CreateAsync("chk_outbox_idx");
+        var pending = LawnDart.EventSourcing.Postgres.PgIdentifier.Qualify(bundle.Schema, "ix_outbox_pending");
+        var sent = LawnDart.EventSourcing.Postgres.PgIdentifier.Qualify(bundle.Schema, "ix_outbox_sent");
+        await fixture.ExecuteAsync($"""
+            DROP INDEX {pending};
+            DROP INDEX {sent};
+            """);
+
+        var store = await bundle.Store.VerifySchemaAsync();
+        var writer = await bundle.Outbox.VerifySchemaAsync();
+
+        Assert.False(store.Matches);
+        Assert.False(writer.Matches);
+        Assert.Contains("ix_outbox_pending", store.Missing);
+        Assert.Contains("ix_outbox_sent", store.Missing);
+        Assert.Contains("ix_outbox_pending", writer.Missing);
+        Assert.Contains("ix_outbox_sent", writer.Missing);
     }
 
     [Fact]
@@ -361,7 +383,7 @@ public sealed class PostgresSchemaCheckTests(PostgresSchemaCheckFixture fixture)
         var before = await fixture.CatalogAsync(bundle.Schema);
 
         AssertMatch(await read.Store.VerifySchemaAsync(), "7");
-        AssertMatch(await read.Outbox.VerifySchemaAsync(), "2");
+        AssertMatch(await read.Outbox.VerifySchemaAsync(), "7");
         AssertMatch(await read.Snapshots.VerifySchemaAsync(), null);
         AssertMatch(await read.Views.VerifySchemaAsync(), null);
         AssertMatch(await read.Checkpoints.VerifySchemaAsync(), null);

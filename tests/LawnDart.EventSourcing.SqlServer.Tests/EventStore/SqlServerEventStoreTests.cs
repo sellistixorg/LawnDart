@@ -546,7 +546,8 @@ public class SqlServerEventStoreTests : IAsyncLifetime
 
         Assert.Equal("7", SqlServerEventStore.CurrentSchemaFormat);
         Assert.Equal(7, Convert.ToInt32(await ScalarAsync($"SELECT [format] FROM [fmt7ok].[schema_info] WHERE [component] = N'{table}'")));
-        Assert.Equal(1, Convert.ToInt32(await ScalarAsync("SELECT COUNT(*) FROM [fmt7ok].[schema_info]")));
+        Assert.Equal(7, Convert.ToInt32(await ScalarAsync("SELECT [format] FROM [fmt7ok].[schema_info] WHERE [component] = N'outbox'")));
+        Assert.Equal(2, Convert.ToInt32(await ScalarAsync("SELECT COUNT(*) FROM [fmt7ok].[schema_info]")));
         Assert.True((await store.VerifySchemaAsync()).Matches);
     }
 

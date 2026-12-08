@@ -285,9 +285,22 @@ public class UseInMemoryBuilderTests
         Assert.Equal(id, Assert.Single(await store.ReadStreamAsync(StreamId.Parse("Order:1"))).Event.Id);
     }
 
-    // ── Stubs ──────────────────────────────────────────────────────────────────
-[EventTypeName("use-in-memory-builder-tests.stub-event")]
+    [Fact]
+    public void UseInMemory_RejectsANegativeSentRetention()
+    {
+        var services = new ServiceCollection();
+        services.AddSingleton<IMetadataProvider>(new DefaultMetadataProvider());
+        services.AddSingleton<ITenantContextProvider>(new TestTenantContextProvider(null));
+        services.Configure<LawnDartOptions>(_ => { });
+        var ex = Assert.Throws<ArgumentOutOfRangeException>(() =>
+            services.AddBoundedContext("default").UseInMemory(options =>
+                options.OutboxSentRetention = TimeSpan.FromMilliseconds(-2)));
+        Assert.Equal("OutboxSentRetention", ex.ParamName);
+    }
 
+    // ── Stubs ──────────────────────────────────────────────────────────────────
+
+    [EventTypeName("use-in-memory-builder-tests.stub-event")]
     private sealed record StubEvent(Guid Id, DateTime Timestamp) : IEvent;
 
     [EventTypeName("use-in-memory-builder-tests.quiet-event")]

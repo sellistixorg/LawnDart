@@ -45,7 +45,7 @@ public abstract class OutboxContractTests : BackendContractSuite
         var done = NewMessage("s", 2);
         await writer.WriteAsync(keep);
         await writer.WriteAsync(done);
-        await writer.MarkAsProcessedAsync(done.Id);
+        await writer.MarkAsProcessedAsync(done.SequencePosition);
         Assert.Equal(keep.Id, Assert.Single(await writer.GetUnprocessedAsync(10)).Id);
     }
 
@@ -98,7 +98,7 @@ public abstract class OutboxContractTests : BackendContractSuite
         var writer = await Backend.OpenOutboxAsync(ContractStores.Isolated());
         var message = NewMessage("s", 1);
         await writer.WriteAsync(message);
-        await writer.MarkAsProcessedAsync(message.Id);
+        await writer.MarkAsProcessedAsync(message.SequencePosition);
         Assert.Empty(await writer.GetUnprocessedAsync(10));
     }
 
@@ -109,7 +109,7 @@ public abstract class OutboxContractTests : BackendContractSuite
         var writer = await Backend.OpenOutboxAsync(ContractStores.Isolated(outboxClaimLease: TimeSpan.Zero));
         var message = NewMessage("s", 1);
         await writer.WriteAsync(message);
-        await writer.RecordFailureAsync(message.Id, "boom");
+        await writer.RecordFailureAsync(message.SequencePosition, "boom");
         var row = Assert.Single(await writer.GetUnprocessedAsync(10));
         Assert.Equal(1, row.Attempts);
         Assert.Equal("boom", row.LastError);
@@ -123,9 +123,9 @@ public abstract class OutboxContractTests : BackendContractSuite
         var writer = await Backend.OpenOutboxAsync(ContractStores.Isolated(outboxClaimLease: TimeSpan.Zero));
         var message = NewMessage("s", 1);
         await writer.WriteAsync(message);
-        await writer.RecordFailureAsync(message.Id, "one");
-        await writer.RecordFailureAsync(message.Id, "two");
-        await writer.RecordFailureAsync(message.Id, "three");
+        await writer.RecordFailureAsync(message.SequencePosition, "one");
+        await writer.RecordFailureAsync(message.SequencePosition, "two");
+        await writer.RecordFailureAsync(message.SequencePosition, "three");
         var row = Assert.Single(await writer.GetUnprocessedAsync(10));
         Assert.Equal(3, row.Attempts);
         Assert.Equal("three", row.LastError);
@@ -140,7 +140,7 @@ public abstract class OutboxContractTests : BackendContractSuite
         var poison = NewMessage("s", 2);
         await writer.WriteAsync(live);
         await writer.WriteAsync(poison);
-        await writer.MarkAsDeadLetteredAsync(poison.Id);
+        await writer.MarkAsDeadLetteredAsync(poison.SequencePosition);
         var unprocessed = await writer.GetUnprocessedAsync(10);
         Assert.Equal(live.Id, Assert.Single(unprocessed).Id);
         var dead = Assert.Single(await writer.GetDeadLetteredAsync(10));
@@ -169,10 +169,10 @@ public abstract class OutboxContractTests : BackendContractSuite
         var writer = await Backend.OpenOutboxAsync(ContractStores.Isolated(outboxClaimLease: TimeSpan.Zero));
         var message = NewMessage("s", 1, attempts: 4);
         await writer.WriteAsync(message);
-        await writer.RecordFailureAsync(message.Id, "broker down");
-        await writer.MarkAsDeadLetteredAsync(message.Id);
+        await writer.RecordFailureAsync(message.SequencePosition, "broker down");
+        await writer.MarkAsDeadLetteredAsync(message.SequencePosition);
         var before = Assert.Single(await writer.GetDeadLetteredAsync(10));
-        Assert.True(await writer.ResetDeadLetteredAsync(message.Id));
+        Assert.True(await writer.ResetDeadLetteredAsync(message.SequencePosition));
         var row = Assert.Single(await writer.GetUnprocessedAsync(10));
         Assert.Equal(message.Id, row.Id);
         Assert.Equal(0, row.Attempts);
@@ -188,25 +188,25 @@ public abstract class OutboxContractTests : BackendContractSuite
     {
         SkipUnless(Cap.HasOutboxStore, "This backend does not have an outbox yet.");
         var writer = await Backend.OpenOutboxAsync(ContractStores.Isolated(outboxClaimLease: TimeSpan.Zero));
-        Assert.False(await writer.ResetDeadLetteredAsync(Guid.NewGuid()));
+        Assert.False(await writer.ResetDeadLetteredAsync(-1));
         var live = NewMessage("s", 1, attempts: 2);
         await writer.WriteAsync(live);
-        await writer.RecordFailureAsync(live.Id, "once");
-        Assert.False(await writer.ResetDeadLetteredAsync(live.Id));
+        await writer.RecordFailureAsync(live.SequencePosition, "once");
+        Assert.False(await writer.ResetDeadLetteredAsync(live.SequencePosition));
         var stillLive = Assert.Single(await writer.GetUnprocessedAsync(10));
         Assert.Equal(3, stillLive.Attempts);
         Assert.Equal("once", stillLive.LastError);
         var processed = NewMessage("s", 2, attempts: 6);
         await writer.WriteAsync(processed);
-        await writer.MarkAsDeadLetteredAsync(processed.Id);
-        await writer.MarkAsProcessedAsync(processed.Id);
-        Assert.False(await writer.ResetDeadLetteredAsync(processed.Id));
+        await writer.MarkAsDeadLetteredAsync(processed.SequencePosition);
+        await writer.MarkAsProcessedAsync(processed.SequencePosition);
+        Assert.False(await writer.ResetDeadLetteredAsync(processed.SequencePosition));
         Assert.DoesNotContain(await writer.GetUnprocessedAsync(10), m => m.Id == processed.Id);
         var stillDead = (await writer.GetDeadLetteredAsync(10)).Single(m => m.Id == processed.Id);
         Assert.Equal(6, stillDead.Attempts);
         Assert.NotNull(stillDead.ProcessedAt);
         Assert.NotNull(stillDead.DeadLetteredAt);
-        Assert.False(await writer.ResetDeadLetteredAsync(live.Id));
+        Assert.False(await writer.ResetDeadLetteredAsync(live.SequencePosition));
     }
 
     [ContractFact]
@@ -216,9 +216,9 @@ public abstract class OutboxContractTests : BackendContractSuite
         var writer = await Backend.OpenOutboxAsync(ContractStores.Isolated());
         var message = NewMessage("s", 1);
         await writer.WriteAsync(message);
-        await writer.MarkAsDeadLetteredAsync(message.Id);
-        Assert.True(await writer.ResetDeadLetteredAsync(message.Id));
-        Assert.False(await writer.ResetDeadLetteredAsync(message.Id));
+        await writer.MarkAsDeadLetteredAsync(message.SequencePosition);
+        Assert.True(await writer.ResetDeadLetteredAsync(message.SequencePosition));
+        Assert.False(await writer.ResetDeadLetteredAsync(message.SequencePosition));
         var queued = Assert.Single(await writer.GetUnprocessedAsync(10));
         Assert.Equal(0, queued.Attempts);
     }
@@ -230,16 +230,16 @@ public abstract class OutboxContractTests : BackendContractSuite
         var writer = await Backend.OpenOutboxAsync(ContractStores.Isolated(outboxClaimLease: TimeSpan.Zero));
         var live = NewMessage("s", 1);
         await writer.WriteAsync(live);
-        await writer.RecordFailureAsync(live.Id, "live");
-        await writer.RecordFailureAsync(live.Id, "live-2");
+        await writer.RecordFailureAsync(live.SequencePosition, "live");
+        await writer.RecordFailureAsync(live.SequencePosition, "live-2");
         var processed = NewMessage("s", 2);
         await writer.WriteAsync(processed);
-        await writer.MarkAsProcessedAsync(processed.Id);
+        await writer.MarkAsProcessedAsync(processed.SequencePosition);
         for (var i = 0; i < 3; i++)
         {
             var dead = NewMessage("s", 10 + i);
             await writer.WriteAsync(dead);
-            await writer.MarkAsDeadLetteredAsync(dead.Id);
+            await writer.MarkAsDeadLetteredAsync(dead.SequencePosition);
         }
 
         Assert.Equal(3, await writer.ResetAllDeadLetteredAsync());
@@ -269,7 +269,7 @@ public abstract class OutboxContractTests : BackendContractSuite
         }
 
         Assert.Contains(await writer.GetDeadLetteredAsync(10), m => m.Id == message.Id);
-        Assert.True(await writer.ResetDeadLetteredAsync(message.Id));
+        Assert.True(await writer.ResetDeadLetteredAsync(message.SequencePosition));
         publisher.ShouldFail = false;
         await processor.ProcessBatchAsync();
         Assert.Contains(publisher.Published, m => m.Id == message.Id);
@@ -286,13 +286,13 @@ public abstract class OutboxContractTests : BackendContractSuite
         await writer.WriteAsync(message);
         Assert.Equal(0, Assert.Single(await writer.GetUnprocessedAsync(10)).PublishedTo);
 
-        await writer.RecordFailureAsync(message.Id, "second publisher down", publishedTo: 0b01);
+        await writer.RecordFailureAsync(message.SequencePosition, "second publisher down", publishedTo: 0b01);
         Assert.Equal(0b01, Assert.Single(await writer.GetUnprocessedAsync(10)).PublishedTo);
 
-        await writer.RecordFailureAsync(message.Id, "third publisher down", publishedTo: 0b10);
+        await writer.RecordFailureAsync(message.SequencePosition, "third publisher down", publishedTo: 0b10);
         Assert.Equal(0b11, Assert.Single(await writer.GetUnprocessedAsync(10)).PublishedTo);
 
-        await writer.RecordFailureAsync(message.Id, "no progress");
+        await writer.RecordFailureAsync(message.SequencePosition, "no progress");
         var row = Assert.Single(await writer.GetUnprocessedAsync(10));
         Assert.Equal(0b11, row.PublishedTo);
         Assert.Equal(3, row.Attempts);
@@ -305,8 +305,8 @@ public abstract class OutboxContractTests : BackendContractSuite
         var writer = await Backend.OpenOutboxAsync(ContractStores.Isolated(outboxClaimLease: TimeSpan.Zero));
         var message = NewMessage("s", 1);
         await writer.WriteAsync(message);
-        await writer.RecordFailureAsync(message.Id, "last publisher down", publishedTo: long.MaxValue);
-        await writer.RecordFailureAsync(message.Id, "again", publishedTo: long.MinValue);
+        await writer.RecordFailureAsync(message.SequencePosition, "last publisher down", publishedTo: long.MaxValue);
+        await writer.RecordFailureAsync(message.SequencePosition, "again", publishedTo: long.MinValue);
         Assert.Equal(-1L, Assert.Single(await writer.GetUnprocessedAsync(10)).PublishedTo);
     }
 
@@ -317,10 +317,10 @@ public abstract class OutboxContractTests : BackendContractSuite
         var writer = await Backend.OpenOutboxAsync(ContractStores.Isolated(outboxClaimLease: TimeSpan.Zero));
         var message = NewMessage("s", 1);
         await writer.WriteAsync(message);
-        await writer.RecordFailureAsync(message.Id, "second publisher down", publishedTo: 0b01);
-        await writer.MarkAsDeadLetteredAsync(message.Id);
+        await writer.RecordFailureAsync(message.SequencePosition, "second publisher down", publishedTo: 0b01);
+        await writer.MarkAsDeadLetteredAsync(message.SequencePosition);
         Assert.Equal(0b01, Assert.Single(await writer.GetDeadLetteredAsync(10)).PublishedTo);
-        Assert.True(await writer.ResetDeadLetteredAsync(message.Id));
+        Assert.True(await writer.ResetDeadLetteredAsync(message.SequencePosition));
         Assert.Equal(0b01, Assert.Single(await writer.GetUnprocessedAsync(10)).PublishedTo);
     }
 
@@ -370,7 +370,7 @@ public abstract class OutboxContractTests : BackendContractSuite
         Assert.Single(first.Published);
         Assert.Equal(3, second.Calls);
 
-        Assert.True(await writer.ResetDeadLetteredAsync(message.Id));
+        Assert.True(await writer.ResetDeadLetteredAsync(message.SequencePosition));
         second.ShouldFail = false;
         await processor.ProcessBatchAsync();
         Assert.Single(first.Published);
@@ -430,7 +430,7 @@ public abstract class OutboxContractTests : BackendContractSuite
         var right = NewMessage("product", 1);
         await ordering.WriteAsync(left);
         await catalog.WriteAsync(right);
-        await ordering.MarkAsProcessedAsync(left.Id);
+        await ordering.MarkAsProcessedAsync(left.SequencePosition);
         Assert.Empty(await ordering.GetUnprocessedAsync(10));
         Assert.Equal(right.Id, Assert.Single(await catalog.GetUnprocessedAsync(10)).Id);
     }
@@ -445,9 +445,9 @@ public abstract class OutboxContractTests : BackendContractSuite
         var right = NewMessage("product", 1, attempts: 4);
         await ordering.WriteAsync(left);
         await catalog.WriteAsync(right);
-        await ordering.MarkAsDeadLetteredAsync(left.Id);
-        await catalog.MarkAsDeadLetteredAsync(right.Id);
-        Assert.True(await ordering.ResetDeadLetteredAsync(left.Id));
+        await ordering.MarkAsDeadLetteredAsync(left.SequencePosition);
+        await catalog.MarkAsDeadLetteredAsync(right.SequencePosition);
+        Assert.True(await ordering.ResetDeadLetteredAsync(left.SequencePosition));
         var requeued = Assert.Single(await ordering.GetUnprocessedAsync(10));
         Assert.Equal(left.Id, requeued.Id);
         Assert.Equal(0, requeued.Attempts);
@@ -456,10 +456,10 @@ public abstract class OutboxContractTests : BackendContractSuite
         Assert.Equal(right.Id, otherDead.Id);
         Assert.NotNull(otherDead.DeadLetteredAt);
         Assert.Empty(await catalog.GetUnprocessedAsync(10));
-        await ordering.MarkAsDeadLetteredAsync(left.Id);
+        await ordering.MarkAsDeadLetteredAsync(left.SequencePosition);
         var extra = NewMessage("order", 2, attempts: 4);
         await ordering.WriteAsync(extra);
-        await ordering.MarkAsDeadLetteredAsync(extra.Id);
+        await ordering.MarkAsDeadLetteredAsync(extra.SequencePosition);
         Assert.Equal(2, await ordering.ResetAllDeadLetteredAsync());
         Assert.Empty(await ordering.GetDeadLetteredAsync(10));
         Assert.Equal(right.Id, Assert.Single(await catalog.GetDeadLetteredAsync(10)).Id);
@@ -559,7 +559,7 @@ public abstract class OutboxContractTests : BackendContractSuite
         var streamId = "test-tenant:TestAggregate:" + Guid.NewGuid().ToString("N");
         await opened.Store.AppendAsync(StreamId.Parse(streamId), [new ContractOutboxEvent { Id = Guid.NewGuid(), Timestamp = DateTime.UtcNow, Value = "p" }]);
         var message = Assert.Single(await opened.RequireOutbox().GetUnprocessedAsync(10));
-        await opened.RequireOutbox().MarkAsProcessedAsync(message.Id);
+        await opened.RequireOutbox().MarkAsProcessedAsync(message.SequencePosition);
         Assert.Empty(await opened.RequireOutbox().GetUnprocessedAsync(10));
     }
 
@@ -572,7 +572,7 @@ public abstract class OutboxContractTests : BackendContractSuite
         await opened.Store.AppendAsync(Stream(), [new ContractOutboxEvent { Id = Guid.NewGuid(), Timestamp = DateTime.UtcNow, Value = "n" }]);
         var message = Assert.Single(await opened.RequireOutbox().GetUnprocessedAsync(10));
         Assert.Equal(0, message.PublishedTo);
-        await opened.RequireOutbox().RecordFailureAsync(message.Id, "partial", publishedTo: 0b01);
+        await opened.RequireOutbox().RecordFailureAsync(message.SequencePosition, "partial", publishedTo: 0b01);
         Assert.Equal(0b01, Assert.Single(await opened.RequireOutbox().GetUnprocessedAsync(10)).PublishedTo);
     }
 
@@ -584,7 +584,7 @@ public abstract class OutboxContractTests : BackendContractSuite
         var opened = await OpenPublishingAsync(lease: TimeSpan.Zero);
         await opened.Store.AppendAsync(Stream(), [new ContractOutboxEvent { Id = Guid.NewGuid(), Timestamp = DateTime.UtcNow, Value = "f" }]);
         var message = Assert.Single(await opened.RequireOutbox().GetUnprocessedAsync(10));
-        await opened.RequireOutbox().RecordFailureAsync(message.Id, "nope");
+        await opened.RequireOutbox().RecordFailureAsync(message.SequencePosition, "nope");
         var again = Assert.Single(await opened.RequireOutbox().GetUnprocessedAsync(10));
         Assert.Equal(1, again.Attempts);
         Assert.Equal("nope", again.LastError);
@@ -647,6 +647,184 @@ public abstract class OutboxContractTests : BackendContractSuite
         Assert.Equal(noticePayload, row.Payload.ToArray());
     }
 
+    [ContractFact]
+    public async Task SameEventId_OnTwoStreams_WithOutbox_AppendsBothRows()
+    {
+        SkipUnless(Cap.HasOutboxStore, "This backend does not have an outbox yet.");
+        var opened = await OpenPublishingAsync();
+        var id = Guid.NewGuid();
+        var metadata = Encoding.UTF8.GetBytes($"{{\"EventId\":\"{id:D}\"}}");
+        var payload = """{"n":1}"""u8.ToArray();
+        var first = StreamId.For("alpha", "Order", Guid.NewGuid().ToString("N"));
+        var second = StreamId.For("beta", "Order", Guid.NewGuid().ToString("N"));
+        var notice = new OutboundEvent("contract.outbox.same-id", payload, metadata);
+        var one = new AppendEvent("contract.outbox.same-id", payload, metadata, outbound: notice);
+        await opened.Log.AppendAsync(first, [one]);
+        await opened.Log.AppendAsync(second, [one]);
+
+        var rows = await opened.RequireOutbox().GetUnprocessedAsync(10);
+        Assert.Equal(2, rows.Count);
+        Assert.All(rows, row => Assert.Equal(id, row.Id));
+        Assert.Equal(2, rows.Select(row => row.SequencePosition).Distinct().Count());
+    }
+
+    [ContractFact]
+    public async Task Position_Addressing_ChangesOnlyTheNamedRow()
+    {
+        SkipUnless(Cap.HasOutboxStore, "This backend does not have an outbox yet.");
+        var writer = await Backend.OpenOutboxAsync(ContractStores.Isolated(outboxClaimLease: TimeSpan.Zero));
+        var shared = Guid.NewGuid();
+        await writer.WriteAsync(NewMessage("s", 1, id: shared));
+        await writer.WriteAsync(NewMessage("s", 2, id: shared));
+
+        await writer.RecordFailureAsync(1, "only-one");
+        var failed = await writer.GetUnprocessedAsync(10);
+        Assert.Equal(1, failed.Single(row => row.SequencePosition == 1).Attempts);
+        Assert.Equal(0, failed.Single(row => row.SequencePosition == 2).Attempts);
+
+        await writer.MarkAsDeadLetteredAsync(1);
+        Assert.Equal(1, Assert.Single(await writer.GetDeadLetteredAsync(10)).SequencePosition);
+        Assert.Equal(2, Assert.Single(await writer.GetUnprocessedAsync(10)).SequencePosition);
+
+        Assert.True(await writer.ResetDeadLetteredAsync(1));
+        Assert.Equal(2, (await writer.GetUnprocessedAsync(10)).Count);
+
+        await writer.MarkAsProcessedAsync(2);
+        Assert.Equal(1, Assert.Single(await writer.GetUnprocessedAsync(10)).SequencePosition);
+    }
+
+    [ContractFact]
+    public async Task ZeroRetention_DeletesTheSentRow_AndLeavesTheOthers()
+    {
+        SkipUnless(Cap.HasOutboxStore, "This backend does not have an outbox yet.");
+        var writer = await Backend.OpenOutboxAsync(ContractStores.Isolated(
+            outboxClaimLease: TimeSpan.Zero,
+            outboxSentRetention: TimeSpan.Zero));
+        await writer.WriteAsync(NewMessage("s", 1));
+        await writer.WriteAsync(NewMessage("s", 2));
+        await writer.WriteAsync(NewMessage("s", 3));
+        await writer.MarkAsDeadLetteredAsync(3);
+        await writer.MarkAsProcessedAsync(1);
+
+        Assert.Equal(2, await OutboxRows.CountAsync(writer));
+        var pending = Assert.Single(await writer.GetUnprocessedAsync(10));
+        Assert.Equal(2, pending.SequencePosition);
+        Assert.Equal(3, Assert.Single(await writer.GetDeadLetteredAsync(10)).SequencePosition);
+
+        await writer.MarkAsProcessedAsync(3);
+        Assert.Equal(2, await OutboxRows.CountAsync(writer));
+        Assert.Equal(3, Assert.Single(await writer.GetDeadLetteredAsync(10)).SequencePosition);
+    }
+
+    [ContractFact]
+    public async Task DeleteSentAsync_RemovesOnlyExpiredSentRows_InBatches()
+    {
+        SkipUnless(Cap.HasOutboxStore, "This backend does not have an outbox yet.");
+        var writer = await Backend.OpenOutboxAsync(ContractStores.Isolated(
+            outboxClaimLease: TimeSpan.FromHours(1),
+            outboxSentRetention: TimeSpan.FromDays(7)));
+        for (var i = 1; i <= 8; i++)
+            await writer.WriteAsync(NewMessage("s", i));
+        await writer.MarkAsProcessedAsync(1);
+        await writer.MarkAsProcessedAsync(2);
+        await writer.MarkAsProcessedAsync(3);
+        await writer.MarkAsProcessedAsync(4);
+        await writer.MarkAsProcessedAsync(5);
+        await writer.MarkAsProcessedAsync(6);
+        await writer.MarkAsDeadLetteredAsync(7);
+        Assert.Equal(8, Assert.Single(await writer.GetUnprocessedAsync(10)).SequencePosition);
+
+        foreach (var position in new long[] { 1, 2, 3, 4, 5 })
+            await OutboxRows.AgeSentAsync(writer, position, TimeSpan.FromDays(8));
+
+        Assert.Equal(2, await writer.DeleteSentAsync(2));
+        Assert.Equal(2, await writer.DeleteSentAsync(2));
+        Assert.Equal(1, await writer.DeleteSentAsync(2));
+        Assert.Equal(0, await writer.DeleteSentAsync(2));
+        Assert.Equal(3, await OutboxRows.CountAsync(writer));
+        Assert.Empty(await writer.GetUnprocessedAsync(10));
+        Assert.Equal(7, Assert.Single(await writer.GetDeadLetteredAsync(10)).SequencePosition);
+    }
+
+    [ContractFact]
+    public async Task InfiniteRetention_DeletesNothing()
+    {
+        SkipUnless(Cap.HasOutboxStore, "This backend does not have an outbox yet.");
+        var writer = await Backend.OpenOutboxAsync(ContractStores.Isolated(
+            outboxSentRetention: Timeout.InfiniteTimeSpan));
+        await writer.WriteAsync(NewMessage("s", 1));
+        await writer.MarkAsProcessedAsync(1);
+        await OutboxRows.AgeSentAsync(writer, 1, TimeSpan.FromDays(30));
+        Assert.Equal(0, await writer.DeleteSentAsync(10));
+        Assert.Equal(1, await OutboxRows.CountAsync(writer));
+    }
+
+    [ContractFact]
+    public async Task ConcurrentSweeps_DeleteEachExpiredRowOnce()
+    {
+        SkipUnless(Cap.HasOutboxStore, "This backend does not have an outbox yet.");
+        var writer = await Backend.OpenOutboxAsync(ContractStores.Isolated(
+            outboxSentRetention: TimeSpan.FromMinutes(1)));
+        const int count = 3000;
+        for (var start = 1; start <= count; start += 40)
+        {
+            var batch = new List<OutboxMessage>();
+            var end = Math.Min(count, start + 39);
+            for (var i = start; i <= end; i++)
+                batch.Add(NewMessage("s", i));
+            await writer.WriteBatchAsync(batch);
+        }
+
+        for (var start = 1; start <= count; start += 100)
+        {
+            var rows = await writer.GetUnprocessedAsync(100);
+            foreach (var row in rows)
+                await writer.MarkAsProcessedAsync(row.SequencePosition);
+        }
+
+        for (var i = 1; i <= count; i++)
+            await OutboxRows.AgeSentAsync(writer, i, TimeSpan.FromMinutes(2));
+
+        var first = writer.DeleteSentAsync(count);
+        var second = writer.DeleteSentAsync(count);
+        await Task.WhenAll(first, second);
+        Assert.Equal(count, first.Result + second.Result);
+        Assert.Equal(0, await OutboxRows.CountAsync(writer));
+    }
+
+    [ContractFact]
+    public async Task Claim_AfterDeletingOlderRows_StartsAtTheOldestPending()
+    {
+        SkipUnless(Cap.HasOutboxStore, "This backend does not have an outbox yet.");
+        var writer = await Backend.OpenOutboxAsync(ContractStores.Isolated(
+            outboxClaimLease: TimeSpan.Zero,
+            outboxSentRetention: TimeSpan.Zero));
+        await writer.WriteAsync(NewMessage("s", 1));
+        await writer.WriteAsync(NewMessage("s", 2));
+        await writer.WriteAsync(NewMessage("s", 4));
+        await writer.MarkAsProcessedAsync(1);
+        await writer.MarkAsProcessedAsync(2);
+        Assert.Equal(4, Assert.Single(await writer.GetUnprocessedAsync(10)).SequencePosition);
+    }
+
+    [ContractFact]
+    public async Task TwoClaims_AtOnce_TakeDisjointRows()
+    {
+        SkipUnless(Cap.HasOutboxStore, "This backend does not have an outbox yet.");
+        var writer = await Backend.OpenOutboxAsync(ContractStores.Isolated(outboxClaimLease: TimeSpan.FromHours(1)));
+        for (var i = 1; i <= 20; i++)
+            await writer.WriteAsync(NewMessage("s", i));
+
+        var left = writer.GetUnprocessedAsync(20);
+        var right = writer.GetUnprocessedAsync(20);
+        await Task.WhenAll(left, right);
+        var positions = left.Result.Select(row => row.SequencePosition)
+            .Concat(right.Result.Select(row => row.SequencePosition))
+            .ToArray();
+        Assert.Equal(20, positions.Length);
+        Assert.Equal(20, positions.Distinct().Count());
+    }
+
     private Task<ContractEventStore> OpenPublishingAsync(bool enableOutbox = true, TimeSpan? lease = null)
         => Backend.OpenEventStoreAsync(ContractStores.Isolated(
             tenancy: Tenancy.Shared,
@@ -658,10 +836,10 @@ public abstract class OutboxContractTests : BackendContractSuite
 
     private static StreamId Stream() => StreamId.For("test-tenant", "TestAggregate", Guid.NewGuid().ToString("N"));
 
-    private static OutboxMessage NewMessage(string stream, long sequence, int schemaVersion = 1, byte codecId = 1, int attempts = 0)
+    private static OutboxMessage NewMessage(string stream, long sequence, int schemaVersion = 1, byte codecId = 1, int attempts = 0, Guid? id = null)
         => new()
         {
-            Id = Guid.NewGuid(),
+            Id = id ?? Guid.NewGuid(),
             EventType = "contract.outbox",
             SchemaVersion = schemaVersion,
             CodecId = codecId,

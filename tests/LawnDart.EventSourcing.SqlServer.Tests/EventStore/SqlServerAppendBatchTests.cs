@@ -286,12 +286,12 @@ public sealed class SqlServerAppendBatchTests : IAsyncLifetime
 
         var batch = Assert.Single(commands);
         AssertOneAppendBatch(batch);
-        Assert.Contains("Outbox", batch, StringComparison.Ordinal);
+        Assert.Contains("outbox", batch, StringComparison.Ordinal);
 
         await using var connection = new SqlConnection(_connectionString);
         await connection.OpenAsync();
         await using var command = new SqlCommand(
-            $"SELECT COUNT(*) FROM [{schema}].[Outbox]", connection);
+            $"SELECT COUNT(*) FROM [{schema}].[outbox]", connection);
         Assert.Equal(1, Convert.ToInt32(await command.ExecuteScalarAsync()));
     }
 

@@ -146,19 +146,23 @@ internal static class StoreFactory
         string schema,
         TimeSpan? claimLease,
         bool notifyOnAppend,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        TimeSpan? sentRetention = null)
     {
         if (endpoint.Kind == DatabaseKind.Postgres)
         {
             var options = PgOutboxOptions(endpoint.DatabaseConnectionString, schema, claimLease, notifyOnAppend);
             var store = new PostgresEventStore(endpoint.DatabaseConnectionString, options: options);
             await store.InitializeSchemaAsync(cancellationToken).ConfigureAwait(false);
+            if (sentRetention is not null)
+                options.OutboxSentRetention = sentRetention.Value;
             var writer = new PostgresOutboxWriter(
                 endpoint.DatabaseConnectionString,
                 tableName: options.OutboxTableName,
                 logger: null,
                 schemaName: options.SchemaName,
-                claimLease: options.OutboxClaimLease);
+                claimLease: options.OutboxClaimLease,
+                sentRetention: sentRetention);
             await writer.InitializeSchemaAsync(cancellationToken).ConfigureAwait(false);
             return new OutboxBenchStore(store, writer);
         }
@@ -166,12 +170,15 @@ internal static class StoreFactory
         var sql = SqlOutboxOptions(endpoint.DatabaseConnectionString, schema, claimLease);
         var sqlStore = new SqlServerEventStore(endpoint.DatabaseConnectionString, options: sql);
         await sqlStore.InitializeSchemaAsync(cancellationToken).ConfigureAwait(false);
+        if (sentRetention is not null)
+            sql.OutboxSentRetention = sentRetention.Value;
         var sqlWriter = new SqlServerOutboxWriter(
             endpoint.DatabaseConnectionString,
             tableName: sql.OutboxTableName,
             logger: null,
             schemaName: sql.SchemaName,
-            claimLease: sql.OutboxClaimLease);
+            claimLease: sql.OutboxClaimLease,
+            sentRetention: sentRetention);
         await sqlWriter.InitializeSchemaAsync(cancellationToken).ConfigureAwait(false);
         return new OutboxBenchStore(sqlStore, sqlWriter);
     }

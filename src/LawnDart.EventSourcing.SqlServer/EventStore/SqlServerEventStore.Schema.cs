@@ -1,6 +1,7 @@
 using System.Globalization;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
+using LawnDart.EventSourcing.SqlServer.Outbox;
 using LawnDart.EventSourcing.SqlServer.Snapshots;
 using LawnDart.Sql;
 
@@ -13,6 +14,24 @@ public partial class SqlServerEventStore
 
     /// <summary>Format stamp table. One row per event store, named by its events table.</summary>
     internal const string SchemaInfoTableName = "schema_info";
+
+    /// <summary>
+    /// Creates <c>schema_info</c>. The event store and the outbox writer share this statement.
+    /// </summary>
+    /// <param name="qualified">Schema-qualified table name.</param>
+    /// <returns>The <c>CREATE TABLE</c> statement.</returns>
+    internal static string SchemaInfoTableSql(string qualified)
+        => $"""
+            CREATE TABLE {qualified} (
+                [component] NVARCHAR(128) COLLATE {TagCollation} NOT NULL,
+                [format] INT NOT NULL,
+                [partition_count] INT NOT NULL,
+                [partitioning] BIT NOT NULL,
+                [updated_at] DATETIME2 NOT NULL,
+                [partition_size] BIGINT NULL,
+                CONSTRAINT {SqlIdentifier.Quote("pk_" + SchemaInfoTableName)} PRIMARY KEY CLUSTERED ([component])
+            );
+            """;
 
     /// <summary>Tenant text to whole-number key. Key 0 is the reserved <c>default</c> tenant.</summary>
     internal const string TenantsTableName = "tenants";
@@ -60,6 +79,8 @@ public partial class SqlServerEventStore
             await ThrowIfIncompatibleAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
             foreach (var statement in CreateStatements())
                 await ExecuteSchemaAsync(connection, transaction, statement, cancellationToken).ConfigureAwait(false);
+            await SqlServerOutboxSchema.EnsureAsync(
+                connection, transaction, _schemaName, _options.OutboxTableName, cancellationToken).ConfigureAwait(false);
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
         catch
@@ -155,17 +176,7 @@ public partial class SqlServerEventStore
             );
             """);
 
-        yield return IfNoTable(_qSchemaInfo, $"""
-            CREATE TABLE {_qSchemaInfo} (
-                [component] NVARCHAR(128) COLLATE {TagCollation} NOT NULL,
-                [format] INT NOT NULL,
-                [partition_count] INT NOT NULL,
-                [partitioning] BIT NOT NULL,
-                [updated_at] DATETIME2 NOT NULL,
-                [partition_size] BIGINT NULL,
-                CONSTRAINT {Constraint("pk_", SchemaInfoTableName)} PRIMARY KEY CLUSTERED ([component])
-            );
-            """);
+        yield return IfNoTable(_qSchemaInfo, SchemaInfoTableSql(_qSchemaInfo));
 
         yield return IfNoTable(_qTenants, $"""
             CREATE TABLE {_qTenants} (
@@ -564,6 +575,8 @@ public partial class SqlServerEventStore
     /// The stamp is the <c>schema_info</c> row for the events table. A database made by an
     /// earlier release has no such row, and its extended property stamp is reported as the found format.
     /// A stamp of the current format on another table layout is reported as a mismatch.
+    /// The outbox table, its indexes, and its <c>schema_info</c> row are part of the same check.
+    /// An outbox stamp that is not format 7 is listed as a missing entry that says to recreate the outbox table.
     /// It also throws <see cref="InvalidOperationException"/> when <c>SchemaName</c> is not set,
     /// the default schema holds no store, and <c>dbo</c> holds one.
     /// </remarks>
@@ -613,6 +626,11 @@ public partial class SqlServerEventStore
             foreach (var gap in await CollectLayoutGapsAsync(connection, null, current, includeHeadRange: true, cancellationToken).ConfigureAwait(false))
                 missing.Add(gap);
         }
+
+        var outbox = await SqlServerOutboxSchema.CheckAsync(
+            connection, _schemaName, _options.OutboxTableName, cancellationToken).ConfigureAwait(false);
+        foreach (var problem in outbox.Problems)
+            missing.Add(problem);
 
         return SqlSchemaProbe.Finish(CurrentSchemaFormat, found, missing);
     }

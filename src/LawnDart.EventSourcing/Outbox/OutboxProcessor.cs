@@ -25,8 +25,21 @@ public class OutboxProcessor : BackgroundService
     private readonly int _maxAttempts;
     private readonly NewEventsSignal? _newEvents;
     private readonly IHostApplicationLifetime? _lifetime;
+    private readonly TimeSpan? _sentRetention;
+    private readonly TimeSpan _retentionFirstDelay;
+    private readonly TimeSpan _retentionInterval;
+    private readonly TimeSpan _retentionBatchPause;
     private readonly CancellationTokenSource _sendStop = new();
     private readonly TaskCompletionSource _sendIdle = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Rows deleted in one retention batch. Stays under SQL Server lock escalation.</summary>
+    internal const int RetentionBatchSize = 1000;
+
+    internal static readonly TimeSpan RetentionFirstDelay = TimeSpan.FromSeconds(5);
+
+    internal static readonly TimeSpan RetentionInterval = TimeSpan.FromSeconds(60);
+
+    internal static readonly TimeSpan RetentionBatchPause = TimeSpan.FromMilliseconds(50);
 
     /// <summary>
     /// Initializes a new instance of the OutboxProcessor.
@@ -42,6 +55,11 @@ public class OutboxProcessor : BackgroundService
     /// this signal or <paramref name="pollingInterval"/>, whichever comes first.
     /// When null, it waits for the poll interval only.
     /// </param>
+    /// <param name="sentRetention">
+    /// How long a sent row is kept. Null does not start the retention sweep.
+    /// <see cref="Timeout.InfiniteTimeSpan"/> keeps sent rows and does not start the sweep.
+    /// The host passes <c>OutboxSentRetention</c>.
+    /// </param>
     public OutboxProcessor(
         IOutboxWriter outboxWriter,
         IOutboxPublisher outboxPublisher,
@@ -49,8 +67,9 @@ public class OutboxProcessor : BackgroundService
         TimeSpan? pollingInterval = null,
         int batchSize = 100,
         int maxAttempts = 10,
-        NewEventsSignal? newEvents = null)
-        : this(outboxWriter, outboxPublisher, logger, null, pollingInterval, batchSize, maxAttempts, newEvents)
+        NewEventsSignal? newEvents = null,
+        TimeSpan? sentRetention = null)
+        : this(outboxWriter, outboxPublisher, logger, null, pollingInterval, batchSize, maxAttempts, newEvents, sentRetention)
     {
     }
 
@@ -65,7 +84,8 @@ public class OutboxProcessor : BackgroundService
         TimeSpan? pollingInterval = null,
         int batchSize = 100,
         int maxAttempts = 10,
-        NewEventsSignal? newEvents = null)
+        NewEventsSignal? newEvents = null,
+        TimeSpan? sentRetention = null)
         : this(
             outboxWriter,
             [outboxPublisher ?? throw new ArgumentNullException(nameof(outboxPublisher))],
@@ -74,7 +94,8 @@ public class OutboxProcessor : BackgroundService
             pollingInterval,
             batchSize,
             maxAttempts,
-            newEvents)
+            newEvents,
+            sentRetention)
     {
     }
 
@@ -90,7 +111,11 @@ public class OutboxProcessor : BackgroundService
         TimeSpan? pollingInterval = null,
         int batchSize = 100,
         int maxAttempts = 10,
-        NewEventsSignal? newEvents = null)
+        NewEventsSignal? newEvents = null,
+        TimeSpan? sentRetention = null,
+        TimeSpan? retentionFirstDelay = null,
+        TimeSpan? retentionInterval = null,
+        TimeSpan? retentionBatchPause = null)
     {
         _outboxWriter = outboxWriter ?? throw new ArgumentNullException(nameof(outboxWriter));
         ArgumentNullException.ThrowIfNull(publishers);
@@ -109,6 +134,10 @@ public class OutboxProcessor : BackgroundService
         _batchSize = batchSize;
         _maxAttempts = maxAttempts;
         _newEvents = newEvents;
+        _sentRetention = sentRetention;
+        _retentionFirstDelay = retentionFirstDelay ?? RetentionFirstDelay;
+        _retentionInterval = retentionInterval ?? RetentionInterval;
+        _retentionBatchPause = retentionBatchPause ?? RetentionBatchPause;
     }
 
     /// <summary>Most publishers one processor can track. <see cref="OutboxMessage.PublishedTo"/> has one bit per publisher.</summary>
@@ -150,12 +179,17 @@ public class OutboxProcessor : BackgroundService
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, _sendStop.Token);
         var send = linked.Token;
+        using var sweepStop = CancellationTokenSource.CreateLinkedTokenSource(send);
+        Task? sweep = null;
         try
         {
             if (_lifetime is not null)
                 await WaitForHostStartAsync(_lifetime, send).ConfigureAwait(false);
 
             _logger.LogInformation("Outbox processor starting");
+
+            if (StartsRetentionSweep)
+                sweep = RunSweepAsync(sweepStop.Token);
 
             while (!send.IsCancellationRequested)
             {
@@ -194,9 +228,83 @@ public class OutboxProcessor : BackgroundService
         }
         finally
         {
+            try
+            {
+                sweepStop.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            try
+            {
+                if (sweep is not null)
+                    await sweep.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Outbox retention sweep stopped");
+            }
+
             _sendIdle.TrySetResult();
             _sendStop.Dispose();
             _logger.LogInformation("Outbox processor stopping");
+        }
+    }
+
+    private bool StartsRetentionSweep
+        => _sentRetention is { } retention && !OutboxRetention.KeepsForever(retention);
+
+    private async Task RunSweepAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await Task.Delay(_retentionFirstDelay, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return;
+        }
+
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                await SweepOnceAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Outbox retention sweep failed");
+            }
+
+            try
+            {
+                await Task.Delay(_retentionInterval, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+        }
+    }
+
+    private async Task SweepOnceAsync(CancellationToken cancellationToken)
+    {
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            var deleted = await _outboxWriter.DeleteSentAsync(RetentionBatchSize, cancellationToken).ConfigureAwait(false);
+            OutboxTelemetry.RecordDeleted(deleted);
+            if (deleted < RetentionBatchSize)
+                return;
+
+            await Task.Delay(_retentionBatchPause, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -238,7 +346,7 @@ public class OutboxProcessor : BackgroundService
                     "Outbox message {MessageId} has exceeded max attempts ({MaxAttempts}), dead-lettering",
                     message.Id, _maxAttempts);
                 OutboxTelemetry.RecordDeadLettered(message.EventType);
-                await _outboxWriter.MarkAsDeadLetteredAsync(message.Id, CancellationToken.None).ConfigureAwait(false);
+                await _outboxWriter.MarkAsDeadLetteredAsync(message.SequencePosition, CancellationToken.None).ConfigureAwait(false);
                 continue;
             }
 
@@ -260,7 +368,7 @@ public class OutboxProcessor : BackgroundService
                 }
 
                 current = -1;
-                await _outboxWriter.MarkAsProcessedAsync(message.Id, CancellationToken.None).ConfigureAwait(false);
+                await _outboxWriter.MarkAsProcessedAsync(message.SequencePosition, CancellationToken.None).ConfigureAwait(false);
 
                 _logger.LogDebug("Successfully published outbox message {MessageId}", message.Id);
             }
@@ -279,14 +387,14 @@ public class OutboxProcessor : BackgroundService
                 }
 
                 OutboxTelemetry.RecordPublishFailure(message.EventType);
-                await _outboxWriter.RecordFailureAsync(message.Id, ex.Message, publishedNow, CancellationToken.None).ConfigureAwait(false);
+                await _outboxWriter.RecordFailureAsync(message.SequencePosition, ex.Message, publishedNow, CancellationToken.None).ConfigureAwait(false);
                 if (message.Attempts + 1 >= _maxAttempts)
                 {
                     _logger.LogWarning(
                         "Outbox message {MessageId} reached max attempts ({MaxAttempts}), dead-lettering",
                         message.Id, _maxAttempts);
                     OutboxTelemetry.RecordDeadLettered(message.EventType);
-                    await _outboxWriter.MarkAsDeadLetteredAsync(message.Id, CancellationToken.None).ConfigureAwait(false);
+                    await _outboxWriter.MarkAsDeadLetteredAsync(message.SequencePosition, CancellationToken.None).ConfigureAwait(false);
                 }
             }
         }

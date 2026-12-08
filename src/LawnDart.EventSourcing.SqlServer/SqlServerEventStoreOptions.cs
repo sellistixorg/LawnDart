@@ -157,9 +157,9 @@ public class SqlServerEventStoreOptions : EventSourcingOptions
 
     /// <summary>
     /// Outbox table name.
-    /// Default: "Outbox"
+    /// Default: "outbox"
     /// </summary>
-    public string OutboxTableName { get; set; } = "Outbox";
+    public string OutboxTableName { get; set; } = "outbox";
 
     /// <summary>
     /// The default number of positions in one events range. 100 million.
@@ -275,6 +275,8 @@ public class SqlServerEventStoreOptions : EventSourcingOptions
     public void EnsureValid()
     {
         TenancyValidation.EnsureValid(Tenancy, SingleTenantId, ValidateNames);
+
+        EnsureOutboxSentRetention();
 
         if (AppendLockTagThreshold < 1)
         {

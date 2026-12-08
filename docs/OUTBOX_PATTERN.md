@@ -74,9 +74,10 @@ different .NET types fail when the second context is registered.
 A raw `IEventLog` append writes a row only when the caller sets
 `AppendEvent.Outbound`. The store does not translate that append.
 
-The outbox row id is the source event id. That id is the message id.
-`MessageTransportOutboxPublisher` adds the header `outbox.sourceEventId` with
-the same value.
+The outbox row id is the source event id. That id is the message id, and it
+is not unique. The row identity is the position. `MessageTransportOutboxPublisher`
+adds the header `outbox.sourceEventId` with the same event id. A consumer
+inbox that already recorded the id drops a later delivery of it.
 
 The row's metadata is reduced. It keeps the source event id, tenant,
 correlation, causation, trace id, span id, the source event's own time (`IEvent.Timestamp`, not the store commit time),
@@ -112,7 +113,8 @@ constructor takes an optional `OutboundEvent` at the end.
 
 The outbox processor counts `outbox.publish.failures` on the `LawnDart.Outbox`
 meter when a publish throws, and `outbox.deadlettered` when it parks a row
-that used its attempts. Both are tagged with `outbox.event_type`.
+that used its attempts. Both are tagged with `outbox.event_type`. It counts
+`outbox.deleted` when retention deletes sent rows.
 
 The processor runs as a background service. When its loop fails, the host
 applies `HostOptions.BackgroundServiceExceptionBehavior`. The default,
@@ -166,27 +168,35 @@ when no `IOutboxPublisher` is registered yet. A position is a bit in
 are still waiting. Let the outbox empty before you add, remove, or reorder
 publishers. With more than 64 publishers, host startup throws.
 
-The outbox row id is the source event id. `GetUnprocessedAsync` claims each row
-for `OutboxClaimLease` (default 30 seconds). On SQL Server the deadline is
-`ClaimedUntil`, taken with `UPDLOCK, READPAST`. On Postgres the deadline is
-`claimed_until`, taken with `FOR UPDATE SKIP LOCKED`, and the claimed rows
-come back in position order. A second processor does not publish that row.
-Set the lease to `TimeSpan.Zero` when the next poll should claim the row again.
-A failed publish clears the claim. On SQL Server, format `1` and `2` outbox
-tables gain `ClaimedUntil` and `PublishedTo` when `InitializeSchemaAsync` runs.
-On Postgres, `InitializeSchemaAsync` adds the `outbox` table when it is missing,
-and adds `published_to` to a format 1 outbox table. The events
-format stamp stays at 1. A process still running 0.7.0-alpha.1 can keep
-appending. It does not write outbox rows, and the store does not report that.
-Deploy the new version with `EnableOutbox` false until no 0.7.0-alpha.1 copy
-can run. An older copy that restarts can run its own schema setup at startup.
-Run schema setup from your deploy step instead, and make sure no older copy
-can start before turning on `EnableOutbox`. See
-[Schema initialization](SCHEMA_INITIALIZATION.md).
-On a brand-new database during a mixed-version deploy, initialize the event
-store with the new version first, because the 0.7.0-alpha.1 event store cannot
-initialize a schema that the new inbox created first. The
-in-memory writer uses the same lease option.
+`SequencePosition` is the outbox row identity. `Id` is the source event id,
+copied onto the row, and it is the published message id. Event ids are not
+unique, so two rows can share an id. `GetUnprocessedAsync` claims each row
+for `OutboxClaimLease` (default 30 seconds), in position order. On SQL Server
+the deadline is `claimed_until`, taken with `UPDLOCK, READPAST, ROWLOCK` on `ix_outbox_pending`. On Postgres
+the deadline is `claimed_until`, taken with `FOR UPDATE SKIP LOCKED`. A second
+processor does not publish that row. Set the lease to `TimeSpan.Zero` when the
+next poll should claim the row again. A failed publish clears the claim.
+`MarkAsProcessedAsync`, `RecordFailureAsync`, `MarkAsDeadLetteredAsync`, and
+`ResetDeadLetteredAsync` take that position.
+
+`OutboxSentRetention` (default 7 days) is how long a sent row stays.
+The sweep deletes it after that window.
+`TimeSpan.Zero` deletes the row when it is marked sent.
+`Timeout.InfiniteTimeSpan` keeps sent rows and does not sweep them. Any other
+negative value is rejected when the context is registered. Dead-lettered rows
+are not deleted. The processor sweeps sent rows on its own loop, about 5
+seconds after it starts and then about every 60 seconds, in batches. A failed
+sweep is logged and the next tick tries again. Publishing continues.
+
+The outbox table is `outbox` in the context schema on SQL Server and Postgres.
+The primary key is `global_position`. `event_id` is an ordinary column.
+`ix_outbox_pending` covers rows that are not processed and not dead-lettered.
+`ix_outbox_sent` covers rows that have been processed, so retention can find
+them. The stamp is a `schema_info` row, component `outbox`, format 7. An
+older outbox table is refused. Recreate it. See
+[Changing the layout of an existing outbox](#changing-the-layout-of-an-existing-outbox).
+The in-memory writer uses the same lease and the same retention. A second
+write of a position it already holds throws.
 
 Postgres details are on the [Postgres event store page](packages/eventsourcing-postgres.md#outbox).
 
@@ -199,9 +209,9 @@ The publisher picks the payload format from `CodecId` and reads the row
 through `EventSession` (event name plus schema version, then upcast). The
 catalog for that read is `PublishedEventCatalog`, including upcasters declared
 inside `PublishEvents`. A name that is not in that catalog makes the publisher
-throw. A .NET `FullName` is not accepted in its place. Drop and recreate an
-older outbox table: `SchemaVersion` and `CodecId` have no column defaults, and
-opening that table throws and names drop-and-recreate.
+throw. A .NET `FullName` is not accepted in its place. Recreate an
+older outbox table. `SchemaVersion` and `CodecId` have no column defaults, and
+opening that table throws and says to recreate the outbox table.
 
 Register one transport before the publisher. The publisher hands each row
 to the registered `IMessageTransport`.
@@ -342,11 +352,17 @@ A custom `IOutboxWriter` stores which publishers already published each row.
 
 ```csharp
 Task RecordFailureAsync(
-    Guid messageId,
+    long sequencePosition,
     string error,
     long publishedTo = 0,
     CancellationToken cancellationToken = default);
+
+Task<int> DeleteSentAsync(int batchSize, CancellationToken cancellationToken = default);
 ```
+
+`DeleteSentAsync` deletes up to `batchSize` sent rows older than the writer's
+retention and returns how many it deleted. A writer that keeps sent rows
+returns 0. The default method body returns 0.
 
 The writer must:
 
@@ -362,17 +378,15 @@ The writer must:
 On SQL the update is one statement:
 
 ```sql
-UPDATE Outbox
-SET Attempts = Attempts + 1,
-    PublishedTo = PublishedTo | @PublishedTo,
-    LastError = @LastError
-WHERE Id = @Id;
+UPDATE outbox
+SET attempts = attempts + 1,
+    published_to = published_to | @published_to,
+    last_error = @last_error
+WHERE global_position = @position;
 ```
 
-A caller that passed the cancellation token as the third argument now names
-it: `RecordFailureAsync(id, error, cancellationToken: token)`. A writer that
-drops `PublishedTo` still works, but each retry publishes again through every
-publisher.
+Address the row by `sequencePosition`. A writer that drops `PublishedTo`
+still compiles, but each retry publishes again through every publisher.
 
 ## Dead letters
 
@@ -387,19 +401,102 @@ processor publishes it again on the next poll:
 ```csharp
 var writer = sp.GetRequiredKeyedService<IOutboxWriter>("default");
 var dead = await writer.GetDeadLetteredAsync(100);
-await writer.ResetDeadLetteredAsync(dead[0].Id);
+await writer.ResetDeadLetteredAsync(dead[0].SequencePosition);
 // or: var reset = await writer.ResetAllDeadLetteredAsync();
 ```
 
 Reset clears `DeadLetteredAt` and sets `Attempts` to 0. `LastError` and
-`LastAttemptAt` stay until the next attempt overwrites them. An unknown id,
+`LastAttemptAt` stay until the next attempt overwrites them. An unknown position,
 a row that was never dead-lettered, and an already processed row each return
 `false` from `ResetDeadLetteredAsync` and stay as they were.
 `ResetAllDeadLetteredAsync` returns how many rows changed.
 
-The republished row keeps the same id.
+The republished row keeps the same event id.
 `MessageTransportOutboxPublisher` uses that id as
 `MessageContext.MessageId`. A consumer whose inbox already marked that id
-processed inside the dedup window drops the delivery. That is the expected
-at-least-once behavior. Reset after the window expires when the consumer
-must run again.
+processed inside the dedup window drops the delivery. The same happens when
+two events were stored with one id: the inbox drops the second delivery.
+That is the expected at-least-once behavior. Reset after the window expires
+when the consumer must run again.
+
+## Changing the layout of an existing outbox
+
+Outbox format is 7 on SQL Server and Postgres. An older outbox table is
+refused. Events stay. Pending messages are the rows at risk. Stop writers
+first.
+
+### Drain, drop, and initialize
+
+Let the outbox send what it can. Then drop the table and its stamp, and
+initialize again.
+
+SQL Server:
+
+```sql
+DROP TABLE [lawndart].[outbox];
+DELETE FROM [lawndart].[schema_info] WHERE [component] = N'outbox';
+```
+
+Postgres:
+
+```sql
+DROP TABLE lawndart.outbox;
+DELETE FROM lawndart.schema_info WHERE component = 'outbox';
+```
+
+Then call `InitializeSchemaAsync` on the event store or the outbox writer.
+The new table is empty.
+
+### Keep pending rows
+
+Rename the old table, initialize, and copy. The copy below is the previous
+SQL Server shape (`Id`, `SequencePosition`) and the previous Postgres shape
+(`id`, `sequence_position`). On Postgres, the old pending index and the
+primary key keep their names, and the outbox stamp stays. Rename those and
+delete the stamp before you initialize.
+
+SQL Server:
+
+```sql
+EXEC sp_rename N'lawndart.outbox', N'outbox_old';
+```
+
+Initialize, then:
+
+```sql
+INSERT INTO [lawndart].[outbox] (
+    global_position, event_id, event_type, schema_version, codec_id, payload, metadata,
+    created_at, processed_at, attempts, last_error, last_attempt_at, stream_id,
+    dead_lettered_at, claimed_until, published_to)
+SELECT
+    SequencePosition, Id, EventType, SchemaVersion, CodecId, Payload, Metadata,
+    CreatedAt, ProcessedAt, Attempts, LastError, LastAttemptAt, StreamId,
+    DeadLetteredAt, ClaimedUntil, PublishedTo
+FROM [lawndart].[outbox_old];
+```
+
+Postgres:
+
+```sql
+ALTER TABLE lawndart.outbox RENAME TO outbox_old;
+ALTER INDEX lawndart.ix_outbox_pending RENAME TO ix_outbox_old_pending;
+ALTER TABLE lawndart.outbox_old RENAME CONSTRAINT outbox_pkey TO outbox_old_pkey;
+DELETE FROM lawndart.schema_info WHERE component = 'outbox';
+```
+
+Initialize, then:
+
+```sql
+INSERT INTO lawndart.outbox (
+    global_position, event_id, event_type, schema_version, codec_id, payload, metadata,
+    created_at, processed_at, attempts, last_error, last_attempt_at, stream_id,
+    dead_lettered_at, claimed_until, published_to)
+SELECT
+    sequence_position, id, event_type, schema_version, codec_id, payload, metadata,
+    created_at, processed_at, attempts, last_error, last_attempt_at, stream_id,
+    dead_lettered_at, claimed_until, published_to
+FROM lawndart.outbox_old;
+```
+
+Compare the row counts and the positions before you drop `outbox_old`.
+Replace `lawndart` with the context schema.

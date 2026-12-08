@@ -37,7 +37,7 @@ dotnet run --project benchmarks/LawnDart.SqlPerformance -c Release -- run --from
 
 `--samples` sets how many operations a case records. Catch-up still reads the loaded log.
 
-`--cases entity-reads` runs only the usual entity-read cases listed below. `--cases outbox` runs only the outbox cases. The default is all cases.
+`--cases entity-reads` runs only the usual entity-read cases listed below. `--cases outbox` runs only the outbox cases, including `outbox sweep 1000` and `outbox steady size`. `--cases ci` runs every case except those two. The default is all cases.
 
 The result file is under `results/`. It records the commit, the database, the size, and the timings.
 
@@ -80,6 +80,8 @@ These cases run in their own context with the outbox on. The loaded event log st
 - `outbox claim 100`. One `GetUnprocessedAsync(100)` against 100,000 pending rows. When the sample count needs more rows than that, the harness appends the extra pending rows so each sample still returns 100.
 - `outbox drain`. One processor batch of 100 against a backlog of 50,000 pending rows. The batch claims, publishes, and marks. The publisher counts the rows. When the sample count needs more rows than 50,000, the harness appends the extra pending rows.
 - `outbox claim behind sent`. One `GetUnprocessedAsync(100)` with 1,000 pending rows behind 1,000,000 sent rows. The claim lease is zero, so each sample claims against that same backlog.
+- `outbox sweep 1000`. One `DeleteSentAsync` batch of 1,000. The harness seeds one expired batch for each sample. It runs after the cases above, on its own schema. Sent rows are deleted by the sweep after the retention window, or on mark when retention is zero. `--cases outbox` runs this case. The CI check does not.
+- `outbox steady size`. Writes, claims, and sends 1,000,000 messages with retention zero, and again with a short retention. It records the heap, each index, and the total after 100,000 messages and after 1,000,000 messages. On Postgres a vacuum runs before each size reading. It runs on its own schemas. Sent rows are deleted by the sweep after the retention window, or on mark when retention is zero. `--cases outbox` runs this case. The CI check does not.
 
 ## Compare
 
@@ -101,7 +103,7 @@ Save a database first. This command restores that copy, builds this harness agai
 dotnet run --project benchmarks/LawnDart.SqlPerformance -c Release -- check
 ```
 
-Continuous integration runs `check --size 1M` in its own job. That job does not print timings.
+Continuous integration runs `check --size 1M --cases ci` in its own job. That job does not print timings. `--cases ci` leaves out `outbox sweep 1000` and `outbox steady size`.
 
 ## Databases that are already running
 

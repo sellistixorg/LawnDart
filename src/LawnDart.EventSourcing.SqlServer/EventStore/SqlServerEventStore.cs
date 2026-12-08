@@ -75,7 +75,6 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
     private readonly string _tagsTableName;
     private readonly string _typesTableName;
     private readonly string _tenantsTableName = TenantsTableName;
-    private readonly bool _outboxEnabled;
     private readonly EventTypeIdCache _eventTypes = new();
     private readonly TenantKeyCache _tenantKeys = new();
     private readonly TagIdCache _tagIds = new();
@@ -187,7 +186,6 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
                 : _options.EventTagsTableName;
         _typesTableName = defaultEvents ? "event_types" : $"event_types_{_tableName}";
         _tagRegistryTableName = defaultEvents ? "tags" : "tags_" + _tableName;
-        _outboxEnabled = _options.EnableOutbox;
         _logger = logger;
 
         _schemaName  = _options.SchemaName;
@@ -1468,16 +1466,6 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
                 "Append condition failed: matching events exist",
                 condition?.After);
         }
-        catch (SqlException ex) when (_outboxEnabled && IsDuplicateKey(ex))
-        {
-            // Events and streams cannot raise a duplicate key here. The outbox table can,
-            // when an event id was already queued.
-            await RollbackQuietlyAsync(transaction, cancellationToken).ConfigureAwait(false);
-            throw new InvalidOperationException(
-                $"The outbox table '{_options.OutboxTableName}' already holds a message with one of these event ids. " +
-                "Nothing was appended.",
-                ex);
-        }
         catch
         {
             if (transaction.Connection != null)
@@ -1488,17 +1476,6 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
 
             throw;
         }
-    }
-
-    private static bool IsDuplicateKey(SqlException ex)
-    {
-        foreach (SqlError error in ex.Errors)
-        {
-            if (error.Number is 2627 or 2601)
-                return true;
-        }
-
-        return false;
     }
 
     private async Task<IReadOnlyList<RecordedEvent>> ReadRecordedStreamCoreAsync(

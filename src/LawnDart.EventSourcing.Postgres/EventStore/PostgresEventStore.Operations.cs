@@ -170,7 +170,7 @@ public sealed partial class PostgresEventStore
                 || string.Equals(exception.TableName, tagsTable, StringComparison.Ordinal));
 
     private static bool IsConflictAfterRetry(Exception exception)
-        => exception is ConcurrencyException or OutboxEventIdInUseException;
+        => exception is ConcurrencyException;
 
     private async Task<AppendResult> ReturnSavedOrRethrowAsync(
         string streamId,
@@ -342,9 +342,10 @@ public sealed partial class PostgresEventStore
             ),
             written AS (
                 INSERT INTO {_names.Outbox} (
-                    id, event_type, schema_version, codec_id, payload, metadata,
-                    created_at, attempts, stream_id, sequence_position)
+                    global_position, event_id, event_type, schema_version, codec_id, payload, metadata,
+                    created_at, attempts, stream_id)
                 SELECT
+                    r.global_position,
                     u.event_id,
                     u.event_type,
                     u.schema_version,
@@ -353,15 +354,14 @@ public sealed partial class PostgresEventStore
                     coalesce(u.metadata, {emptyJson}),
                     @recorded_at,
                     0,
-                    @stream_id,
-                    r.global_position
+                    @stream_id
                 FROM r
                 JOIN unnest(
                     @outbox_ords, @outbox_event_ids, @event_type_names, @outbox_schema_versions,
                     @outbox_codec_ids, @outbox_payloads, @outbox_metadata
                 ) AS u(ord, event_id, event_type, schema_version, codec_id, payload, metadata)
                     ON u.ord = r.ord
-                RETURNING sequence_position
+                RETURNING global_position
             )
             SELECT r.global_position, r.version, r.assigned_tenant_key, r.assigned_tag_ids
             FROM r
@@ -482,7 +482,7 @@ public sealed partial class PostgresEventStore
         }
         catch (PostgresException ex)
         {
-            throw MapAppendError(ex, expectedVersion, condition?.After, _options.OutboxTableName);
+            throw MapAppendError(ex, expectedVersion, condition?.After);
         }
         catch (AppendStatementSentException)
         {
@@ -511,14 +511,8 @@ public sealed partial class PostgresEventStore
     private static Exception MapAppendError(
         PostgresException exception,
         long? expectedVersion,
-        long? conditionAfter,
-        string outboxTable)
+        long? conditionAfter)
     {
-        if (exception.SqlState == "23505"
-            && OutboxKeyViolation(exception, outboxTable)
-            && TryReadDuplicateKey(exception.Detail, out var duplicateId))
-            return new OutboxEventIdInUseException(duplicateId);
-
         if (exception.MessageText == "condition")
         {
             return new ConcurrencyException(
@@ -561,24 +555,6 @@ public sealed partial class PostgresEventStore
             ? right
             : null;
         return (expected, actual);
-    }
-
-    private static bool OutboxKeyViolation(PostgresException exception, string outboxTable)
-        => string.Equals(exception.TableName, outboxTable, StringComparison.Ordinal)
-           || string.Equals(exception.ConstraintName, outboxTable + "_pkey", StringComparison.Ordinal);
-
-    private static bool TryReadDuplicateKey(string? detail, out Guid eventId)
-    {
-        eventId = default;
-        if (string.IsNullOrEmpty(detail))
-            return false;
-
-        var open = detail.LastIndexOf('(');
-        var close = detail.LastIndexOf(')');
-        if (open < 0 || close <= open)
-            return false;
-
-        return Guid.TryParse(detail[(open + 1)..close], out eventId);
     }
 
     private void BuildLocks(
@@ -861,13 +837,12 @@ public sealed partial class PostgresEventStore
     {
         None,
         Partial,
-        Elsewhere,
         Match
     }
 
-    private readonly record struct CommittedAppendRead(AppendReadKind Kind, AppendResult? Result, Guid ForeignEventId);
+    private readonly record struct CommittedAppendRead(AppendReadKind Kind, AppendResult? Result);
 
-    private readonly record struct StoredAppendRow(string StreamId, long Position, long Version, string EventType);
+    private readonly record struct StoredAppendRow(Guid EventId, string StreamId, long Position, long Version, string EventType);
 
     private async Task<CommittedAppendRead> ReadCommittedAppendAsync(
         string streamId,
@@ -881,7 +856,7 @@ public sealed partial class PostgresEventStore
 
         // No attempt took the time yet, so no statement was sent.
         if (eventIds.Count == 0 || !stamp.IsFixed)
-            return new CommittedAppendRead(AppendReadKind.None, null, Guid.Empty);
+            return new CommittedAppendRead(AppendReadKind.None, null);
 
         // Event ids are not unique. Every attempt of this append wrote the same time
         // and got positions above the floor, so the primary key on position and the
@@ -892,7 +867,7 @@ public sealed partial class PostgresEventStore
         var tenant = TenantKey.ForStream(streamId, _options.Tenancy, _options.SingleTenantId);
         var tenantKey = await ResolveTenantKeyAsync(tenant, cancellationToken).ConfigureAwait(false);
         if (tenantKey is null)
-            return new CommittedAppendRead(AppendReadKind.None, null, Guid.Empty);
+            return new CommittedAppendRead(AppendReadKind.None, null);
 
         var sql = $"""
             SELECT e.event_id,
@@ -914,56 +889,57 @@ public sealed partial class PostgresEventStore
         command.Parameters.Add(new NpgsqlParameter("floor", NpgsqlDbType.Bigint) { Value = stamp.Floor });
         command.Parameters.Add(new NpgsqlParameter("tenant_key", NpgsqlDbType.Integer) { Value = tenantKey.Value });
         command.Parameters.Add(new NpgsqlParameter("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { Value = eventIds.ToArray() });
-        var rows = new Dictionary<Guid, StoredAppendRow>();
+        // Rows are kept in a list, not a dictionary keyed by event id. Two events in
+        // one batch can share an id, and each stored row is matched once, in order,
+        // by id, stream, and event name. A row on another stream, or under another
+        // event name, is a different event and does not match.
+        var rows = new List<StoredAppendRow>();
         var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         await using var readerDisposal = reader.ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
             var storedStream = reader.IsDBNull(1) ? streamId : reader.GetString(1);
-            rows[reader.GetGuid(0)] = new StoredAppendRow(
+            rows.Add(new StoredAppendRow(
+                reader.GetGuid(0),
                 storedStream,
                 reader.GetInt64(2),
                 reader.GetInt64(3),
-                reader.GetString(4));
+                reader.GetString(4)));
         }
 
         var matches = 0;
-        var elsewhere = 0;
-        Guid foreign = Guid.Empty;
+        var used = new bool[rows.Count];
         var positions = new List<long>(eventIds.Count);
         long version = -1;
         for (var i = 0; i < eventIds.Count; i++)
         {
-            if (!rows.TryGetValue(eventIds[i], out var row))
+            var expectedType = i < eventTypes.Count ? eventTypes[i] : "";
+            var found = -1;
+            for (var j = 0; j < rows.Count; j++)
+            {
+                if (used[j] || rows[j].EventId != eventIds[i])
+                    continue;
+                if (!string.Equals(rows[j].StreamId, streamId, StringComparison.Ordinal)
+                    || !string.Equals(rows[j].EventType, expectedType, StringComparison.Ordinal))
+                    continue;
+                found = j;
+                break;
+            }
+
+            if (found < 0)
                 continue;
 
-            var expectedType = i < eventTypes.Count ? eventTypes[i] : "";
-            if (string.Equals(row.StreamId, streamId, StringComparison.Ordinal)
-                && string.Equals(row.EventType, expectedType, StringComparison.Ordinal))
-            {
-                matches++;
-                positions.Add(row.Position);
-                version = Math.Max(version, row.Version);
-            }
-            else
-            {
-                elsewhere++;
-                if (foreign == Guid.Empty)
-                    foreign = eventIds[i];
-            }
+            used[found] = true;
+            matches++;
+            positions.Add(rows[found].Position);
+            version = Math.Max(version, rows[found].Version);
         }
 
-        var missing = eventIds.Count - matches - elsewhere;
         if (matches == eventIds.Count)
-            return new CommittedAppendRead(AppendReadKind.Match, new AppendResult(positions, null, version), Guid.Empty);
-        // One statement writes the whole batch. An id stored at this time on another
-        // stream, or under another event name, means none of this call was saved.
-        // Unknown is only when some ids are on this stream and the others are absent.
-        if (elsewhere > 0)
-            return new CommittedAppendRead(AppendReadKind.Elsewhere, null, foreign);
-        if (matches > 0 && missing > 0)
-            return new CommittedAppendRead(AppendReadKind.Partial, null, Guid.Empty);
-        return new CommittedAppendRead(AppendReadKind.None, null, Guid.Empty);
+            return new CommittedAppendRead(AppendReadKind.Match, new AppendResult(positions, null, version));
+        if (matches > 0)
+            return new CommittedAppendRead(AppendReadKind.Partial, null);
+        return new CommittedAppendRead(AppendReadKind.None, null);
     }
 
     private static void EnsureStreamLength(string streamId, string paramName)

@@ -6,7 +6,9 @@ using LawnDart.EventSourcing.Outbox;
 using LawnDart.EventStore;
 using LawnDart.Outbox;
 using LawnDart.Publishing;
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging.Abstractions;
+using Npgsql;
 
 namespace LawnDart.SqlPerformance;
 
@@ -27,6 +29,12 @@ internal static class OutboxWork
     internal const string ClaimSchema = "ob_claim";
     internal const string DrainSchema = "ob_drain";
     internal const string SentSchema = "ob_sent";
+    internal const string SweepSchema = "ob_sweep";
+    internal const string SteadyZeroSchema = "ob_steady_zero";
+    internal const string SteadyShortSchema = "ob_steady_short";
+    internal const int SweepBatch = 1000;
+    internal const int SteadyTotal = 1_000_000;
+    internal const int SteadyCheckpoint = 100_000;
 
     internal static readonly int[] AppendWriters = [1, 8, 16];
 
@@ -55,13 +63,19 @@ internal static class OutboxWork
     public static async Task<List<CaseResult>> RunAsync(
         EngineEndpoint endpoint,
         int samples,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool includeRecorded = true)
     {
         var results = new List<CaseResult>();
         results.AddRange(await AppendCasesAsync(endpoint, samples, cancellationToken).ConfigureAwait(false));
         results.Add(await ClaimAsync(endpoint, samples, cancellationToken).ConfigureAwait(false));
         results.Add(await DrainAsync(endpoint, samples, cancellationToken).ConfigureAwait(false));
         results.Add(await ClaimBehindSentAsync(endpoint, samples, cancellationToken).ConfigureAwait(false));
+        if (!includeRecorded)
+            return results;
+
+        results.Add(await SweepAsync(endpoint, samples, cancellationToken).ConfigureAwait(false));
+        results.Add(await SteadySizeAsync(endpoint, cancellationToken).ConfigureAwait(false));
         return results;
     }
 
@@ -313,6 +327,207 @@ internal static class OutboxWork
         {
             await DisposeLogAsync(session.Log).ConfigureAwait(false);
         }
+    }
+
+    private static async Task<CaseResult> SweepAsync(
+        EngineEndpoint endpoint,
+        int samples,
+        CancellationToken cancellationToken)
+    {
+        var session = await StoreFactory.OpenOutboxAsync(
+            endpoint,
+            SweepSchema,
+            claimLease: null,
+            notifyOnAppend: false,
+            cancellationToken,
+            sentRetention: TimeSpan.FromMilliseconds(1)).ConfigureAwait(false);
+        try
+        {
+            var word = Engines.Word(endpoint.Kind);
+            var rounds = Math.Max(1, samples);
+            var backlog = rounds * SweepBatch;
+            await AppendManyAsync(session.Log, endpoint.Kind, "w", backlog, word + " outbox sweep 1000 seeded", cancellationToken).ConfigureAwait(false);
+            await SendAllAsync(session.Writer, backlog, word + " outbox sweep 1000 marked", cancellationToken).ConfigureAwait(false);
+            await StoreFactory.RefreshOutboxStatisticsAsync(endpoint, SweepSchema, cancellationToken).ConfigureAwait(false);
+            var operations = new OperationLog();
+            operations.Start();
+            for (var round = 0; round < rounds; round++)
+            {
+                var began = Stopwatch.GetTimestamp();
+                var deleted = await session.Writer.DeleteSentAsync(SweepBatch, cancellationToken).ConfigureAwait(false);
+                operations.Add(began, Stopwatch.GetTimestamp(), deleted);
+            }
+
+            return operations.Freeze("outbox", "outbox sweep 1000");
+        }
+        finally
+        {
+            await DisposeLogAsync(session.Log).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task<CaseResult> SteadySizeAsync(EngineEndpoint endpoint, CancellationToken cancellationToken)
+    {
+        await MeasureSteadyAsync(endpoint, SteadyZeroSchema, TimeSpan.Zero, "zero", cancellationToken).ConfigureAwait(false);
+        await MeasureSteadyAsync(endpoint, SteadyShortSchema, TimeSpan.FromMilliseconds(1), "short", cancellationToken).ConfigureAwait(false);
+        return new CaseResult { Workload = "outbox", Name = "outbox steady size" };
+    }
+
+    private static async Task MeasureSteadyAsync(
+        EngineEndpoint endpoint,
+        string schema,
+        TimeSpan retention,
+        string label,
+        CancellationToken cancellationToken)
+    {
+        var session = await StoreFactory.OpenOutboxAsync(
+            endpoint,
+            schema,
+            claimLease: null,
+            notifyOnAppend: false,
+            cancellationToken,
+            sentRetention: retention).ConfigureAwait(false);
+        try
+        {
+            var word = Engines.Word(endpoint.Kind);
+            var written = 0;
+            while (written < SteadyTotal)
+            {
+                var step = Math.Min(SteadyCheckpoint, SteadyTotal - written);
+                await AppendManyAsync(
+                    session.Log,
+                    endpoint.Kind,
+                    label + written.ToString(CultureInfo.InvariantCulture),
+                    step,
+                    progressLabel: null,
+                    cancellationToken).ConfigureAwait(false);
+                await SendAllAsync(
+                    session.Writer,
+                    step,
+                    word + " outbox steady size " + label + " sent",
+                    cancellationToken).ConfigureAwait(false);
+                written += step;
+                if (retention > TimeSpan.Zero)
+                    await DrainSentAsync(session.Writer, cancellationToken).ConfigureAwait(false);
+                if (written == SteadyCheckpoint || written == SteadyTotal)
+                {
+                    await ReclaimAsync(endpoint, schema, cancellationToken).ConfigureAwait(false);
+                    await PrintSizesAsync(endpoint, schema, label, written, cancellationToken).ConfigureAwait(false);
+                }
+            }
+        }
+        finally
+        {
+            await DisposeLogAsync(session.Log).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task DrainSentAsync(IOutboxWriter writer, CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            var deleted = await writer.DeleteSentAsync(SweepBatch, cancellationToken).ConfigureAwait(false);
+            if (deleted < SweepBatch)
+                return;
+        }
+    }
+
+    private static async Task ReclaimAsync(EngineEndpoint endpoint, string schema, CancellationToken cancellationToken)
+    {
+        if (endpoint.Kind != DatabaseKind.Postgres)
+            return;
+
+        var statement = "VACUUM (ANALYZE) " + DatabaseNames.QuotePostgres(schema) + ".\"outbox\"";
+        await using var connection = new NpgsqlConnection(endpoint.DatabaseConnectionString);
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = new NpgsqlCommand(statement, connection) { CommandTimeout = 0 };
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task PrintSizesAsync(
+        EngineEndpoint endpoint,
+        string schema,
+        string label,
+        int written,
+        CancellationToken cancellationToken)
+    {
+        var sizes = endpoint.Kind == DatabaseKind.Postgres
+            ? await PostgresSizesAsync(endpoint.DatabaseConnectionString, schema, cancellationToken).ConfigureAwait(false)
+            : await SqlSizesAsync(endpoint.DatabaseConnectionString, schema, cancellationToken).ConfigureAwait(false);
+        Console.WriteLine(
+            "outbox steady size " + label
+            + " after " + written.ToString(CultureInfo.InvariantCulture)
+            + " heap=" + sizes.Heap.ToString(CultureInfo.InvariantCulture)
+            + " primary=" + sizes.Primary.ToString(CultureInfo.InvariantCulture)
+            + " pending=" + sizes.Pending.ToString(CultureInfo.InvariantCulture)
+            + " sent=" + sizes.Sent.ToString(CultureInfo.InvariantCulture)
+            + " total=" + sizes.Total.ToString(CultureInfo.InvariantCulture));
+    }
+
+    private static async Task<OutboxSizes> PostgresSizesAsync(string connectionString, string schema, CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT c.relname, pg_relation_size(c.oid)
+            FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = @schema
+              AND c.relname IN ('outbox', 'outbox_pkey', 'ix_outbox_pending', 'ix_outbox_sent')
+            """;
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("schema", schema);
+        return await ReadSizesAsync(command, "outbox", "outbox_pkey", cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<OutboxSizes> SqlSizesAsync(string connectionString, string schema, CancellationToken cancellationToken)
+    {
+        var sql = """
+            SELECT i.name, SUM(a.used_pages) * 8192
+            FROM sys.indexes i
+            JOIN sys.partitions p ON p.object_id = i.object_id AND p.index_id = i.index_id
+            JOIN sys.allocation_units a ON a.container_id = p.partition_id
+            WHERE i.object_id = OBJECT_ID(@table)
+            GROUP BY i.name
+            """;
+        await using var connection = new SqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = new SqlCommand(sql, connection);
+        command.Parameters.AddWithValue("@table", schema + ".outbox");
+        return await ReadSizesAsync(command, "outbox", "pk_outbox", cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<OutboxSizes> ReadSizesAsync(
+        System.Data.Common.DbCommand command,
+        string tableName,
+        string primaryName,
+        CancellationToken cancellationToken)
+    {
+        long table = 0;
+        long primary = 0;
+        long pending = 0;
+        long sent = 0;
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            var name = reader.GetString(0);
+            var bytes = Convert.ToInt64(reader.GetValue(1), CultureInfo.InvariantCulture);
+            if (string.Equals(name, tableName, StringComparison.Ordinal))
+                table = bytes;
+            else if (string.Equals(name, primaryName, StringComparison.Ordinal))
+                primary = bytes;
+            else if (string.Equals(name, "ix_outbox_pending", StringComparison.Ordinal))
+                pending = bytes;
+            else if (string.Equals(name, "ix_outbox_sent", StringComparison.Ordinal))
+                sent = bytes;
+        }
+
+        return new OutboxSizes(table, primary, pending, sent);
+    }
+
+    private readonly record struct OutboxSizes(long Heap, long Primary, long Pending, long Sent)
+    {
+        public long Total => Heap + Primary + Pending + Sent;
     }
 
     private static async Task AppendManyAsync(

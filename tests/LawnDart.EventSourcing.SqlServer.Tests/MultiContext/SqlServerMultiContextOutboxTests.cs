@@ -42,24 +42,24 @@ public class SqlServerMultiContextOutboxTests : IAsyncLifetime
     [Fact]
     public async Task InitializeSchemaAsync_CreatesOutboxTableInConfiguredSchema()
     {
-        var writer = new SqlServerOutboxWriter(_connectionString, "Outbox", null, "ordering");
+        var writer = new SqlServerOutboxWriter(_connectionString, "outbox", null, "ordering");
         await writer.InitializeSchemaAsync();
 
-        Assert.True(await TableExistsAsync("ordering", "Outbox"));
-        Assert.False(await TableExistsAsync("EventStore", "Outbox"));
+        Assert.True(await TableExistsAsync("ordering", "outbox"));
+        Assert.False(await TableExistsAsync("EventStore", "outbox"));
     }
 
     [Fact]
     public async Task TwoOutboxWriters_UseIndependentTables()
     {
-        var writerOrdering = new SqlServerOutboxWriter(_connectionString, "Outbox", null, "ordering");
-        var writerContext2 = new SqlServerOutboxWriter(_connectionString, "Outbox", null, "context2");
+        var writerOrdering = new SqlServerOutboxWriter(_connectionString, "outbox", null, "ordering");
+        var writerContext2 = new SqlServerOutboxWriter(_connectionString, "outbox", null, "context2");
 
         await writerOrdering.InitializeSchemaAsync();
         await writerContext2.InitializeSchemaAsync();
 
-        Assert.True(await TableExistsAsync("ordering", "Outbox"));
-        Assert.True(await TableExistsAsync("context2", "Outbox"));
+        Assert.True(await TableExistsAsync("ordering", "outbox"));
+        Assert.True(await TableExistsAsync("context2", "outbox"));
     }
 
     [Fact]
@@ -135,9 +135,9 @@ public class SqlServerMultiContextOutboxTests : IAsyncLifetime
             ContextName = schema,
             Tenancy = Tenancy.Shared,
             EnableOutbox = true,
-            OutboxTableName = "Outbox"
+            OutboxTableName = "outbox"
         };
-        var outbox = new SqlServerOutboxWriter(_connectionString, "Outbox", null, schema);
+        var outbox = new SqlServerOutboxWriter(_connectionString, "outbox", null, schema);
         await outbox.InitializeSchemaAsync();
         var store = new SqlServerEventStore(
             _connectionString,

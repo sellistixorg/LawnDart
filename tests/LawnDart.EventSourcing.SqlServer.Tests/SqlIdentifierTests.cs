@@ -46,7 +46,7 @@ public class SqlIdentifierTests
     public void OutboxWriter_QualifiesConfiguredSchema()
     {
         var writer = new SqlServerOutboxWriter("Server=localhost;Database=test;", schemaName: "odd]schema");
-        Assert.Equal("[odd]]schema].[Outbox]", writer.QualifiedTableName);
+        Assert.Equal("[odd]]schema].[outbox]", writer.QualifiedTableName);
     }
 }
 

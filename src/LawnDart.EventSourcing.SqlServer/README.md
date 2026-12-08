@@ -6,7 +6,7 @@ the zero-infra default.
 ## What's included
 
 - **`SqlServerEventStore`**: `IEventStore` + portable subscriptions
-- **`SqlServerOutboxWriter`**: transactional outbox with event appends
+- **`SqlServerOutboxWriter`**: transactional outbox. The row identity is the position. Format 7 is stamped in `schema_info`. An older outbox table must be recreated.
 - **`UseSqlServer(...)`** on `BoundedContextBuilder`
 - **`SqlServerSnapshotStore`**: opt-in via `.WithSnapshots()`
 

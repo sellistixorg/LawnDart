@@ -262,6 +262,8 @@ public class PostgresEventStoreOptions : EventSourcingOptions
 
         if (string.IsNullOrWhiteSpace(OutboxTableName))
             throw new ArgumentException("OutboxTableName is required.", nameof(OutboxTableName));
+
+        EnsureOutboxSentRetention();
     }
 
     /// <summary>Range tables are named <c>{table}_p{n}</c>. Postgres cuts names longer than 63 bytes.</summary>

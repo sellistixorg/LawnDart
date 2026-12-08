@@ -8,9 +8,8 @@ Event ids are stored, not unique, on every store. The same event id on a second
 stream, a second tenant, or a second append is a second row. An append retried
 after a lost reply can be saved twice when it has no expected version and no
 condition. Use an expected version or a condition to make retries safe. With
-the outbox on, the outbox table keeps a primary key on the event id, so a
-repeated id throws `InvalidOperationException` on SQL Server and Postgres. The message names the
-outbox table.
+the outbox on, a repeated event id is still two rows. The outbox primary key
+is the position.
 
 Stream ids are case sensitive on every store. `acme:Order:1` and
 `acme:order:1` are different streams. SQL Server and Postgres use a binary or `C` collation
@@ -30,6 +29,11 @@ uses one table, a `RANGE RIGHT` partition function, and a partition scheme.
 A row past the last boundary lands in the last range, so an append does not
 fail for a missing range. Postgres compresses payload bytes with lz4.
 SQL Server uses row compression on `events`, `event_tags`, and `stream_tags`.
+The outbox is not compressed on either store, and it is not split into
+position ranges. Claims use `READPAST` on SQL Server and `SKIP LOCKED` on
+Postgres. Postgres sets `fillfactor = 70` and autovacuum on the outbox.
+SQL Server does not. The pending and sent indexes are filtered on SQL Server
+and partial on Postgres. The predicates match.
 See [Position ranges](POSITION_RANGES.md).
 
 ## Related

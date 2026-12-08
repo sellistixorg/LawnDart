@@ -210,20 +210,19 @@ public class OutboxShutdownTests
         public Task WriteBatchAsync(IEnumerable<OutboxMessage> messages, CancellationToken cancellationToken = default)
             => _inner.WriteBatchAsync(messages, cancellationToken);
 
-        public Task MarkAsProcessedAsync(Guid messageId, CancellationToken cancellationToken = default)
+        public Task MarkAsProcessedAsync(long messageId, CancellationToken cancellationToken = default)
             => _inner.MarkAsProcessedAsync(messageId, cancellationToken);
 
-        public Task RecordFailureAsync(
-            Guid messageId, string error, long publishedTo = 0, CancellationToken cancellationToken = default)
+        public Task RecordFailureAsync(long messageId, string error, long publishedTo = 0, CancellationToken cancellationToken = default)
             => _inner.RecordFailureAsync(messageId, error, publishedTo, cancellationToken);
 
-        public Task MarkAsDeadLetteredAsync(Guid messageId, CancellationToken cancellationToken = default)
+        public Task MarkAsDeadLetteredAsync(long messageId, CancellationToken cancellationToken = default)
             => _inner.MarkAsDeadLetteredAsync(messageId, cancellationToken);
 
         public Task<IReadOnlyList<OutboxMessage>> GetDeadLetteredAsync(int batchSize, CancellationToken cancellationToken = default)
             => _inner.GetDeadLetteredAsync(batchSize, cancellationToken);
 
-        public Task<bool> ResetDeadLetteredAsync(Guid messageId, CancellationToken cancellationToken = default)
+        public Task<bool> ResetDeadLetteredAsync(long messageId, CancellationToken cancellationToken = default)
             => _inner.ResetDeadLetteredAsync(messageId, cancellationToken);
 
         public Task<int> ResetAllDeadLetteredAsync(CancellationToken cancellationToken = default)

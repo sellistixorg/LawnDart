@@ -108,7 +108,9 @@ public static class LawnDartSqlServerExtensions
                 options.OutboxTableName,
                 sp.GetService<ILogger<SqlServerOutboxWriter>>(),
                 options.SchemaName,
-                options.OutboxClaimLease));
+                options.OutboxClaimLease,
+                options.MigrationConnectionString,
+                options.OutboxSentRetention));
 
         // Keyed event store
         services.AddKeyedSingleton<IEventStore>(contextName, (sp, key) =>
@@ -194,7 +196,7 @@ public static class LawnDartSqlServerExtensions
                 // with the context's event types, before any publisher error.
                 var store = sp.GetRequiredKeyedService<IEventStore>(contextName);
                 var outboxWriter = sp.GetRequiredKeyedService<IOutboxWriter>(contextName);
-                return OutboxHost.Create(sp, contextName, outboxWriter, (store as ISignalsNewEvents)?.NewEvents);
+                return OutboxHost.Create(sp, contextName, outboxWriter, (store as ISignalsNewEvents)?.NewEvents, options.OutboxSentRetention);
             });
         }
 

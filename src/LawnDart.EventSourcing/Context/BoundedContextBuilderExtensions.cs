@@ -68,6 +68,7 @@ public static class BoundedContextBuilderExtensions
 
         var options = new EventSourcingOptions();
         configure?.Invoke(options);
+        options.EnsureOutboxSentRetention();
 
         var services     = builder.Services;
         var contextName  = builder.ContextName;
@@ -129,7 +130,7 @@ public static class BoundedContextBuilderExtensions
         services.AddKeyedSingleton<ISnapshotAdmin>(contextName,
             (sp, key) => sp.GetRequiredKeyedService<InMemorySnapshotStore>((string)key!));
 
-        services.AddKeyedSingleton<IOutboxWriter>(contextName, (_, _) => new InMemoryOutboxWriter(options.OutboxClaimLease));
+        services.AddKeyedSingleton<IOutboxWriter>(contextName, (_, _) => new InMemoryOutboxWriter(options.OutboxClaimLease, options.OutboxSentRetention));
 
         // Keyed repositories — transient (scoped not supported for keyed in all scenarios)
         services.AddKeyedTransient<IAggregateRepository>(contextName,
@@ -154,7 +155,7 @@ public static class BoundedContextBuilderExtensions
                 // with the context's event types, before any publisher error.
                 var store = sp.GetRequiredKeyedService<IEventStore>(contextName);
                 var writer = sp.GetRequiredKeyedService<IOutboxWriter>(contextName);
-                return OutboxHost.Create(sp, contextName, writer, (store as ISignalsNewEvents)?.NewEvents);
+                return OutboxHost.Create(sp, contextName, writer, (store as ISignalsNewEvents)?.NewEvents, options.OutboxSentRetention);
             });
         }
 

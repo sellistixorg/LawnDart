@@ -527,7 +527,7 @@ public partial class SqlServerEventStore
 
         var outbox = SqlIdentifier.Qualify(_schemaName, _options.OutboxTableName);
         sql.Append("INSERT INTO ").Append(outbox).AppendLine(
-            " (Id, EventType, SchemaVersion, CodecId, Payload, Metadata, CreatedAt, Attempts, StreamId, SequencePosition) VALUES");
+            " (global_position, event_id, event_type, schema_version, codec_id, payload, metadata, created_at, attempts, stream_id) VALUES");
         for (var n = 0; n < rows.Count; n++)
         {
             var i = rows[n];
@@ -535,13 +535,14 @@ public partial class SqlServerEventStore
             var index = i.ToString(CultureInfo.InvariantCulture);
             if (n > 0)
                 sql.AppendLine(",");
-            sql.Append("(@EvId").Append(index)
+            sql.Append("(@first + ").Append(index).Append(" * @increment")
+                .Append(", @EvId").Append(index)
                 .Append(", @ObType").Append(index)
                 .Append(", @ObSchema").Append(index)
                 .Append(", @ObCodec").Append(index)
                 .Append(", @ObPayload").Append(index)
                 .Append(", @ObMeta").Append(index)
-                .Append(", @Now, 0, @StreamId, @first + ").Append(index).Append(" * @increment)");
+                .Append(", @Now, 0, @StreamId)");
             parameters.Add(new SqlParameter("@ObType" + index, SqlDbType.NVarChar, 500) { Value = outbound.EventType });
             parameters.Add(new SqlParameter("@ObSchema" + index, SqlDbType.Int) { Value = outbound.SchemaVersion });
             parameters.Add(new SqlParameter("@ObCodec" + index, SqlDbType.TinyInt) { Value = outbound.CodecId });

@@ -1,5 +1,6 @@
 using System.Globalization;
 using LawnDart;
+using LawnDart.EventSourcing.Postgres.Outbox;
 using LawnDart.EventSourcing.Postgres.Snapshots;
 using Npgsql;
 
@@ -55,6 +56,14 @@ public sealed partial class PostgresEventStore
             && !await HasCurrentFormat7LayoutAsync(connection, transaction: null, cancellationToken).ConfigureAwait(false))
         {
             extra.Add("format " + expected + " with an earlier table layout (recreate the database)");
+        }
+
+        var outbox = await PostgresOutboxSchema.CheckAsync(
+            connection, _names.Schema, _options.OutboxTableName, cancellationToken).ConfigureAwait(false);
+        foreach (var problem in outbox.Problems)
+        {
+            if (!result.Missing.Contains(problem) && !extra.Contains(problem))
+                extra.Add(problem);
         }
 
         var ranges = await CheckRangesAsync(connection, cancellationToken).ConfigureAwait(false);
@@ -202,6 +211,8 @@ public sealed partial class PostgresEventStore
             new(PostgresSnapshotSchema.EventTable(_options), eventSnapshots),
             new(PostgresSnapshotSchema.DcbTable(_options), dcbSnapshots),
             new(_options.OutboxTableName, _names.Outbox),
+            new("ix_" + _options.OutboxTableName + "_pending", Qualify("ix_" + _options.OutboxTableName + "_pending")),
+            new("ix_" + _options.OutboxTableName + "_sent", Qualify("ix_" + _options.OutboxTableName + "_sent")),
             new("ix_streams_stream_id", Qualify("ix_streams_stream_id")),
             new("ix_stream_tags_stream", Qualify("ix_stream_tags_stream")),
             new("ix_events_stream", Qualify("ix_events_stream")),

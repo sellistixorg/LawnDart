@@ -1,39 +1,31 @@
 using System.Data;
-using Microsoft.Data.SqlClient;
-using Microsoft.Extensions.Logging;
+using System.Globalization;
 using LawnDart;
+using LawnDart.EventSourcing.Outbox;
 using LawnDart.Outbox;
 using LawnDart.Sql;
+using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Logging;
 
 namespace LawnDart.EventSourcing.SqlServer.Outbox;
 
 /// <summary>
-/// SQL Server implementation of outbox writer.
-/// Uses the same database connection/transaction as the event store for atomic writes.
+/// SQL Server outbox writer.
+/// Appends that enable the outbox write rows in the append batch.
+/// This type claims, finishes, and deletes those rows.
 /// </summary>
 public class SqlServerOutboxWriter : IOutboxWriter
 {
-    /// <summary>Extended property written on a fresh outbox table. Mismatch is a wipe.</summary>
-    internal const string SchemaFormatPropertyName = "LawnDart_OutboxSchemaFormat";
-
-    /// <summary>
-    /// Format 2 adds <c>ClaimedUntil</c> so a processor can claim a row.
-    /// Format 3 adds <c>PublishedTo</c>, the publishers that already published a row.
-    /// Formats 1 and 2 are upgraded in place.
-    /// </summary>
-    internal const string CurrentSchemaFormat = "3";
-
-    internal const string UpgradableSchemaFormat = "1";
-
-    internal const string UpgradableSchemaFormat2 = "2";
+    /// <summary>Outbox format this writer creates. Stamped in <c>schema_info</c>.</summary>
+    internal const string CurrentSchemaFormat = "7";
 
     private readonly TimeSpan _claimLease;
+    private readonly TimeSpan _sentRetention;
     private readonly string _connectionString;
+    private readonly string? _migrationConnectionString;
     private readonly string _tableName;
     private readonly string _schemaName;
     private readonly ILogger<SqlServerOutboxWriter>? _logger;
-
-    // Pre-computed schema-qualified table name, e.g. [ordering].[Outbox]
     private readonly string _qualifiedTableName;
 
     internal string QualifiedTableName => _qualifiedTableName;
@@ -43,25 +35,46 @@ public class SqlServerOutboxWriter : IOutboxWriter
             ? 0
             : (int)Math.Min(int.MaxValue, Math.Ceiling(_claimLease.TotalSeconds));
 
+    private string MigrationConnectionString =>
+        string.IsNullOrWhiteSpace(_migrationConnectionString)
+            ? _connectionString
+            : _migrationConnectionString;
+
     /// <summary>
-    /// Initializes a new instance of the SqlServerOutboxWriter.
-    /// <paramref name="claimLease"/> defaults to 30 seconds.
+    /// Creates a writer. <paramref name="claimLease"/> defaults to 30 seconds.
     /// <see cref="TimeSpan.Zero"/> lets the next poll claim the row again.
     /// SQL Server stores whole seconds, rounded up.
+    /// <paramref name="sentRetention"/> defaults to 7 days.
+    /// <see cref="TimeSpan.Zero"/> deletes a row when it is marked sent.
+    /// <see cref="Timeout.InfiniteTimeSpan"/> keeps sent rows.
     /// </summary>
+    /// <param name="connectionString">Connection for claims and updates.</param>
+    /// <param name="tableName">Outbox table. Default <c>outbox</c>.</param>
+    /// <param name="logger">Optional logger.</param>
+    /// <param name="schemaName">Schema. Default <c>dbo</c>.</param>
+    /// <param name="claimLease">How long a claim hides the row. Null uses 30 seconds.</param>
+    /// <param name="migrationConnectionString">
+    /// Optional setup connection for <see cref="InitializeSchemaAsync"/>.
+    /// When null, <paramref name="connectionString"/> creates the table.
+    /// </param>
+    /// <param name="sentRetention">How long a sent row is kept. Null uses 7 days.</param>
     public SqlServerOutboxWriter(
         string connectionString,
-        string tableName = "Outbox",
+        string tableName = "outbox",
         ILogger<SqlServerOutboxWriter>? logger = null,
         string schemaName = "dbo",
-        TimeSpan? claimLease = null)
+        TimeSpan? claimLease = null,
+        string? migrationConnectionString = null,
+        TimeSpan? sentRetention = null)
     {
-        _claimLease            = claimLease ?? TimeSpan.FromSeconds(30);
-        _connectionString      = connectionString ?? throw new ArgumentNullException(nameof(connectionString));
-        _tableName             = tableName;
-        _schemaName            = string.IsNullOrWhiteSpace(schemaName) ? "dbo" : schemaName;
-        _logger                = logger;
-        _qualifiedTableName    = SqlIdentifier.Qualify(_schemaName, _tableName);
+        _claimLease = claimLease ?? TimeSpan.FromSeconds(30);
+        _sentRetention = OutboxRetention.Normalize(sentRetention);
+        _connectionString = connectionString ?? throw new ArgumentNullException(nameof(connectionString));
+        _migrationConnectionString = migrationConnectionString;
+        _tableName = tableName;
+        _schemaName = string.IsNullOrWhiteSpace(schemaName) ? "dbo" : schemaName;
+        _logger = logger;
+        _qualifiedTableName = SqlIdentifier.Qualify(_schemaName, _tableName);
     }
 
     /// <inheritdoc/>
@@ -82,9 +95,7 @@ public class SqlServerOutboxWriter : IOutboxWriter
         try
         {
             foreach (var message in messages)
-            {
                 await WriteAsync(connection, transaction, message, cancellationToken).ConfigureAwait(false);
-            }
 
             transaction.Commit();
         }
@@ -98,6 +109,7 @@ public class SqlServerOutboxWriter : IOutboxWriter
     /// <summary>
     /// Writes a message using an existing connection and optional transaction.
     /// This allows outbox writes to participate in the event store transaction.
+    /// <see cref="OutboxMessage.SequencePosition"/> must be the event's stored position.
     /// </summary>
     public async Task WriteAsync(
         SqlConnection connection,
@@ -107,15 +119,16 @@ public class SqlServerOutboxWriter : IOutboxWriter
     {
         var sql = $@"
             INSERT INTO {_qualifiedTableName} (
-                Id, EventType, SchemaVersion, CodecId, Payload, Metadata, CreatedAt,
-                Attempts, StreamId, SequencePosition
+                global_position, event_id, event_type, schema_version, codec_id, payload, metadata, created_at,
+                attempts, stream_id
             )
             VALUES (
-                @Id, @EventType, @SchemaVersion, @CodecId, @Payload, @Metadata, @CreatedAt,
-                @Attempts, @StreamId, @SequencePosition
+                @SequencePosition, @Id, @EventType, @SchemaVersion, @CodecId, @Payload, @Metadata, @CreatedAt,
+                @Attempts, @StreamId
             )";
 
         using var command = new SqlCommand(sql, connection, transaction);
+        command.Parameters.Add("@SequencePosition", SqlDbType.BigInt).Value = message.SequencePosition;
         command.Parameters.Add("@Id", SqlDbType.UniqueIdentifier).Value = message.Id;
         command.Parameters.Add("@EventType", SqlDbType.NVarChar, 500).Value = message.EventType;
         command.Parameters.Add("@SchemaVersion", SqlDbType.Int).Value = message.SchemaVersion;
@@ -125,33 +138,33 @@ public class SqlServerOutboxWriter : IOutboxWriter
         command.Parameters.Add("@CreatedAt", SqlDbType.DateTime2).Value = message.CreatedAt;
         command.Parameters.Add("@Attempts", SqlDbType.Int).Value = message.Attempts;
         command.Parameters.Add("@StreamId", SqlDbType.NVarChar, 500).Value = message.StreamId;
-        command.Parameters.Add("@SequencePosition", SqlDbType.BigInt).Value = message.SequencePosition;
 
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-
-        _logger?.LogDebug("Wrote outbox message {MessageId} for event {EventType}", message.Id, message.EventType);
+        _logger?.LogDebug("Wrote outbox message {MessageId} at position {SequencePosition}", message.Id, message.SequencePosition);
     }
 
     /// <inheritdoc/>
     public async Task<IReadOnlyList<OutboxMessage>> GetUnprocessedAsync(int batchSize, CancellationToken cancellationToken = default)
     {
+        var pendingIndex = SqlIdentifier.Quote(SqlServerOutboxSchema.PendingIndex(_tableName));
+        // The filtered index is eligible, and a clustered scan is cheaper on a small
+        // table, so the optimizer skips it. The hint keeps the claim on that index.
         var sql = $@"
-            DECLARE @now DATETIME2 = SYSUTCDATETIME();
+            DECLARE @now datetime2 = SYSUTCDATETIME();
             ;WITH claim AS (
                 SELECT TOP (@BatchSize) *
-                FROM {_qualifiedTableName} WITH (UPDLOCK, READPAST, ROWLOCK)
-                WHERE ProcessedAt IS NULL
-                  AND DeadLetteredAt IS NULL
-                  AND (ClaimedUntil IS NULL OR ClaimedUntil <= @now)
-                ORDER BY SequencePosition
+                FROM {_qualifiedTableName} WITH (UPDLOCK, READPAST, ROWLOCK, INDEX({pendingIndex}))
+                WHERE processed_at IS NULL
+                  AND dead_lettered_at IS NULL
+                  AND (claimed_until IS NULL OR claimed_until <= @now)
+                ORDER BY global_position
             )
             UPDATE claim
-            SET ClaimedUntil = DATEADD(second, @LeaseSeconds, @now)
+            SET claimed_until = DATEADD(second, @LeaseSeconds, @now)
             OUTPUT
-                inserted.Id, inserted.EventType, inserted.Payload, inserted.Metadata, inserted.CreatedAt,
-                inserted.ProcessedAt, inserted.Attempts, inserted.LastError, inserted.LastAttemptAt,
-                inserted.StreamId, inserted.SequencePosition, inserted.DeadLetteredAt,
-                inserted.SchemaVersion, inserted.CodecId, inserted.PublishedTo;";
+                inserted.global_position, inserted.event_id, inserted.event_type, inserted.payload, inserted.metadata,
+                inserted.created_at, inserted.processed_at, inserted.attempts, inserted.last_error, inserted.last_attempt_at,
+                inserted.stream_id, inserted.dead_lettered_at, inserted.schema_version, inserted.codec_id, inserted.published_to;";
 
         using var connection = new SqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
@@ -183,151 +196,81 @@ public class SqlServerOutboxWriter : IOutboxWriter
     {
         var sql = $@"
             SELECT TOP (@BatchSize)
-                Id, EventType, Payload, Metadata, CreatedAt, ProcessedAt,
-                Attempts, LastError, LastAttemptAt, StreamId, SequencePosition, DeadLetteredAt,
-                SchemaVersion, CodecId, PublishedTo
+                global_position, event_id, event_type, payload, metadata, created_at, processed_at,
+                attempts, last_error, last_attempt_at, stream_id, dead_lettered_at,
+                schema_version, codec_id, published_to
             FROM {_qualifiedTableName}
-            WHERE DeadLetteredAt IS NOT NULL
-            ORDER BY SequencePosition ASC";
+            WHERE dead_lettered_at IS NOT NULL
+            ORDER BY global_position ASC";
 
         return await QueryMessagesAsync(sql, batchSize, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task<IReadOnlyList<OutboxMessage>> QueryMessagesAsync(
-        string sql, int batchSize, CancellationToken cancellationToken)
-    {
-        using var connection = new SqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-
-        using var command = new SqlCommand(sql, connection);
-        command.Parameters.Add("@BatchSize", SqlDbType.Int).Value = batchSize;
-
-        var messages = new List<OutboxMessage>();
-
-        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            messages.Add(ReadMessage(reader));
-        }
-
-        return messages;
-    }
-
-    private static OutboxMessage ReadMessage(SqlDataReader reader)
-        => new()
-        {
-            Id = reader.GetGuid(reader.GetOrdinal("Id")),
-            EventType = reader.GetString(reader.GetOrdinal("EventType")),
-            SchemaVersion = reader.GetInt32(reader.GetOrdinal("SchemaVersion")),
-            CodecId = reader.GetByte(reader.GetOrdinal("CodecId")),
-            Payload = (byte[])reader.GetValue(reader.GetOrdinal("Payload")),
-            Metadata = reader.GetString(reader.GetOrdinal("Metadata")),
-            CreatedAt = reader.GetDateTime(reader.GetOrdinal("CreatedAt")),
-            ProcessedAt = reader.IsDBNull(reader.GetOrdinal("ProcessedAt"))
-                ? null
-                : reader.GetDateTime(reader.GetOrdinal("ProcessedAt")),
-            Attempts = reader.GetInt32(reader.GetOrdinal("Attempts")),
-            LastError = reader.IsDBNull(reader.GetOrdinal("LastError"))
-                ? null
-                : reader.GetString(reader.GetOrdinal("LastError")),
-            LastAttemptAt = reader.IsDBNull(reader.GetOrdinal("LastAttemptAt"))
-                ? null
-                : reader.GetDateTime(reader.GetOrdinal("LastAttemptAt")),
-            StreamId = reader.GetString(reader.GetOrdinal("StreamId")),
-            SequencePosition = reader.GetInt64(reader.GetOrdinal("SequencePosition")),
-            DeadLetteredAt = reader.IsDBNull(reader.GetOrdinal("DeadLetteredAt"))
-                ? null
-                : reader.GetDateTime(reader.GetOrdinal("DeadLetteredAt")),
-            PublishedTo = reader.GetInt64(reader.GetOrdinal("PublishedTo"))
-        };
-
     /// <inheritdoc/>
-    public async Task MarkAsProcessedAsync(Guid messageId, CancellationToken cancellationToken = default)
+    public async Task MarkAsProcessedAsync(long sequencePosition, CancellationToken cancellationToken = default)
     {
-        var sql = $@"
+        var sql = OutboxRetention.DeletesOnMark(_sentRetention)
+            ? $@"
+            DELETE FROM {_qualifiedTableName}
+            WHERE global_position = @Position
+              AND dead_lettered_at IS NULL"
+            : $@"
             UPDATE {_qualifiedTableName}
-            SET ProcessedAt = @ProcessedAt,
-                ClaimedUntil = NULL
-            WHERE Id = @Id";
+            SET processed_at = SYSUTCDATETIME(),
+                claimed_until = NULL
+            WHERE global_position = @Position";
 
-        using var connection = new SqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-
-        using var command = new SqlCommand(sql, connection);
-        command.Parameters.Add("@ProcessedAt", SqlDbType.DateTime2).Value = DateTime.UtcNow;
-        command.Parameters.Add("@Id", SqlDbType.UniqueIdentifier).Value = messageId;
-
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-
-        _logger?.LogDebug("Marked outbox message {MessageId} as processed", messageId);
+        await ExecutePositionAsync(sql, sequencePosition, cancellationToken).ConfigureAwait(false);
+        _logger?.LogDebug("Marked outbox position {SequencePosition} as processed", sequencePosition);
     }
 
     /// <inheritdoc/>
     public async Task RecordFailureAsync(
-        Guid messageId, string error, long publishedTo = 0, CancellationToken cancellationToken = default)
+        long sequencePosition, string error, long publishedTo = 0, CancellationToken cancellationToken = default)
     {
         var sql = $@"
             UPDATE {_qualifiedTableName}
-            SET Attempts = Attempts + 1,
-                PublishedTo = PublishedTo | @PublishedTo,
-                LastError = @LastError,
-                LastAttemptAt = @LastAttemptAt,
-                ClaimedUntil = NULL
-            WHERE Id = @Id";
+            SET attempts = attempts + 1,
+                published_to = published_to | @PublishedTo,
+                last_error = @LastError,
+                last_attempt_at = SYSUTCDATETIME(),
+                claimed_until = NULL
+            WHERE global_position = @Position";
 
         using var connection = new SqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-
         using var command = new SqlCommand(sql, connection);
         command.Parameters.Add("@LastError", SqlDbType.NVarChar, -1).Value = error;
         command.Parameters.Add("@PublishedTo", SqlDbType.BigInt).Value = publishedTo;
-        command.Parameters.Add("@LastAttemptAt", SqlDbType.DateTime2).Value = DateTime.UtcNow;
-        command.Parameters.Add("@Id", SqlDbType.UniqueIdentifier).Value = messageId;
-
+        command.Parameters.Add("@Position", SqlDbType.BigInt).Value = sequencePosition;
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-
-        _logger?.LogWarning("Recorded failure for outbox message {MessageId}: {Error}", messageId, error);
+        _logger?.LogWarning("Recorded failure for outbox position {SequencePosition}: {Error}", sequencePosition, error);
     }
 
     /// <inheritdoc/>
-    public async Task MarkAsDeadLetteredAsync(Guid messageId, CancellationToken cancellationToken = default)
+    public async Task MarkAsDeadLetteredAsync(long sequencePosition, CancellationToken cancellationToken = default)
     {
         var sql = $@"
             UPDATE {_qualifiedTableName}
-            SET DeadLetteredAt = @DeadLetteredAt
-            WHERE Id = @Id AND DeadLetteredAt IS NULL";
+            SET dead_lettered_at = SYSUTCDATETIME()
+            WHERE global_position = @Position AND dead_lettered_at IS NULL";
 
-        using var connection = new SqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-
-        using var command = new SqlCommand(sql, connection);
-        command.Parameters.Add("@DeadLetteredAt", SqlDbType.DateTime2).Value = DateTime.UtcNow;
-        command.Parameters.Add("@Id", SqlDbType.UniqueIdentifier).Value = messageId;
-
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-
-        _logger?.LogWarning("Dead-lettered outbox message {MessageId}", messageId);
+        await ExecutePositionAsync(sql, sequencePosition, cancellationToken).ConfigureAwait(false);
+        _logger?.LogWarning("Dead-lettered outbox position {SequencePosition}", sequencePosition);
     }
 
     /// <inheritdoc/>
-    public async Task<bool> ResetDeadLetteredAsync(Guid messageId, CancellationToken cancellationToken = default)
+    public async Task<bool> ResetDeadLetteredAsync(long sequencePosition, CancellationToken cancellationToken = default)
     {
         var sql = $@"
             UPDATE {_qualifiedTableName}
-            SET DeadLetteredAt = NULL,
-                Attempts = 0
-            WHERE Id = @Id AND DeadLetteredAt IS NOT NULL AND ProcessedAt IS NULL";
+            SET dead_lettered_at = NULL,
+                attempts = 0
+            WHERE global_position = @Position AND dead_lettered_at IS NOT NULL AND processed_at IS NULL";
 
-        using var connection = new SqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-
-        using var command = new SqlCommand(sql, connection);
-        command.Parameters.Add("@Id", SqlDbType.UniqueIdentifier).Value = messageId;
-
-        var updated = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        var updated = await ExecutePositionAsync(sql, sequencePosition, cancellationToken).ConfigureAwait(false);
         if (updated > 0)
-            _logger?.LogInformation("Reset dead-lettered outbox message {MessageId}", messageId);
-
+            _logger?.LogInformation("Reset dead-lettered outbox position {SequencePosition}", sequencePosition);
         return updated > 0;
     }
 
@@ -336,28 +279,81 @@ public class SqlServerOutboxWriter : IOutboxWriter
     {
         var sql = $@"
             UPDATE {_qualifiedTableName}
-            SET DeadLetteredAt = NULL,
-                Attempts = 0
-            WHERE DeadLetteredAt IS NOT NULL AND ProcessedAt IS NULL";
+            SET dead_lettered_at = NULL,
+                attempts = 0
+            WHERE dead_lettered_at IS NOT NULL AND processed_at IS NULL";
 
         using var connection = new SqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-
         using var command = new SqlCommand(sql, connection);
         var updated = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-
         _logger?.LogInformation("Reset {Count} dead-lettered outbox messages", updated);
         return updated;
     }
 
+    /// <inheritdoc/>
+    public async Task<int> DeleteSentAsync(int batchSize, CancellationToken cancellationToken = default)
+    {
+        if (batchSize < 1)
+            throw new ArgumentOutOfRangeException(nameof(batchSize), batchSize, "Batch size must be at least 1.");
+        if (OutboxRetention.KeepsForever(_sentRetention))
+            return 0;
+
+        var (days, milliseconds) = OutboxRetention.Split(_sentRetention);
+        var sql = $@"
+            DELETE TOP (@BatchSize) FROM {_qualifiedTableName} WITH (ROWLOCK, READPAST)
+            WHERE processed_at IS NOT NULL
+              AND processed_at < DATEADD(millisecond, -@RetentionMs, DATEADD(day, -@RetentionDays, SYSUTCDATETIME()))";
+
+        using var connection = new SqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        using var command = new SqlCommand(sql, connection);
+        command.Parameters.Add("@BatchSize", SqlDbType.Int).Value = batchSize;
+        command.Parameters.Add("@RetentionDays", SqlDbType.Int).Value = days;
+        command.Parameters.Add("@RetentionMs", SqlDbType.Int).Value = milliseconds;
+        return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
     /// <summary>
-    /// Reads the outbox format stamp and the outbox table.
+    /// Moves one sent row's processed time back by <paramref name="age"/>, using the database clock.
+    /// </summary>
+    internal async Task AgeSentRowAsync(long sequencePosition, TimeSpan age, CancellationToken cancellationToken = default)
+    {
+        var (days, milliseconds) = OutboxRetention.Split(age);
+        var sql = $@"
+            UPDATE {_qualifiedTableName}
+            SET processed_at = DATEADD(millisecond, -@AgeMs, DATEADD(day, -@AgeDays, SYSUTCDATETIME()))
+            WHERE global_position = @Position AND processed_at IS NOT NULL";
+        using var connection = new SqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        using var command = new SqlCommand(sql, connection);
+        command.Parameters.Add("@Position", SqlDbType.BigInt).Value = sequencePosition;
+        command.Parameters.Add("@AgeDays", SqlDbType.Int).Value = days;
+        command.Parameters.Add("@AgeMs", SqlDbType.Int).Value = milliseconds;
+        var updated = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        if (updated != 1)
+            throw new InvalidOperationException($"Outbox position {sequencePosition.ToString(CultureInfo.InvariantCulture)} is not a sent row.");
+    }
+
+    /// <summary>Counts the rows in this outbox table.</summary>
+    internal async Task<int> CountRowsAsync(CancellationToken cancellationToken = default)
+    {
+        using var connection = new SqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        using var command = new SqlCommand($"SELECT COUNT(*) FROM {_qualifiedTableName}", connection);
+        return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false), CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    /// Reads the outbox format stamp, the outbox table, and both indexes.
     /// </summary>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>Whether the outbox schema matches, which stamp was found, and any missing objects.</returns>
     /// <remarks>
-    /// This method does not create or change objects. Call it at startup.
-    /// <see cref="SchemaCheckResult.ThrowIfMismatch"/> throws when the result does not match.
+    /// This method does not create or change objects. It uses the connection passed to the constructor,
+    /// not the setup connection.
+    /// Call it at startup. <see cref="SchemaCheckResult.ThrowIfMismatch"/> throws when the result does not match.
+    /// A stamp that is not 7 is reported as the found format, and the missing list says to recreate the outbox table.
     /// </remarks>
     public async Task<SchemaCheckResult> VerifySchemaAsync(CancellationToken cancellationToken = default)
     {
@@ -365,22 +361,17 @@ public class SqlServerOutboxWriter : IOutboxWriter
         await using var disposal = connection.ConfigureAwait(false);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
         await SqlSchemaProbe.RequireViewDefinitionAsync(connection, _schemaName, cancellationToken).ConfigureAwait(false);
-
-        var missing = new List<string>();
-        string? found = null;
-        if (await SqlSchemaProbe.ExistsAsync(connection, _schemaName, _tableName, "U", cancellationToken).ConfigureAwait(false))
-            found = await SqlSchemaProbe.ReadStampAsync(connection, _schemaName, _tableName, SchemaFormatPropertyName, cancellationToken).ConfigureAwait(false);
-        else
-            missing.Add(_tableName);
-
-        return SqlSchemaProbe.Finish(CurrentSchemaFormat, found, missing);
+        var check = await SqlServerOutboxSchema.CheckAsync(connection, _schemaName, _tableName, cancellationToken).ConfigureAwait(false);
+        return SchemaCheckResult.FromRead(CurrentSchemaFormat, check.FoundFormat, check.Problems);
     }
 
     /// <summary>
-    /// Initializes the outbox table schema.
+    /// Initializes the outbox table. A format 7 table is left in place.
+    /// Any other stamp is refused and nothing is changed.
     /// </summary>
     /// <remarks>
     /// Run this from a deploy step. Normal app startup should not call it.
+    /// When a setup connection was passed to the constructor, this method uses that connection.
     /// </remarks>
     public async Task InitializeSchemaAsync(CancellationToken cancellationToken = default)
     {
@@ -390,114 +381,87 @@ public class SqlServerOutboxWriter : IOutboxWriter
                 EXEC('CREATE SCHEMA {SqlIdentifier.Literal(SqlIdentifier.Quote(_schemaName))} AUTHORIZATION dbo');
             END";
 
-        using var connection = new SqlConnection(_connectionString);
+        using var connection = new SqlConnection(MigrationConnectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-
         using (var schemaCmd = new SqlCommand(schemaSql, connection))
             await schemaCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
 
-        using (var existsCmd = new SqlCommand(
-            $"SELECT CASE WHEN OBJECT_ID(N'{SqlIdentifier.Literal(_qualifiedTableName)}', 'U') IS NULL THEN 0 ELSE 1 END",
-            connection))
+        using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            var exists = Convert.ToInt32(await existsCmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false)) == 1;
-            if (exists)
-            {
-                var found = await ReadSchemaFormatAsync(connection, cancellationToken).ConfigureAwait(false);
-                if (string.Equals(found, UpgradableSchemaFormat, StringComparison.Ordinal)
-                    || string.Equals(found, UpgradableSchemaFormat2, StringComparison.Ordinal))
-                {
-                    await UpgradeInPlaceAsync(connection, cancellationToken).ConfigureAwait(false);
-                    return;
-                }
-
-                if (!string.Equals(found, CurrentSchemaFormat, StringComparison.Ordinal))
-                    throw new IncompatibleOutboxSchemaException(_qualifiedTableName, found, CurrentSchemaFormat);
-                return;
-            }
+            await SqlServerOutboxSchema.EnsureAsync(
+                connection, transaction, _schemaName, _tableName, cancellationToken).ConfigureAwait(false);
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
+        catch
+        {
+            if (transaction.Connection is not null)
+            {
+                try
+                {
+                    await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                }
+            }
 
-        var sql = $@"
-            CREATE TABLE {_qualifiedTableName} (
-                Id UNIQUEIDENTIFIER PRIMARY KEY,
-                EventType NVARCHAR(500) NOT NULL,
-                SchemaVersion INT NOT NULL,
-                CodecId TINYINT NOT NULL,
-                Payload VARBINARY(MAX) NOT NULL,
-                Metadata NVARCHAR(MAX) NOT NULL,
-                CreatedAt DATETIME2 NOT NULL,
-                ProcessedAt DATETIME2 NULL,
-                Attempts INT NOT NULL,
-                LastError NVARCHAR(MAX) NULL,
-                LastAttemptAt DATETIME2 NULL,
-                StreamId NVARCHAR(500) NOT NULL,
-                SequencePosition BIGINT NOT NULL,
-                DeadLetteredAt DATETIME2 NULL,
-                ClaimedUntil DATETIME2 NULL,
-                PublishedTo BIGINT NOT NULL CONSTRAINT {SqlIdentifier.Quote("DF_" + _tableName + "_PublishedTo")} DEFAULT 0
-            );
-
-            CREATE INDEX {SqlIdentifier.Quote("IX_" + _tableName + "_ProcessedAt_SequencePosition")}
-            ON {_qualifiedTableName}(ProcessedAt, SequencePosition)
-            WHERE ProcessedAt IS NULL;
-
-            CREATE INDEX {SqlIdentifier.Quote("IX_" + _tableName + "_CreatedAt")}
-            ON {_qualifiedTableName}(CreatedAt);
-
-            EXEC sys.sp_addextendedproperty
-                @name = N'{SchemaFormatPropertyName}',
-                @value = N'{CurrentSchemaFormat}',
-                @level0type = N'SCHEMA', @level0name = N'{SqlIdentifier.Literal(_schemaName)}',
-                @level1type = N'TABLE',  @level1name = N'{SqlIdentifier.Literal(_tableName)}';";
-
-        using var command = new SqlCommand(sql, connection);
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            throw;
+        }
 
         _logger?.LogInformation("Outbox schema initialized");
     }
 
-    /// <summary>Adds the columns a format 1 or 2 table is missing and stamps format 3.</summary>
-    private async Task UpgradeInPlaceAsync(SqlConnection connection, CancellationToken cancellationToken)
+    private async Task<IReadOnlyList<OutboxMessage>> QueryMessagesAsync(
+        string sql, int batchSize, CancellationToken cancellationToken)
     {
-        var sql = $@"
-            IF NOT EXISTS (
-                SELECT 1 FROM sys.columns
-                WHERE object_id = OBJECT_ID(N'{SqlIdentifier.Literal(_qualifiedTableName)}') AND name = N'ClaimedUntil')
-                ALTER TABLE {_qualifiedTableName} ADD ClaimedUntil DATETIME2 NULL;
-            IF NOT EXISTS (
-                SELECT 1 FROM sys.columns
-                WHERE object_id = OBJECT_ID(N'{SqlIdentifier.Literal(_qualifiedTableName)}') AND name = N'PublishedTo')
-                ALTER TABLE {_qualifiedTableName} ADD PublishedTo BIGINT NOT NULL
-                    CONSTRAINT {SqlIdentifier.Quote("DF_" + _tableName + "_PublishedTo")} DEFAULT 0;
-            IF EXISTS (
-                SELECT 1 FROM sys.extended_properties
-                WHERE major_id = OBJECT_ID(N'{SqlIdentifier.Literal(_qualifiedTableName)}')
-                  AND name = N'{SchemaFormatPropertyName}' AND minor_id = 0)
-                EXEC sys.sp_updateextendedproperty
-                    @name = N'{SchemaFormatPropertyName}',
-                    @value = N'{CurrentSchemaFormat}',
-                    @level0type = N'SCHEMA', @level0name = N'{SqlIdentifier.Literal(_schemaName)}',
-                    @level1type = N'TABLE', @level1name = N'{SqlIdentifier.Literal(_tableName)}';
-            ";
+        using var connection = new SqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
         using var command = new SqlCommand(sql, connection);
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        command.Parameters.Add("@BatchSize", SqlDbType.Int).Value = batchSize;
+        var messages = new List<OutboxMessage>();
+        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            messages.Add(ReadMessage(reader));
+        return messages;
     }
 
-    private async Task<string?> ReadSchemaFormatAsync(SqlConnection connection, CancellationToken cancellationToken)
+    private async Task<int> ExecutePositionAsync(string sql, long sequencePosition, CancellationToken cancellationToken)
     {
-        const string sql = """
-            SELECT CAST(value AS nvarchar(128))
-            FROM sys.extended_properties
-            WHERE major_id = OBJECT_ID(@Table)
-              AND name = @Name
-              AND minor_id = 0
-            """;
+        using var connection = new SqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
         using var command = new SqlCommand(sql, connection);
-        command.Parameters.AddWithValue("@Table", _qualifiedTableName);
-        command.Parameters.AddWithValue("@Name", SchemaFormatPropertyName);
-        var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return result is null or DBNull ? null : Convert.ToString(result);
+        command.Parameters.Add("@Position", SqlDbType.BigInt).Value = sequencePosition;
+        return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
+
+    private static OutboxMessage ReadMessage(SqlDataReader reader)
+        => new()
+        {
+            Id = reader.GetGuid(reader.GetOrdinal("event_id")),
+            EventType = reader.GetString(reader.GetOrdinal("event_type")),
+            SchemaVersion = reader.GetInt32(reader.GetOrdinal("schema_version")),
+            CodecId = reader.GetByte(reader.GetOrdinal("codec_id")),
+            Payload = (byte[])reader.GetValue(reader.GetOrdinal("payload")),
+            Metadata = reader.GetString(reader.GetOrdinal("metadata")),
+            CreatedAt = reader.GetDateTime(reader.GetOrdinal("created_at")),
+            ProcessedAt = reader.IsDBNull(reader.GetOrdinal("processed_at"))
+                ? null
+                : reader.GetDateTime(reader.GetOrdinal("processed_at")),
+            Attempts = reader.GetInt32(reader.GetOrdinal("attempts")),
+            LastError = reader.IsDBNull(reader.GetOrdinal("last_error"))
+                ? null
+                : reader.GetString(reader.GetOrdinal("last_error")),
+            LastAttemptAt = reader.IsDBNull(reader.GetOrdinal("last_attempt_at"))
+                ? null
+                : reader.GetDateTime(reader.GetOrdinal("last_attempt_at")),
+            StreamId = reader.GetString(reader.GetOrdinal("stream_id")),
+            SequencePosition = reader.GetInt64(reader.GetOrdinal("global_position")),
+            DeadLetteredAt = reader.IsDBNull(reader.GetOrdinal("dead_lettered_at"))
+                ? null
+                : reader.GetDateTime(reader.GetOrdinal("dead_lettered_at")),
+            PublishedTo = reader.GetInt64(reader.GetOrdinal("published_to"))
+        };
 
     internal static SqlParameter PayloadParameter(string name, ReadOnlyMemory<byte> payload)
     {

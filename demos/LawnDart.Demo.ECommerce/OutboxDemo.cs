@@ -65,12 +65,12 @@ public class OutboxDemo
         Console.WriteLine($"Order {orderId} on stream {order.StreamId}");
         Console.WriteLine($"Outbox row {message.Id} token {message.EventType} stream {message.StreamId}");
 
-        await _outboxWriter.MarkAsDeadLetteredAsync(message.Id);
+        await _outboxWriter.MarkAsDeadLetteredAsync(message.SequencePosition);
         var whileDead = await _outboxWriter.GetUnprocessedAsync(100);
         if (whileDead.Any(m => m.Id == message.Id))
             throw new InvalidOperationException("Dead-lettered row was still in the publish queue.");
 
-        var reset = await _outboxWriter.ResetDeadLetteredAsync(message.Id);
+        var reset = await _outboxWriter.ResetDeadLetteredAsync(message.SequencePosition);
         if (!reset)
             throw new InvalidOperationException("ResetDeadLetteredAsync did not return the row to the queue.");
 
