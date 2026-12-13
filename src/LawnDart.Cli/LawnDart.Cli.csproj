@@ -1,0 +1,55 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <PackageId>LawnDart.Cli</PackageId>
+    <Description>Installs the LawnDart build kit into an application repository.</Description>
+    <IsPackable>true</IsPackable>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>lawndart</ToolCommandName>
+    <RootNamespace>LawnDart.Cli</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="LawnDart.Cli.Tests" />
+  </ItemGroup>
+
+  <!--
+    Embed the kit from the repository files. LogicalName is the manifest name.
+    One source of truth: the tool does not keep a second copy of the markdown.
+  -->
+  <Target Name="EmbedBuildKit" BeforeTargets="AssignTargetPaths">
+    <ItemGroup>
+      <_KitSkill Include="$(MSBuildThisFileDirectory)..\..\skills\**\SKILL.md" />
+      <EmbeddedResource Include="@(_KitSkill)">
+        <LogicalName>kit/skills/%(RecursiveDir)SKILL.md</LogicalName>
+      </EmbeddedResource>
+      <EmbeddedResource Include="$(MSBuildThisFileDirectory)..\..\skills\BUILD_KIT.md">
+        <LogicalName>kit/skills/BUILD_KIT.md</LogicalName>
+      </EmbeddedResource>
+      <EmbeddedResource Include="$(MSBuildThisFileDirectory)..\..\build-kit\SLICE_SPEC.md">
+        <LogicalName>kit/build-kit/SLICE_SPEC.md</LogicalName>
+      </EmbeddedResource>
+      <EmbeddedResource Include="$(MSBuildThisFileDirectory)..\..\build-kit\slice.schema.json">
+        <LogicalName>kit/build-kit/slice.schema.json</LogicalName>
+      </EmbeddedResource>
+      <EmbeddedResource Include="$(MSBuildThisFileDirectory)..\..\build-kit\library-slice.json">
+        <LogicalName>kit/build-kit/library-slice.json</LogicalName>
+      </EmbeddedResource>
+      <EmbeddedResource Include="$(MSBuildThisFileDirectory)..\..\build-kit\library-dcb-slice.json">
+        <LogicalName>kit/build-kit/library-dcb-slice.json</LogicalName>
+      </EmbeddedResource>
+      <EmbeddedResource Include="$(MSBuildThisFileDirectory)..\..\build-kit\GETTING_STARTED.md">
+        <LogicalName>kit/build-kit/GETTING_STARTED.md</LogicalName>
+      </EmbeddedResource>
+      <EmbeddedResource Include="$(MSBuildThisFileDirectory)..\..\build-kit\AGENT_CONTRACT.md">
+        <LogicalName>kit/build-kit/AGENT_CONTRACT.md</LogicalName>
+      </EmbeddedResource>
+      <EmbeddedResource Include="$(MSBuildThisFileDirectory)..\..\build-kit\CONSUMER_AGENTS.md">
+        <LogicalName>kit/build-kit/CONSUMER_AGENTS.md</LogicalName>
+      </EmbeddedResource>
+    </ItemGroup>
+  </Target>
+
+</Project>
