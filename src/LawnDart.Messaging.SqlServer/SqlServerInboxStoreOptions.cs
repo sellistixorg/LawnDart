@@ -37,7 +37,7 @@ public class SqlServerInboxStoreOptions
                 : contextName;
 
     /// <summary>
-    /// Inbox table name. Defaults to <c>Inbox</c>.
+    /// Inbox table name. Defaults to <c>inbox</c>.
     /// </summary>
-    public string TableName { get; set; } = "Inbox";
+    public string TableName { get; set; } = "inbox";
 }

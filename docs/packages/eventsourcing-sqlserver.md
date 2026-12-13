@@ -402,12 +402,14 @@ is SQL Server. A second call on a table that is already current returns.
 Outbox format is 7. The stamp is a `schema_info` row, component `outbox`.
 An older stamp, including the extended property from an earlier release, is
 refused. Recreate the outbox table. `published_to` records which outbox
-publishers already published a row. Inbox format
-1 becomes 2 by making `ProcessedAt` nullable and adding nullable
-`ClaimedAt`. The SQL Server inbox schema now defaults the same way as the event store: `lawndart` for
-the default context, the context name otherwise.
-
-A missing inbox stamp, or any inbox stamp other than 1 or 2, throws.
+publishers already published a row. Inbox format is 7. The stamp is a
+`schema_info` row, component `inbox`. The clustered primary key is `id`.
+`message_id` has a unique nonclustered index. Columns are `id`, `message_id`,
+`processed_at`, and `claimed_at`. An earlier stamp, including
+`LawnDart_InboxSchemaFormat`, throws `IncompatibleInboxSchemaException`.
+Recreate the inbox table. The inbox schema defaults the same way as the event
+store: `lawndart` for the default context, the context name otherwise. The
+table name defaults to `inbox`.
 
 ## Related
 

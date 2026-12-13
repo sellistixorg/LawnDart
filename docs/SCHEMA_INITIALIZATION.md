@@ -112,6 +112,11 @@ procedure to `PUBLIC`.
 | `SqlServerInboxStore.InitializeSchemaAsync`, `InitializeSqlInboxStoreAsync` | `LawnDart.Messaging.SqlServer` |
 
 On Postgres, `MigrationConnectionString` creates the table when it is set.
+On SQL Server the stamp is a `schema_info` row, component `inbox`, format 7.
+The table name defaults to `inbox`. `schema_info` is created only when it is
+missing, so the inbox and the event store can be initialized in either order
+in the same schema. An earlier stamp throws `IncompatibleInboxSchemaException`.
+Recreate the inbox table.
 
 ### Views, checkpoints, and the projection lock
 
@@ -242,12 +247,12 @@ need `USAGE` on the schema.
 | `SqlServerOutboxWriter.VerifySchemaAsync` | Outbox stamp 7 in `schema_info`, the outbox table, `ix_outbox_pending`, and `ix_outbox_sent`. `SqlServerEventStore.VerifySchemaAsync` checks the same outbox objects. |
 | `SqlServerSnapshotStore.VerifySchemaAsync` | `event_snapshots` and `dcb_snapshots` |
 | `SqlViewStore.VerifySchemaAsync`, `SqlCheckpointStore.VerifySchemaAsync`, `VerifySqlProjectionStoresAsync` | `ProjectionViews` and `ProjectionCheckpoints` |
-| `SqlServerInboxStore.VerifySchemaAsync`, `VerifySqlInboxStoreAsync` | Inbox stamp `LawnDart_InboxSchemaFormat` and the inbox table |
+| `SqlServerInboxStore.VerifySchemaAsync`, `VerifySqlInboxStoreAsync` | Inbox stamp 7 in `schema_info` (component `inbox`), the inbox table, and `ix_inbox_processed_at`. A stamp other than 7 asks you to recreate the inbox table. |
 
 A login that only reads needs a database user. Grant `VIEW DEFINITION` on
 the schema to that user. That grant shows the objects. The SQL Server event
-store also keeps its format stamp in a row of `schema_info`, so that user needs
-`SELECT` on that one table. Without the schema grant, the check throws and
+store, the outbox, and the inbox keep their format stamps in `schema_info`, so that user needs
+`SELECT` on that table. Without the schema grant, the check throws and
 says the login lacks permission to read the schema definition. When the
 schema is not there, the message says the schema does not exist, or the
 login cannot read its definition.

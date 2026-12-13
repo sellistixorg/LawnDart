@@ -264,7 +264,7 @@ public sealed class SqlServerContractBackend : IFullContractBackend
             {
                 ConnectionString = _connectionString,
                 SchemaName = schema,
-                TableName = "Inbox"
+                TableName = "inbox"
             }),
             Options.Create(messaging));
 
@@ -297,7 +297,7 @@ public sealed class SqlServerContractBackend : IFullContractBackend
     {
         await using var connection = new SqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var command = new SqlCommand($"SELECT TOP (1) MessageId FROM {qualifiedTable}", connection);
+        await using var command = new SqlCommand($"SELECT TOP (1) [message_id] FROM {qualifiedTable}", connection);
         var value = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
         return value is null or DBNull ? null : (string)value;
     }

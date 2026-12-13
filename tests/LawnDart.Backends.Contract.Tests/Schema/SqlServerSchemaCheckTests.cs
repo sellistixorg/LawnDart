@@ -29,14 +29,14 @@ public sealed class SqlServerSchemaCheckTests(SqlServerSchemaCheckFixture fixtur
         AssertMatch(await bundle.Snapshots.VerifySchemaAsync(), null);
         AssertMatch(await bundle.Views.VerifySchemaAsync(), null);
         AssertMatch(await bundle.Checkpoints.VerifySchemaAsync(), null);
-        AssertMatch(await bundle.Inbox.VerifySchemaAsync(), "2");
+        AssertMatch(await bundle.Inbox.VerifySchemaAsync(), "7");
 
         var services = new ServiceCollection();
         services.AddSqlProjectionStores("default", fixture.AdminConnectionString, bundle.Schema);
         services.AddSqlInboxStore(fixture.AdminConnectionString, options => options.SchemaName = bundle.Schema);
         await using var provider = services.BuildServiceProvider();
         AssertMatch(await provider.VerifySqlProjectionStoresAsync("default"), null);
-        AssertMatch(await provider.VerifySqlInboxStoreAsync(), "2");
+        AssertMatch(await provider.VerifySqlInboxStoreAsync(), "7");
     }
 
     [Fact]
@@ -149,10 +149,7 @@ public sealed class SqlServerSchemaCheckTests(SqlServerSchemaCheckFixture fixtur
         await fixture.ExecuteAsync($"""
             UPDATE {Qualify(bundle.Schema, "schema_info")} SET [format] = 6 WHERE [component] = N'events';
             UPDATE {Qualify(bundle.Schema, "schema_info")} SET [format] = 1 WHERE [component] = N'outbox';
-            EXEC sys.sp_updateextendedproperty
-                @name = N'LawnDart_InboxSchemaFormat', @value = N'1',
-                @level0type = N'SCHEMA', @level0name = N'{bundle.Schema}',
-                @level1type = N'TABLE', @level1name = N'Inbox';
+            UPDATE {Qualify(bundle.Schema, "schema_info")} SET [format] = 1 WHERE [component] = N'inbox';
             """);
 
         var events = await bundle.Store.VerifySchemaAsync();
@@ -167,8 +164,9 @@ public sealed class SqlServerSchemaCheckTests(SqlServerSchemaCheckFixture fixtur
         Assert.Equal("1", outbox.FoundFormat);
         Assert.Contains(outbox.Missing, item => item.Contains("recreate the outbox table", StringComparison.Ordinal));
         Assert.False(inbox.Matches);
-        Assert.Equal("2", inbox.ExpectedFormat);
+        Assert.Equal("7", inbox.ExpectedFormat);
         Assert.Equal("1", inbox.FoundFormat);
+        Assert.Contains(inbox.Missing, item => item.Contains("recreate the inbox table", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -201,7 +199,7 @@ public sealed class SqlServerSchemaCheckTests(SqlServerSchemaCheckFixture fixtur
         AssertMatch(await read.Snapshots.VerifySchemaAsync(), null);
         AssertMatch(await read.Views.VerifySchemaAsync(), null);
         AssertMatch(await read.Checkpoints.VerifySchemaAsync(), null);
-        AssertMatch(await read.Inbox.VerifySchemaAsync(), "2");
+        AssertMatch(await read.Inbox.VerifySchemaAsync(), "7");
 
         var after = await fixture.CatalogAsync(bundle.Schema);
         Assert.Equal(before, after);

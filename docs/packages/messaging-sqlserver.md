@@ -35,18 +35,21 @@ table. It does not create or change them.
 
 ## Table
 
-`MessageId` is `NVARCHAR(256)`, the primary key. `ProcessedAt` is
-`DATETIMEOFFSET(7)`. A nonclustered index covers purge by time.
+The table name defaults to `inbox`. `id` is `BIGINT IDENTITY` and the clustered
+primary key. `message_id` is `NVARCHAR(256)` with a unique nonclustered index.
+`processed_at` and `claimed_at` are `DATETIMEOFFSET(7)`. A nonclustered index
+on `processed_at` covers purge by time.
 
-`IsProcessedAsync` returns true only when `ProcessedAt` is inside
+`IsProcessedAsync` returns true only when `processed_at` is inside
 `MessagingOptions.InboxDeduplicationWindow` (default 24 hours).
 `TryClaimAsync` holds the key for `InboxClaimLease` (default 30 seconds).
 `TimeSpan.Zero` lets the next caller claim it at once. A failed handler
 releases the claim. A custom `IInboxStore` implements both
 `TryClaimAsync` and `ReleaseClaimAsync`. See
 [Custom inbox](messaging.md#custom-inbox). `MarkProcessedAsync` is
-idempotent. `PurgeExpiredAsync`
-deletes rows older than the deduplication window and returns the count.
+idempotent. `PurgeExpiredAsync` deletes rows older than the deduplication
+window in batches of 1000 and returns the count. A row another session has
+locked stays until a later call. A claimed row (`processed_at` is null) stays.
 
 Hosted reactors store `reactor:{hash}:{message id}`. Hosted processors
 store `processor:{hash}:{message id}`. `hash` is 32 hexadecimal characters
@@ -55,15 +58,17 @@ stays inside the column. Two consumers of one message each keep their own
 row. The key must be 256 characters or fewer. A message id that would push
 the key over that limit is stored as a hash of the same length.
 
-Format 1 is upgraded in place by `InitializeSqlInboxStoreAsync`. It makes
-`ProcessedAt` nullable and adds nullable `ClaimedAt`, then stamps format
-2. A missing stamp, or any stamp other than 1 or 2, throws
-`IncompatibleInboxSchemaException` and names drop and recreate. Back up
-first. The events and outbox stamps are on
+The format stamp is a `schema_info` row, component `inbox`, format 7.
+`InitializeSqlInboxStoreAsync` creates that row with the table. An earlier
+stamp, including the extended property `LawnDart_InboxSchemaFormat`, throws
+`IncompatibleInboxSchemaException`. Recreate the inbox table. The events and
+outbox stamps are on
 [Upgrading](eventsourcing-sqlserver.md#upgrading-from-an-earlier-release).
 
-Defaults are table `Inbox` and, for the schema, `lawndart` for the default context and the context name otherwise, the same rule as the event store. Set `ContextName` or `SchemaName` on the options to choose. Pass a configure delegate to
-`AddSqlInboxStore` to change them.
+The schema defaults to `lawndart` for the default context and the context
+name otherwise, the same rule as the event store. Set `ContextName` or
+`SchemaName` on the options to choose. Pass a configure delegate to
+`AddSqlInboxStore` to change the schema or the table name.
 
 ## Related
 
