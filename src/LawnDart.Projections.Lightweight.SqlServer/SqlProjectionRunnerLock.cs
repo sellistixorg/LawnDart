@@ -99,13 +99,14 @@ public sealed class SqlProjectionRunnerLock : IProjectionRunnerLock
                     await connection.DisposeAsync().ConfigureAwait(false);
                 throw new OperationCanceledException(cancellationToken);
             }
-            catch (SqlException ex) when (!cancellationToken.IsCancellationRequested)
+            catch (Exception ex) when (IsRetryableAcquireFailure(ex) && !cancellationToken.IsCancellationRequested)
             {
                 if (!loggedSql)
                 {
                     loggedSql = true;
                     if (_logger is not null)
-                        SqlProjectionLockLog.LockRetry(_logger, projectionType, nodeId, ex.Number);
+                        SqlProjectionLockLog.LockRetry(
+                            _logger, projectionType, nodeId, ex is SqlException sql ? sql.Number : 0);
                 }
 
                 if (!handedOff)
@@ -151,6 +152,16 @@ public sealed class SqlProjectionRunnerLock : IProjectionRunnerLock
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return Convert.ToInt64(result);
     }
+
+    // OpenAsync reports a server that is still starting as SqlException, and also as
+    // InvalidOperationException, IOException, SocketException, or TimeoutException.
+    // Those are retried the same way.
+    private static bool IsRetryableAcquireFailure(Exception ex)
+        => ex is SqlException
+            or InvalidOperationException
+            or System.IO.IOException
+            or TimeoutException
+            or System.Net.Sockets.SocketException;
 
     private static async Task<int> AppLockAsync(
         SqlConnection connection,

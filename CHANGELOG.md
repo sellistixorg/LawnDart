@@ -65,6 +65,7 @@ changes to the public API.
 
 ### Fixed
 
+- The SQL Server projection runner lock tries again when opening its connection fails while SQL Server is starting. A `SqlException`, `InvalidOperationException`, `IOException`, `SocketException`, or `TimeoutException` waits 50 ms and opens a new connection.
 - Keeping pending rows on Postgres deletes the outbox stamp and renames the old pending index and primary key before initialize. The steps are on the outbox page.
 - `TimeSpan.Zero` sent retention does not delete a dead-lettered row when that row is marked processed.
 - The Postgres event store no longer scans from position zero on its first read after startup when establishing the read horizon; it starts from the highest committed position once active transactions on the initial snapshot finish, keeping the same uncommitted-event guarantees.
