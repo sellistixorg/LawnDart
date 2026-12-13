@@ -96,6 +96,7 @@ public class SqlServerInboxStoreTests
         Assert.Equal(before, await CatalogAsync(schema));
         Assert.True(await ColumnExistsAsync(store.QualifiedTableName, "Id"));
         Assert.False(await ColumnExistsAsync(store.QualifiedTableName, "id"));
+        Assert.False(await ColumnExistsAsync(store.QualifiedTableName, "message_id"));
     }
 
     [Fact]
@@ -130,6 +131,7 @@ public class SqlServerInboxStoreTests
         Assert.Equal("7", ex.FoundFormat);
         Assert.Equal("7", ex.RequiredFormat);
         Assert.Contains("found '7'", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("The table layout does not match format 7.", ex.Message, StringComparison.Ordinal);
         Assert.Contains("Recreate the inbox table", ex.Message, StringComparison.Ordinal);
         Assert.Equal(before, await CatalogAsync(schema));
         Assert.Equal(1, await CountRowsAsync(store.QualifiedTableName));
@@ -281,11 +283,16 @@ public class SqlServerInboxStoreTests
         await held.OpenAsync();
         await using var transaction = (SqlTransaction)await held.BeginTransactionAsync();
         await using (var lockRow = new SqlCommand(
-            $"SELECT [id] FROM {store.QualifiedTableName} WITH (UPDLOCK, ROWLOCK) WHERE [message_id] = N'locked'",
+            $"""
+            SELECT [processed_at], [claimed_at]
+            FROM {store.QualifiedTableName} WITH (UPDLOCK, HOLDLOCK)
+            WHERE [message_id] = N'locked'
+            """,
             held,
             transaction))
         {
-            Assert.NotNull(await lockRow.ExecuteScalarAsync());
+            await using var reader = await lockRow.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
         }
 
         using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(20));
@@ -508,16 +515,15 @@ public class SqlServerInboxStoreTests
     }
 
     private async Task<bool> ColumnExistsAsync(string qualified, string column)
-    {
-        await using var connection = new SqlConnection(_fixture.ConnectionString);
-        await connection.OpenAsync();
-        await using var command = new SqlCommand(
-            "SELECT CASE WHEN COL_LENGTH(@table, @column) IS NULL THEN 0 ELSE 1 END",
-            connection);
-        command.Parameters.AddWithValue("@table", qualified);
-        command.Parameters.AddWithValue("@column", column);
-        return Convert.ToInt32(await command.ExecuteScalarAsync()) == 1;
-    }
+        => await ScalarIntAsync(
+            """
+            SELECT COUNT(*)
+            FROM sys.columns
+            WHERE object_id = OBJECT_ID(@table)
+              AND name COLLATE Latin1_General_100_BIN2 = @column
+            """,
+            qualified,
+            column) == 1;
 
     private async Task<string> ColumnTypeAsync(string qualified, string column)
         => await ScalarStringAsync(

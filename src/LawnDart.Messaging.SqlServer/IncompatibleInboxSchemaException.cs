@@ -21,13 +21,35 @@ public sealed class IncompatibleInboxSchemaException : InvalidOperationException
 
     /// <summary>Creates the exception. The message says to recreate the inbox table.</summary>
     public IncompatibleInboxSchemaException(string tableName, string? foundFormat, string requiredFormat)
-        : base(
-            $"Inbox table '{tableName}' is not LawnDart inbox schema format {requiredFormat} " +
-            $"(found {(foundFormat is null ? "no format stamp" : $"'{foundFormat}'")}). " +
-            "Recreate the inbox table.")
+        : this(tableName, foundFormat, requiredFormat, layoutMismatch: false)
+    {
+    }
+
+    internal IncompatibleInboxSchemaException(
+        string tableName,
+        string? foundFormat,
+        string requiredFormat,
+        bool layoutMismatch)
+        : base(BuildMessage(tableName, foundFormat, requiredFormat, layoutMismatch))
     {
         TableName = tableName;
         FoundFormat = foundFormat;
         RequiredFormat = requiredFormat;
+    }
+
+    private static string BuildMessage(
+        string tableName,
+        string? foundFormat,
+        string requiredFormat,
+        bool layoutMismatch)
+    {
+        var found = foundFormat is null ? "no format stamp" : $"'{foundFormat}'";
+        var layout = layoutMismatch
+            ? " The table layout does not match format 7."
+            : string.Empty;
+        return
+            $"Inbox table '{tableName}' is not LawnDart inbox schema format {requiredFormat} " +
+            $"(found {found}).{layout} " +
+            "Recreate the inbox table.";
     }
 }

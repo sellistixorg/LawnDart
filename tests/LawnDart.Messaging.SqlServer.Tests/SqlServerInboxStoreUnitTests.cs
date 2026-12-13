@@ -59,6 +59,12 @@ public class SqlServerInboxStoreIdentifierTests
         Assert.Null(missing.FoundFormat);
         Assert.Contains("no format stamp", missing.Message, StringComparison.Ordinal);
         Assert.Contains("Recreate the inbox table", missing.Message, StringComparison.Ordinal);
+
+        var layout = new IncompatibleInboxSchemaException("[dbo].[inbox]", "7", "7", layoutMismatch: true);
+        Assert.Equal("7", layout.FoundFormat);
+        Assert.Equal(
+            "Inbox table '[dbo].[inbox]' is not LawnDart inbox schema format 7 (found '7'). The table layout does not match format 7. Recreate the inbox table.",
+            layout.Message);
         Assert.Equal("inbox format 2 (recreate the inbox table)", SqlServerInboxSchema.RecreateText("2"));
         Assert.Equal("inbox format none (recreate the inbox table)", SqlServerInboxSchema.RecreateText(null));
     }

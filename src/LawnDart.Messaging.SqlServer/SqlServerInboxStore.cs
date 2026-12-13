@@ -215,9 +215,18 @@ public sealed class SqlServerInboxStore : IInboxStore
     /// <returns>The number of rows deleted.</returns>
     public async Task<int> PurgeExpiredAsync(CancellationToken cancellationToken = default)
     {
+        // claimed_at is not in the processed_at index, so the read looks up the clustered row.
+        // READPAST then skips a row whose clustered key another session has locked.
         var sql = $"""
-            DELETE TOP (@BatchSize) FROM {_qualifiedTableName} WITH (ROWLOCK, READPAST)
-            WHERE [processed_at] < @Cutoff
+            WITH batch AS (
+                SELECT TOP (@BatchSize) [id]
+                FROM {_qualifiedTableName} WITH (ROWLOCK, UPDLOCK, READPAST)
+                WHERE [processed_at] < @Cutoff
+                  AND [claimed_at] IS NULL
+            )
+            DELETE target
+            FROM {_qualifiedTableName} AS target
+            INNER JOIN batch ON target.[id] = batch.[id];
             """;
 
         using var connection = new SqlConnection(_connectionString);

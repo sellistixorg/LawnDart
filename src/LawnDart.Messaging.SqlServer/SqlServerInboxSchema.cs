@@ -85,7 +85,7 @@ internal static class SqlServerInboxSchema
             var layout = new List<string>();
             await AddLayoutProblemsAsync(connection, transaction, qualified, layout, cancellationToken).ConfigureAwait(false);
             if (layout.Count > 0)
-                throw new IncompatibleInboxSchemaException(qualified, FormatText(), FormatText());
+                throw new IncompatibleInboxSchemaException(qualified, FormatText(), FormatText(), layoutMismatch: true);
         }
         else if (found is not null && found != CurrentFormat)
         {
