@@ -46,6 +46,7 @@ public sealed class SqlProjectionRunnerLock : IProjectionRunnerLock
     {
         var resource = SqlProjectionLockResource.For(_options.SchemaName, projectionType, nodeId);
         var warned = false;
+        var loggedSql = false;
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -98,8 +99,15 @@ public sealed class SqlProjectionRunnerLock : IProjectionRunnerLock
                     await connection.DisposeAsync().ConfigureAwait(false);
                 throw new OperationCanceledException(cancellationToken);
             }
-            catch (SqlException) when (!cancellationToken.IsCancellationRequested)
+            catch (SqlException ex) when (!cancellationToken.IsCancellationRequested)
             {
+                if (!loggedSql)
+                {
+                    loggedSql = true;
+                    if (_logger is not null)
+                        SqlProjectionLockLog.LockRetry(_logger, projectionType, nodeId, ex.Number);
+                }
+
                 if (!handedOff)
                     await connection.DisposeAsync().ConfigureAwait(false);
                 await Task.Delay(TimeSpan.FromMilliseconds(50), cancellationToken).ConfigureAwait(false);

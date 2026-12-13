@@ -67,14 +67,14 @@ public class SqlViewStore : IViewStore
                 var sql = $@"
                     UPDATE {_qualifiedTableName}
                     SET view_data = @ViewData,
-                        checkpoint = @Checkpoint,
+                        [checkpoint] = @Checkpoint,
                         last_updated = @LastUpdated
                     WHERE projection_type = @ProjectionType
                       AND instance_id = @InstanceId;
 
                     IF @@ROWCOUNT = 0
                     BEGIN
-                        INSERT INTO {_qualifiedTableName} (projection_type, instance_id, view_data, checkpoint, last_updated)
+                        INSERT INTO {_qualifiedTableName} (projection_type, instance_id, view_data, [checkpoint], last_updated)
                         VALUES (@ProjectionType, @InstanceId, @ViewData, @Checkpoint, @LastUpdated);
                     END";
 
@@ -266,12 +266,12 @@ public class SqlViewStore : IViewStore
                     @ProjectionType AS projection_type,
                     instance_id,
                     view_data,
-                    checkpoint
+                    [checkpoint]
                 FROM OPENJSON(@Json)
                 WITH (
                     instance_id nvarchar(500) '$.InstanceId',
                     view_data nvarchar(max) '$.ViewData',
-                    checkpoint bigint '$.Checkpoint'
+                    [checkpoint] bigint '$.Checkpoint'
                 )
             ) AS source
             ON target.projection_type = source.projection_type
@@ -279,11 +279,11 @@ public class SqlViewStore : IViewStore
             WHEN MATCHED THEN
                 UPDATE SET
                     view_data = source.view_data,
-                    checkpoint = source.checkpoint,
+                    [checkpoint] = source.[checkpoint],
                     last_updated = @LastUpdated
             WHEN NOT MATCHED THEN
-                INSERT (projection_type, instance_id, view_data, checkpoint, last_updated)
-                VALUES (source.projection_type, source.instance_id, source.view_data, source.checkpoint, @LastUpdated);";
+                INSERT (projection_type, instance_id, view_data, [checkpoint], last_updated)
+                VALUES (source.projection_type, source.instance_id, source.view_data, source.[checkpoint], @LastUpdated);";
 
     internal static List<BulkViewRow> Dedupe(
         IReadOnlyList<(string InstanceId, string ViewData, long Checkpoint)> views)
@@ -384,7 +384,7 @@ public class SqlViewStore : IViewStore
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
 
         var sql = $@"
-            SELECT view_data, checkpoint
+            SELECT view_data, [checkpoint]
             FROM {_qualifiedTableName}
             WHERE projection_type = @ProjectionType AND instance_id = @InstanceId";
 

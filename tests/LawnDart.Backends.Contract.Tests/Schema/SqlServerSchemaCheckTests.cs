@@ -6,6 +6,7 @@ using LawnDart.EventSourcing.SqlServer.Outbox;
 using LawnDart.EventSourcing.SqlServer.Snapshots;
 using LawnDart.Messaging;
 using LawnDart.Messaging.SqlServer;
+using LawnDart.Projections;
 using LawnDart.Projections.Lightweight.SqlServer;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.DependencyInjection;
@@ -261,7 +262,7 @@ public sealed class SqlServerSchemaCheckTests(SqlServerSchemaCheckFixture fixtur
         var bundle = await fixture.CreateAsync("chk_p6");
         var views = Qualify(bundle.Schema, "projection_views");
         await fixture.ExecuteAsync($"""
-            INSERT INTO {views} (projection_type, instance_id, view_data, checkpoint, last_updated)
+            INSERT INTO {views} (projection_type, instance_id, view_data, [checkpoint], last_updated)
             VALUES (N'Cart:v1', N'a', N'kept', 4, SYSUTCDATETIME());
             UPDATE {Qualify(bundle.Schema, "schema_info")} SET [format] = 6 WHERE [component] = N'projections';
             """);
@@ -346,7 +347,7 @@ public sealed class SqlServerSchemaCheckTests(SqlServerSchemaCheckFixture fixtur
         var views = Qualify(bundle.Schema, "projection_views");
         var checkpoints = Qualify(bundle.Schema, "projection_checkpoints");
         await fixture.ExecuteAsync($"""
-            INSERT INTO {views} (projection_type, instance_id, view_data, checkpoint, last_updated)
+            INSERT INTO {views} (projection_type, instance_id, view_data, [checkpoint], last_updated)
             VALUES (N'Cart:v1', N'a', N'kept', 3, SYSUTCDATETIME());
             INSERT INTO {checkpoints} (projection_type, node_id, last_position, last_updated, total_events, leader_epoch)
             VALUES (N'Cart:v1', 0, 3, SYSUTCDATETIME(), 3, 2);
@@ -358,6 +359,66 @@ public sealed class SqlServerSchemaCheckTests(SqlServerSchemaCheckFixture fixtur
         Assert.Equal("kept", await ScalarAsync<string>($"SELECT view_data FROM {views} WHERE instance_id = N'a'"));
         Assert.Equal(3L, await ScalarAsync<long>($"SELECT last_position FROM {checkpoints} WHERE node_id = 0"));
         Assert.Equal(2L, await ScalarAsync<long>($"SELECT leader_epoch FROM {checkpoints} WHERE node_id = 0"));
+    }
+
+    [Fact]
+    public async Task AtomicFlush_ManyViews_CommitsRowsAndCheckpointTogether()
+    {
+        var bundle = await fixture.CreateAsync("chk_many");
+        var rows = new List<(string InstanceId, string ViewData, long Checkpoint)>(600);
+        for (var i = 0; i < 600; i++)
+            rows.Add(($"id-{i:D4}", "row-" + i.ToString(), i));
+
+        await bundle.Checkpoints.SaveViewsAndCheckpointAsync(
+            "Many:v1",
+            rows,
+            new ProjectionCheckpoint
+            {
+                ProjectionType = "Many:v1",
+                NodeId = 0,
+                LastSequencePosition = 600,
+                LastUpdated = DateTime.UtcNow,
+                TotalEventsProcessed = 600
+            });
+
+        var table = Qualify(bundle.Schema, "projection_views");
+        Assert.Equal(600, await ScalarAsync<int>($"SELECT COUNT(*) FROM {table} WHERE projection_type = N'Many:v1'"));
+        Assert.Equal("row-0", await ScalarAsync<string>($"SELECT view_data FROM {table} WHERE projection_type = N'Many:v1' AND instance_id = N'id-0000'"));
+        Assert.Equal("row-599", await ScalarAsync<string>($"SELECT view_data FROM {table} WHERE projection_type = N'Many:v1' AND instance_id = N'id-0599'"));
+        var stored = await bundle.Checkpoints.GetCheckpointAsync("Many:v1", 0);
+        Assert.NotNull(stored);
+        Assert.Equal(600, stored!.LastSequencePosition);
+        Assert.Equal(600, stored.TotalEventsProcessed);
+    }
+
+    [Fact]
+    public async Task ProjectionInitialize_RefusesACaseVariantTableNameAndLeavesIt()
+    {
+        const string schema = "chk_case";
+        await fixture.ExecuteAsync($"""
+            IF NOT EXISTS (SELECT * FROM sys.schemas WHERE name = N'{schema}')
+                EXEC('CREATE SCHEMA [{schema}] AUTHORIZATION dbo');
+            CREATE TABLE [{schema}].[PROJECTION_VIEWS] (
+                [projection_type] NVARCHAR(200) NOT NULL,
+                [instance_id] NVARCHAR(500) NOT NULL,
+                [view_data] NVARCHAR(MAX) NOT NULL,
+                [checkpoint] BIGINT NOT NULL,
+                [last_updated] DATETIME2 NOT NULL
+            );
+            INSERT INTO [{schema}].[PROJECTION_VIEWS] (projection_type, instance_id, view_data, [checkpoint], last_updated)
+            VALUES (N'Cart:v1', N'a', N'kept', 1, SYSUTCDATETIME());
+            """);
+        var views = new SqlViewStore(fixture.AdminConnectionString, schemaName: schema);
+
+        var error = await Assert.ThrowsAsync<IncompatibleProjectionSchemaException>(() => views.InitializeSchemaAsync());
+
+        Assert.Null(error.FoundFormat);
+        Assert.Equal("7", error.RequiredFormat);
+        Assert.Contains("Recreate the projection tables", error.Message, StringComparison.Ordinal);
+        Assert.Equal("kept", await ScalarAsync<string>($"SELECT view_data FROM [{schema}].[PROJECTION_VIEWS] WHERE instance_id = N'a'"));
+        Assert.True(await BinaryTableExistsAsync(schema, "PROJECTION_VIEWS"));
+        Assert.False(await BinaryTableExistsAsync(schema, "projection_views"));
+        Assert.False(await BinaryTableExistsAsync(schema, "projection_checkpoints"));
     }
 
     [Fact]

@@ -194,6 +194,14 @@ internal static class SqlServerProjectionSchema
                 FormatText());
         }
 
+        if (state.CaseVariantViews || state.CaseVariantCheckpoints)
+        {
+            throw new IncompatibleProjectionSchemaException(
+                schema,
+                state.Found?.ToString(CultureInfo.InvariantCulture),
+                FormatText());
+        }
+
         if ((state.LegacyViews || state.LegacyCheckpoints) && state.Found != CurrentFormat)
         {
             throw new IncompatibleProjectionSchemaException(
@@ -224,11 +232,14 @@ internal static class SqlServerProjectionSchema
         var checkpoints = await TableExistsBinaryAsync(connection, transaction, schema, CheckpointsTable, cancellationToken).ConfigureAwait(false);
         var legacyViews = await TableExistsBinaryAsync(connection, transaction, schema, LegacyViewsTable, cancellationToken).ConfigureAwait(false);
         var legacyCheckpoints = await TableExistsBinaryAsync(connection, transaction, schema, LegacyCheckpointsTable, cancellationToken).ConfigureAwait(false);
+        var caseVariantViews = await CaseVariantExistsAsync(connection, transaction, schema, ViewsTable, cancellationToken).ConfigureAwait(false);
+        var caseVariantCheckpoints = await CaseVariantExistsAsync(connection, transaction, schema, CheckpointsTable, cancellationToken).ConfigureAwait(false);
         var found = await ReadFormatAsync(connection, transaction, schema, cancellationToken).ConfigureAwait(false);
         var layout = new List<string>();
         if (found == CurrentFormat && (views || checkpoints))
             layout = await LayoutProblemsAsync(connection, transaction, schema, views, checkpoints, cancellationToken).ConfigureAwait(false);
-        return new ProjectionSchemaState(views, checkpoints, legacyViews, legacyCheckpoints, found, layout);
+        return new ProjectionSchemaState(
+            views, checkpoints, legacyViews, legacyCheckpoints, caseVariantViews, caseVariantCheckpoints, found, layout);
     }
 
     private static async Task<List<string>> LayoutProblemsAsync(
@@ -591,11 +602,38 @@ internal static class SqlServerProjectionSchema
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
+    private static async Task<bool> CaseVariantExistsAsync(
+        SqlConnection connection,
+        SqlTransaction? transaction,
+        string schema,
+        string table,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT 1
+            FROM sys.tables t
+            INNER JOIN sys.schemas s ON s.schema_id = t.schema_id
+            WHERE s.name = @schema
+              AND t.name = @table
+              AND t.name COLLATE Latin1_General_100_BIN2 <> @table
+            """;
+        var command = transaction is null
+            ? new SqlCommand(sql, connection)
+            : new SqlCommand(sql, connection, transaction);
+        await using var commandDisposal = command.ConfigureAwait(false);
+        command.Parameters.Add("@schema", SqlDbType.NVarChar, 128).Value = schema;
+        command.Parameters.Add("@table", SqlDbType.NVarChar, 128).Value = table;
+        var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        return result is not null and not DBNull;
+    }
+
     private readonly record struct ProjectionSchemaState(
         bool ViewsExist,
         bool CheckpointsExist,
         bool LegacyViews,
         bool LegacyCheckpoints,
+        bool CaseVariantViews,
+        bool CaseVariantCheckpoints,
         int? Found,
         List<string> Layout);
 }

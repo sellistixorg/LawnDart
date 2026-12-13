@@ -21,4 +21,10 @@ internal static partial class SqlProjectionLockLog
         Level = LogLevel.Debug,
         Message = "Projection {Projection} node {Node} acquired the runner lock at epoch {Epoch}.")]
     internal static partial void LockAcquired(ILogger logger, string projection, int node, long epoch);
+
+    [LoggerMessage(
+        EventId = 4,
+        Level = LogLevel.Warning,
+        Message = "Projection {Projection} node {Node} could not take the runner lock ({ErrorNumber}). This copy will try again.")]
+    internal static partial void LockRetry(ILogger logger, string projection, int node, int errorNumber);
 }
