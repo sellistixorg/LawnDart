@@ -52,9 +52,11 @@ public sealed class SqlProjectionRunnerLock : IProjectionRunnerLock
             cancellationToken.ThrowIfCancellationRequested();
             var connection = new SqlConnection(Dedicated(_options.ConnectionString!));
             var handedOff = false;
+            var opened = false;
             try
             {
                 await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+                opened = true;
                 var code = await AppLockAsync(connection, resource, timeoutMs: 0, cancellationToken).ConfigureAwait(false);
                 if (code == -1)
                 {
@@ -99,7 +101,7 @@ public sealed class SqlProjectionRunnerLock : IProjectionRunnerLock
                     await connection.DisposeAsync().ConfigureAwait(false);
                 throw new OperationCanceledException(cancellationToken);
             }
-            catch (Exception ex) when (IsRetryableAcquireFailure(ex) && !cancellationToken.IsCancellationRequested)
+            catch (Exception ex) when (IsRetryableAcquireFailure(ex, opened) && !cancellationToken.IsCancellationRequested)
             {
                 if (!loggedSql)
                 {
@@ -155,13 +157,18 @@ public sealed class SqlProjectionRunnerLock : IProjectionRunnerLock
 
     // OpenAsync reports a server that is still starting as SqlException, and also as
     // InvalidOperationException, IOException, SocketException, or TimeoutException.
-    // Those are retried the same way.
-    private static bool IsRetryableAcquireFailure(Exception ex)
-        => ex is SqlException
-            or InvalidOperationException
+    // Those other types are retried only while the connection is still closed.
+    // After it is open, only SqlException is retried. That includes the command
+    // timeout on the blocking lock wait, which surfaces as SqlException number -2.
+    private static bool IsRetryableAcquireFailure(Exception ex, bool opened)
+    {
+        if (ex is SqlException)
+            return true;
+        return !opened && ex is InvalidOperationException
             or System.IO.IOException
             or TimeoutException
             or System.Net.Sockets.SocketException;
+    }
 
     private static async Task<int> AppLockAsync(
         SqlConnection connection,
