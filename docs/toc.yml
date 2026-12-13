@@ -10,6 +10,8 @@
   href: QUICKSTART.md
 - name: Eventhesis
   href: EVENTHESIS.md
+- name: Build kit
+  href: BUILD_KIT.md
 - name: DI Grammar
   href: DI_GRAMMAR.md
 - name: Extension methods

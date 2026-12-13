@@ -4,12 +4,11 @@
 It can output models (slice JSON) you can use as specs for building with
 LawnDart. It does not generate LawnDart code.
 
-The build kit is written against a **generic slice spec** (command, event,
+The build kit is written against a generic slice spec (command, event,
 entity, view, process, GWT, vertical slice). See
-[skills/BUILD_KIT.md](https://github.com/sellistixorg/LawnDart/blob/main/skills/BUILD_KIT.md).
+[Build kit](BUILD_KIT.md).
 
-This page maps Eventhesis slice JSON onto that spec. A second canvas (prooph
-board, eventmodelers.ai, and the like) is another adapter page.
+This page maps Eventhesis slice JSON onto that spec. Another canvas is another adapter page.
 
 Academy is a reference host, not generated output.
 
@@ -37,7 +36,7 @@ See [DI Grammar](DI_GRAMMAR.md) for the frozen surface. A typical host:
 ```csharp
 services.AddLawnDart(o => o.Tenancy = Tenancy.Single);
 var ctx = services.AddBoundedContext("default");
-ctx.UseInMemory(); // or UseSqlServer(...)
+ctx.UseInMemory(); // or UseSqlServer(...) or UsePostgres(...)
 ctx.WithEventTypes<SomeEvent>();
 ctx.WithCommandHandlers<SomeHandler>();
 ctx.WithProjections(...);
@@ -45,9 +44,6 @@ services.AddLawnDartHttpCommands(typeof(SomeCommand).Assembly);
 app.MapLawnDartCommands();
 ```
 
-Keep event names stable when you hand-write events. Additive JSON
-keeps the same `SchemaVersion`. A breaking shape change keeps the event
-name and bumps the integer. See [Event schema versioning](EVENT_SCHEMA_VERSIONING.md).
+## Field mapping
 
-Academy (`demos/LawnDart.Demo.Academy`) is a reference InMemory host with
-optional SQL and HTTP commands via `MapLawnDartCommands`.
+A field-by-field mapping from a get_slice payload onto the slice spec is recorded with the example payloads.
