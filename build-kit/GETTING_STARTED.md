@@ -25,6 +25,6 @@ Those tests use the in-memory store. They do not need a database.
 2. Create `{Context}.Domain`, `{Context}.Host`, and `{Context}.Domain.Tests`. Follow [AGENT_CONTRACT.md](AGENT_CONTRACT.md).
 3. Add packages with `dotnet add package <name> --prerelease`. The host skill lists which package each choice needs.
 4. Implement the slice. Read [skills/BUILD_KIT.md](../skills/BUILD_KIT.md) first.
-5. Build, run the spec tests, and start the host. For SQL Server or Postgres, run schema setup once from a deploy or admin step before the first command.
+5. Build, run the spec tests, and start the host. For SQL Server or Postgres, run schema setup once from a deploy or admin step before the first command. The Postgres inbox table layout and the Postgres projection table layout will change in a later release. Recreate those tables then.
 
 An agent in the application repo can start from the files `lawndart kit init` writes. The tool is `LawnDart.Cli`. The docs page is [docs/BUILD_KIT.md](../docs/BUILD_KIT.md).

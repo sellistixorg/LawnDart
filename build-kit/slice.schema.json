@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/sellistixorg/LawnDart/blob/storage/v2/build-kit/slice.schema.json",
+  "$id": "https://github.com/sellistixorg/LawnDart/blob/main/build-kit/slice.schema.json",
   "title": "LawnDart slice",
   "description": "A modelling-tool-neutral vertical slice. Field reference: build-kit/SLICE_SPEC.md.",
   "type": "object",

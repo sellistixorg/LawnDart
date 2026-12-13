@@ -11,7 +11,7 @@ Schema setup is a deploy or admin step. Run it once per deploy, with a connectio
 
 Calls in one schema can run in any order. They share `schema_info` and create that table only when it is missing. Two bounded contexts that resolve to the same schema throw when the second context is registered. Give each context its own schema, or leave `SchemaName` unset so each context uses its own name.
 
-The default schema is `lawndart` for the `default` context and the context name otherwise. `SchemaName = "dbo"` keeps a store that already lives in `dbo`. When `SchemaName` is unset, the new schema has no store, and `dbo` holds one, initialize throws and says so.
+The default schema is `lawndart` for the `default` context and the context name for every other context. Set `SchemaName` to `dbo` to keep a store that already lives in `dbo`. If `SchemaName` is unset, initialize uses that default schema. When the default schema has no store and `dbo` still has one, initialize throws and tells you to set `SchemaName`.
 
 `MigrationConnectionString` is the setup connection. When it is null, `ConnectionString` creates the schema.
 

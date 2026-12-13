@@ -48,7 +48,7 @@ Handlers create event ids with `Guid.CreateVersion7()`. Events seeded in a test 
 6. Write one spec test per `gwt` entry. See [`lawndart-testing`](../skills/lawndart-testing/SKILL.md).
 7. If the slice has a process, add the reactor and the transport. See [`lawndart-reactions`](../skills/lawndart-reactions/SKILL.md).
 8. If the slice has views, author and host the projections. See [`lawndart-projection-authoring`](../skills/lawndart-projection-authoring/SKILL.md) and [`lawndart-lightweight-projections`](../skills/lawndart-lightweight-projections/SKILL.md).
-9. For SQL Server or Postgres, add `Initialize*Async` and call it from a deploy or admin step, once. See [`lawndart-schema-setup`](../skills/lawndart-schema-setup/SKILL.md).
+9. For SQL Server or Postgres, add `Initialize*Async` and call it from a deploy or admin step, once. See [`lawndart-schema-setup`](../skills/lawndart-schema-setup/SKILL.md). The Postgres inbox table layout and the Postgres projection table layout will change in a later release. Recreate those tables then.
 10. For HTTP, map commands after `WithCommandHandlers`. See [`lawndart-aspnet-hosting`](../skills/lawndart-aspnet-hosting/SKILL.md).
 
 ## Verify
@@ -66,7 +66,7 @@ These members are obsolete or removed. Use the replacement.
 
 | Do not emit | Use |
 |---|---|
-| `RequireTenantId` | `Tenancy` |
+| `RequireTenantId` | `Tenancy`. The old `true` value was `Tenancy.Shared`. The old `false` value was `Tenancy.Single`. |
 | `EventStoreTableName` | `EventsTableName` |
 | `StreamRegistryTableName` | `StreamsTableName` |
 | `SqlSubscriptionBatchSize` | `SubscriptionBatchSize` |
@@ -74,9 +74,14 @@ These members are obsolete or removed. Use the replacement.
 | `EnableStreamRegistry`, `AutoMaintainRegistry` | The stream registry is always on |
 | `PartitionCount`, `Partitioning` | `PositionPartitioning` and `PartitionSize` |
 | A `string` stream id | `StreamId` |
-| `IProjector<TState>` | `ProjectionBase<TView>` |
-| Entity `HandleAsync<TCommand>` | `Handle(TCommand)` and `HandleCommandAsync` |
 | `EventAlreadyAppendedException` | Event ids are not unique. Use an expected version or a condition |
+
+## Exists, but do not use it for a new slice
+
+| Member | Why |
+|---|---|
+| `IProjector<TState>` | Still public. It is marked `[Experimental]`. Lightweight does not call it. Author `ProjectionBase<TView>`. |
+| `AggregateRoot.HandleAsync<TCommand>` | Still virtual, and marked obsolete. The base method throws when something calls it and the type did not override it. Declare `Handle(TCommand)` and persist with `HandleCommandAsync`. |
 
 Do not implement Delegation, Downstream Activity, Event Generator, or State Transformation. See [docs/CES_MATRIX.md](../docs/CES_MATRIX.md).
 

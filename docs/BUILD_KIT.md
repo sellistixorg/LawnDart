@@ -61,7 +61,7 @@ Implement lawndart/build-kit/library-slice.json for context Library on SQL Serve
 Do not invent types. Stop and list questions if the slice is ambiguous.
 ```
 
-Repeat with `lawndart/build-kit/library-dcb-slice.json` for the dynamic consistency boundary, and with Postgres when that is the store.
+Repeat with `lawndart/build-kit/library-dcb-slice.json` for the dynamic consistency boundary, and with Postgres when that is the store. The Postgres inbox table layout and the Postgres projection table layout will change in a later release. Recreate those tables then.
 
 ## Verify
 
@@ -73,9 +73,11 @@ The repository check is `python3 tools/check-build-kit.py`. It checks the Target
 
 Clone the git tag that matches your package versions. A height-suffixed build such as `0.7.0-alpha.1.1` still matches Targets `0.7`. The Targets line in `skills/BUILD_KIT.md` is the kit's declared minor. `LawnDart.Cli` embeds the kit from the same commit, so the tool and the kit stay on one version.
 
+`LawnDart.Cli` rewrites a link that is not inside the installed kit to a GitHub URL. Release tags use the `v` prefix (`v0.7.0-alpha.8` for version `0.7.0-alpha.8`). A height build such as `0.7.0-alpha.8.32` is not a tag, so those links use `main`.
+
 The skill files in this repository:
 
-- [skills/BUILD_KIT.md](../skills/BUILD_KIT.md)
-- [build-kit/SLICE_SPEC.md](../build-kit/SLICE_SPEC.md)
-- [build-kit/GETTING_STARTED.md](../build-kit/GETTING_STARTED.md)
-- [build-kit/AGENT_CONTRACT.md](../build-kit/AGENT_CONTRACT.md)
+- [skills/BUILD_KIT.md](https://github.com/sellistixorg/LawnDart/blob/main/skills/BUILD_KIT.md)
+- [build-kit/SLICE_SPEC.md](https://github.com/sellistixorg/LawnDart/blob/main/build-kit/SLICE_SPEC.md)
+- [build-kit/GETTING_STARTED.md](https://github.com/sellistixorg/LawnDart/blob/main/build-kit/GETTING_STARTED.md)
+- [build-kit/AGENT_CONTRACT.md](https://github.com/sellistixorg/LawnDart/blob/main/build-kit/AGENT_CONTRACT.md)

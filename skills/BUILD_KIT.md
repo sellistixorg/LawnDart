@@ -8,9 +8,7 @@ The kit has 11 skills.
 
 Targets LawnDart 0.7
 
-CI fails when MinVer's `major.minor` is not `0.7`. Height-suffixed versions
-such as `0.7.0-alpha.1.1` and `0.7.1-alpha.0.8` still match. A `0.8` tag does
-not. Update this line when the kit is reviewed for that minor.
+This line is the kit minor. A maintainer updates it in the same change as `MinVerMinimumMajorMinor`. See [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ## Who it is for
 
@@ -104,19 +102,5 @@ Supporting material (not required to implement a slice): the
 - Schema initialization is a deploy or admin step. The running app does not call it. See [`lawndart-schema-setup`](lawndart-schema-setup/SKILL.md).
 - Every code block in `skills/` is excerpted from the reference slice
   (`samples/Library.Domain`, `samples/Library.Host`,
-  `samples/Library.Domain.Tests`, and the DCB projects). A block may also
-  quote a test file named in `tools/check-build-kit.py`.
+  `samples/Library.Domain.Tests`, and the DCB projects).
 - Consume the LawnDart package version that matches the tag you cloned, or the package version your project pins. Generating from a newer commit against an older pin is the drift this `Targets` line exists to catch.
-
-## Check the kit
-
-Run this when you change a skill, a slice, or a public API a skill names.
-
-1. `python3 tools/check-build-kit.py`
-2. `dotnet test samples/Library.Domain.Tests`
-3. `dotnet test samples/Library.Dcb.Domain.Tests`
-4. With Docker: the SQL Server and Postgres library host tests in `tests/LawnDart.Backends.Contract.Tests`.
-
-Hand this file, the contract, the slice spec, and the skills to an agent in an empty folder. Ask it to implement [`build-kit/library-slice.json`](../build-kit/library-slice.json) and [`build-kit/library-dcb-slice.json`](../build-kit/library-dcb-slice.json). Compare the result to `samples/Library.Domain` and `samples/Library.Dcb.Domain`. Fix skill wording if the agent is confused. Fix the slice if the agent is wrong. Do not commit the throwaway folder.
-
-[`build-kit/REGRESSION_PROOF.md`](../build-kit/REGRESSION_PROOF.md) records one manual check: if a public API the sample host uses is removed, the samples stop compiling, and CI builds the samples, so the break is caught. It is not a CI job.

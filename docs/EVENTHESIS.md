@@ -46,7 +46,7 @@ app.MapLawnDartCommands();
 
 ## Field mapping
 
-The fixtures in [build-kit/eventhesis](../build-kit/eventhesis/README.md) are two `get_slice` payloads: a state-change slice, Place Order, and a state-view slice, Order Ticket. This table uses only fields that appear in those payloads. The slice keys are defined in [SLICE_SPEC.md](../build-kit/SLICE_SPEC.md). The slice spec does not depend on Eventhesis.
+The fixtures in [build-kit/eventhesis](https://github.com/sellistixorg/LawnDart/tree/main/build-kit/eventhesis) are two `get_slice` payloads: a state-change slice, Place Order, and a state-view slice, Order Ticket. This table uses only fields that appear in those payloads. The slice keys are defined in [SLICE_SPEC.md](https://github.com/sellistixorg/LawnDart/blob/main/build-kit/SLICE_SPEC.md). The slice spec does not depend on Eventhesis.
 
 Ids such as `cmd_placeOrder` in the top-level arrays point at objects in `widgets` or, for entities that are not on this slice's card list, in `context.widgets`. Read the object with the same `id`.
 
@@ -82,16 +82,16 @@ A person or an agent still fills in: `specVersion`, the kebab-case `slice` id, `
 | `dependencies` | none | Empty in both fixtures. |
 | `buildGuidance` | none | Instruction text. Do not copy the wording. |
 | `buildChecklist` | none | A summary of the same ids. Do not copy the wording. |
-| `widgets` |  | The cards on this slice. Map each widget by `type`. |
+| `widgets` | see below | The cards on this slice. Map each widget by `type`. |
 | `gwtWidgets` | `gwt` | Same facts as the gwt widgets, plus canvas fields. |
-| `context` |  | Entities, rule sets, and enumerations the slice can see. |
+| `context` | see below | Entities, rule sets, and enumerations the slice can see. |
 
 ### Widget fields shared by the cards
 
 | Eventhesis field | Slice key | Notes |
 |---|---|---|
 | `widgets[].id` | none | Join key. Not a C# name. |
-| `widgets[].type` |  | `command`, `event`, `entity`, `view`, `gwt`, `screen`, `role`, `error`, `external`, or `question` in these payloads. |
+| `widgets[].type` | see below | `command`, `event`, `entity`, `view`, `gwt`, `screen`, `role`, `error`, `external`, or `question` in these payloads. |
 | `widgets[].name` | name fields | Remove spaces to get a PascalCase candidate: Place Order becomes PlaceOrder. Confirm it. |
 | `widgets[].description` | `description` | Optional. |
 | `widgets[].x` | none | Canvas position. |
@@ -109,10 +109,10 @@ A person or an agent still fills in: `specVersion`, the kebab-case `slice` id, `
 | Eventhesis field | Slice key | Notes |
 |---|---|---|
 | `widgets[].aggregateRootId` | `entity` | The entity this command handles. |
-| `widgets[].events` |  | Event ids this command emits. Those events belong in `events` when this slice defines them. |
+| `widgets[].events` | `events` | Event ids this command emits. Those events belong in `events` when this slice defines them. |
 | `widgets[].state` | `commands[].fields` | Domain fields only. Do not add a field named Id. The record starts with `Guid Id`, which you add by hand. |
 | `widgets[].isAsync` | none | No slice key. |
-| `widgets[].handler` |  | Handler class name. The contract uses `{Command}Handler`. Confirm they match. |
+| `widgets[].handler` | none | Handler class name. The contract uses `{Command}Handler`. Confirm they match. |
 | `widgets[].triggerSources` | none | No slice key. |
 | `widgets[].requiredPermissions` | none | Authorization is not a slice field. See the HTTP skill if you add `[RequiresPermission]`. |
 | `widgets[].ruleSetIds` | `entity.rules` | Look up `context.ruleSets`. |
@@ -140,13 +140,13 @@ There is no token field. You choose the kebab-case `events[].token` for `[EventT
 | `widgets[].groupId` | none | Canvas group. |
 | `widgets[].tags` | none | Labels such as aggregate or value-object. Not `Tag.Create` keys. |
 | `widgets[].state` | `entity.stateFields` | Decision state. You name `entity.state`. |
-| `context.widgets[].entityType` |  | Same as `widgets[].entityType` for an entity that is only in `context`. |
-| `context.widgets[].isAggregateRoot` |  | Same as `widgets[].isAggregateRoot`. |
+| `context.widgets[].entityType` | `entity.kind` | Same as `widgets[].entityType` for an entity that is only in `context`. |
+| `context.widgets[].isAggregateRoot` | `entity.kind` | Same as `widgets[].isAggregateRoot`. |
 | `context.widgets[].isParent` | none | |
 | `context.widgets[].parentEntityId` | none | |
 | `context.widgets[].groupId` | none | |
 | `context.widgets[].tags` | none | |
-| `context.widgets[].state` |  | State of that context entity. Use it when the slice entity is this object. |
+| `context.widgets[].state` | `entity.stateFields` | State of that context entity. Use it when the slice entity is this object. |
 
 ### State field
 
@@ -155,14 +155,14 @@ There is no token field. You choose the kebab-case `events[].token` for `[EventT
 | `widgets[].state[].name` | `fields[].name` | PascalCase. Keep it. |
 | `widgets[].state[].type` | `fields[].type` | Map the types below. Anything else is filled in by hand. |
 | `widgets[].state[].description` | `description` | Optional. |
-| `widgets[].state[].order` |  | Field order. Command and event fields keep this order. |
+| `widgets[].state[].order` | none | Field order. Command and event fields keep this order. There is no slice key for it. |
 | `widgets[].state[].required` | `fields[].required` | Omit `required` when this is true. Set `required` false when this is false. |
 | `widgets[].state[].enumId` | none | Points at `context.enumerations`. No slice type for an enum. |
 | `widgets[].state[].defaultValue` | none | Enforce it in `Handle` or the projection. Not a slice key. |
-| `context.widgets[].state[].name` |  | Same as `widgets[].state[].name`. |
-| `context.widgets[].state[].type` |  | Same mapping. |
+| `context.widgets[].state[].name` | `fields[].name` | Same as `widgets[].state[].name`. |
+| `context.widgets[].state[].type` | `fields[].type` | Same mapping. |
 | `context.widgets[].state[].description` | `description` | Optional. |
-| `context.widgets[].state[].order` |  | Field order. |
+| `context.widgets[].state[].order` | none | Field order. There is no slice key for it. |
 | `context.widgets[].state[].required` | `fields[].required` | Same rule. |
 | `context.widgets[].state[].nullable` | `fields[].required` | Same rule. |
 | `context.widgets[].state[].enumId` | none | Same as on a widget state field. |
@@ -175,7 +175,7 @@ There is no token field. You choose the kebab-case `events[].token` for `[EventT
 | decimal | `decimal` |
 | boolean | `bool` |
 | guid | `Guid` |
-| date | `DateTime` |
+| date | `DateTime` | Assumption to confirm: treat `date` as `DateTime`. |
 | enum | none. Choose a slice type, usually `string`, and check the enumeration in the handler. |
 | entityRef:ent_money | none. Ask how the value object is stored. |
 | array | none. |
@@ -186,7 +186,7 @@ There is no token field. You choose the kebab-case `events[].token` for `[EventT
 
 | Eventhesis field | Slice key | Notes |
 |---|---|---|
-| `widgets[].events` |  | Event ids the view folds. If this slice does not define that event, do not add a second event record. The projection still handles it. |
+| `widgets[].events` | see below | Event ids the view folds. If this slice does not define that event, do not add a second event record. The projection still handles it. |
 | `widgets[].state` | `views[].fields` | |
 | `widgets[].template` | none | Layout hint. |
 | `widgets[].dataSource` | none | No slice key. |
@@ -204,17 +204,17 @@ There is no token field. You choose the kebab-case `events[].token` for `[EventT
 | `widgets[].whenCommandId` | `gwt[].when` | Command id. Translate to the command `name`. |
 | `widgets[].thenEvents` | `gwt[].then` | Event ids, translated to event names. |
 | `widgets[].thenErrorId` | `gwt[].then` | The error widget. The slice entry is `throws DomainException` unless the payload names another exception. These payloads do not name a .NET exception. |
-| `widgets[].ruleSetIds` |  | Rules for the case. |
+| `widgets[].ruleSetIds` | `entity.rules` | Rules for the case. |
 | `widgets[].sliceId` | none | |
 | `gwtWidgets[].givenEvents` | `gwt[].given` | Same as the widget. |
 | `gwtWidgets[].whenCommandId` | `gwt[].when` | Same as the widget. |
 | `gwtWidgets[].thenEvents` | `gwt[].then` | Same as the widget. |
 | `gwtWidgets[].thenErrorId` | `gwt[].then` | Same as the widget. |
-| `gwtWidgets[].ruleSetIds` |  | Same as the widget. |
+| `gwtWidgets[].ruleSetIds` | `entity.rules` | Same as the widget. |
 | `gwtWidgets[].sliceId` | none | |
 | `gwtWidgets[].id` | none | |
 | `gwtWidgets[].type` | none | `gwt` in this payload. |
-| `gwtWidgets[].name` |  | Scenario title. Not the test method name. You choose `gwt[].name`. |
+| `gwtWidgets[].name` | none | Scenario title. Not the test method name. You choose `gwt[].name`. |
 | `gwtWidgets[].description` | `description` | Optional. |
 
 ### Other widgets
@@ -240,10 +240,10 @@ There is no token field. You choose the kebab-case `events[].token` for `[EventT
 
 | Eventhesis field | Slice key | Notes |
 |---|---|---|
-| `context.widgets` |  | Entity cards the slice can read. |
+| `context.widgets` | see below | Entity cards the slice can read. |
 | `context.widgets[].id` | none | |
 | `context.widgets[].type` | none | `entity` in these payloads. |
-| `context.widgets[].name` |  | PascalCase candidate. |
+| `context.widgets[].name` | none | PascalCase candidate for the entity name. You confirm it. |
 | `context.widgets[].description` | `description` | Optional. |
 | `context.widgets[].complexityScore` | none | |
 | `context.widgets[].dateCreated` | none | |
@@ -301,7 +301,6 @@ There is no token field. You choose the kebab-case `events[].token` for `[EventT
 | `buildChecklist.openQuestions[].name` | none | |
 
 Query tags (`queries`, `Tag.Create`) are not in these payloads. A `dcb` slice needs them from you. Ask when the export does not name tags.
-
 
 Keep event names stable when you hand-write events. Additive JSON
 keeps the same `SchemaVersion`. A breaking shape change keeps the event
