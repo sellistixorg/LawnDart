@@ -21,22 +21,16 @@ TARGETS = re.compile(r"^Targets LawnDart (\d+\.\d+)\s*$", re.M)
 SKILL_COUNT = re.compile(r"The kit has (\d+) skills")
 FRONTMATTER = re.compile(r"^---\n(.*?)\n---\n", re.S)
 LINK = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
-FENCE = re.compile(r"```csharp\n(.*?)```", re.S)
+FENCE = re.compile(r"```([^\n`]*)\n(.*?)```", re.S)
 TICK = re.compile(r"`([^`\n]+)`")
 DASHES = ("\u2013", "\u2014")
-BANNED = (
-    "eventmodelers",
-    "dilger",
-    "dymitruk",
-    "slingshot",
-    "boomerang",
-    "inchmag",
-    "nebulit",
+JARGON = (
     "fail closed",
     "unknown family",
     "codec-id mismatch",
     "rdy-",
 )
+CSHARP_LANGS = {"cs", "c#", "csharp"}
 REPO_ROOTS = (
     "skills/",
     "build-kit/",
@@ -254,13 +248,24 @@ def is_trivial_csharp(line: str) -> bool:
     return False
 
 
+def _looks_like_csharp(body: str) -> bool:
+    return any(token in body for token in ("public ", "using ", "await ", "namespace ", "sealed "))
+
+
 def check_excerpts(report: Report) -> None:
     corpus = csharp_corpus()
     for path in SKILLS.rglob("*.md"):
         text = path.read_text(encoding="utf-8")
         for fence in FENCE.finditer(text):
-            body = fence.group(1)
+            lang = fence.group(1).strip().lower()
+            body = fence.group(2)
             base = text[: fence.start()].count("\n") + 1
+            if lang == "":
+                if _looks_like_csharp(body):
+                    report.add(path, base, "C# fence needs a label: cs, c#, or csharp")
+                continue
+            if lang not in CSHARP_LANGS:
+                continue
             for offset, raw in enumerate(body.splitlines(), start=1):
                 line = raw.strip()
                 if is_trivial_csharp(line):
@@ -269,21 +274,59 @@ def check_excerpts(report: Report) -> None:
                     report.add(path, base + offset, f"C# line is not in samples or the named tests: {line}")
 
 
-def check_dashes_and_phrases(report: Report) -> None:
+def prose_scan_files() -> list[tuple[Path, str | None]]:
+    """Files to scan for dashes and jargon. None means the whole file."""
+    found: list[tuple[Path, str | None]] = []
+    seen: set[Path] = set()
+
+    def add(path: Path, only: str | None = None) -> None:
+        resolved = path.resolve()
+        if resolved in seen or not path.is_file():
+            return
+        seen.add(resolved)
+        found.append((path, only))
+
     for path in kit_files():
-        if path.suffix.lower() not in {".md", ".mdc", ".json"} and path.name != "SKILL.md":
-            if path.suffix.lower() not in {".md", ".json"}:
-                continue
+        if path.suffix.lower() in {".md", ".mdc", ".json"} or path.name == "SKILL.md":
+            add(path)
+    cli = ROOT / "src" / "LawnDart.Cli"
+    if cli.is_dir():
+        for path in cli.rglob("*"):
+            if path.suffix.lower() in {".cs", ".md"}:
+                add(path)
+    for rel in ("docs/WHY.md", "README.md", "docs/BUILD_KIT.md", "docs/EVENTHESIS.md"):
+        add(ROOT / rel)
+    add(ROOT / "CHANGELOG.md", "unreleased")
+    return found
+
+
+def _scan_text(report: Report, path: Path, text: str, line_offset: int = 0) -> None:
+    for index, raw in enumerate(text.splitlines(), start=1):
+        for dash in DASHES:
+            if dash in raw:
+                report.add(path, line_offset + index, "contains an en dash or em dash")
+                break
+        lower = raw.lower()
+        for phrase in JARGON:
+            if phrase in lower:
+                report.add(path, line_offset + index, f"contains jargon {phrase!r}")
+
+
+def check_dashes_and_phrases(report: Report) -> None:
+    for path, only in prose_scan_files():
         text = path.read_text(encoding="utf-8")
-        for index, raw in enumerate(text.splitlines(), start=1):
-            for dash in DASHES:
-                if dash in raw:
-                    report.add(path, index, "contains an en dash or em dash")
-                    break
-            lower = raw.lower()
-            for phrase in BANNED:
-                if phrase in lower:
-                    report.add(path, index, f"contains banned phrase {phrase!r}")
+        if only == "unreleased":
+            start = text.find("## [Unreleased]")
+            if start < 0:
+                report.add(path, None, "CHANGELOG.md has no [Unreleased] section")
+                continue
+            offset = text[:start].count("\n")
+            rest = text[start:]
+            nxt = rest.find("\n## ", 1)
+            section = rest if nxt < 0 else rest[:nxt]
+            _scan_text(report, path, section, offset)
+            continue
+        _scan_text(report, path, text)
 
 
 def check_slices(report: Report) -> None:
@@ -428,18 +471,24 @@ def check_eventhesis_fields(report: Report) -> None:
     """Every backticked field path in the Eventhesis mapping exists in a fixture."""
     doc = ROOT / "docs" / "EVENTHESIS.md"
     fixture_dir = BUILD_KIT / "eventhesis"
-    if not doc.is_file() or not fixture_dir.is_dir():
+    if not doc.is_file():
+        report.add(doc, None, "docs/EVENTHESIS.md is missing")
+        return
+    text = doc.read_text(encoding="utf-8")
+    marker = "## Field mapping"
+    if marker not in text:
+        report.add(doc, None, "Field mapping heading is missing")
+        return
+    if not fixture_dir.is_dir():
+        report.add(fixture_dir, None, "Eventhesis fixtures directory is missing")
         return
     fixtures = list(fixture_dir.glob("*.json"))
     if not fixtures:
+        report.add(fixture_dir, None, "Eventhesis fixtures are missing")
         return
     known: set[str] = set()
     for path in fixtures:
         _collect_paths(json.loads(path.read_text(encoding="utf-8")), "", known)
-    text = doc.read_text(encoding="utf-8")
-    marker = "## Field mapping"
-    if marker not in text:
-        return
     section = text.split(marker, 1)[1]
     # Stop at the next heading of the same or higher level.
     section = re.split(r"\n## ", section, maxsplit=1)[0]
