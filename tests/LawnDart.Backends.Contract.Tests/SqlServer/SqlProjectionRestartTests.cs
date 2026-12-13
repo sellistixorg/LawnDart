@@ -45,7 +45,7 @@ public sealed class SqlProjectionRestartTests
         }, watch.Token);
 
         await container.StartAsync();
-        var taken = await pending.WaitAsync(TimeSpan.FromSeconds(90));
+        var taken = await pending.WaitAsync(TimeSpan.FromSeconds(120));
         try
         {
             await WaitUntilAsync(() => taken.IsHeld && !leader.IsHeld, TimeSpan.FromSeconds(30));

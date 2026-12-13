@@ -83,7 +83,7 @@ public sealed class SqlProjectionRunnerLock : IProjectionRunnerLock
                 }
 
                 await connection.DisposeAsync().ConfigureAwait(false);
-                if (code == -2 || cancellationToken.IsCancellationRequested)
+                if (cancellationToken.IsCancellationRequested)
                     throw new OperationCanceledException(cancellationToken);
                 await Task.Delay(TimeSpan.FromMilliseconds(50), cancellationToken).ConfigureAwait(false);
             }
@@ -172,7 +172,11 @@ public sealed class SqlProjectionRunnerLock : IProjectionRunnerLock
             connection);
         await using var commandDisposal = command.ConfigureAwait(false);
         if (timeoutMs < 0)
-            command.CommandTimeout = 0;
+        {
+            // A stopped server does not answer an infinite wait. This limit lets the
+            // caller drop the connection and try again.
+            command.CommandTimeout = 15;
+        }
         command.Parameters.Add("@resource", SqlDbType.NVarChar, 255).Value = resource;
         command.Parameters.Add("@timeout", SqlDbType.Int).Value = timeoutMs;
         var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
