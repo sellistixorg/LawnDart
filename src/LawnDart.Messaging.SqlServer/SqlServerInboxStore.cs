@@ -1,4 +1,5 @@
 using System.Data;
+using System.Globalization;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -13,18 +14,7 @@ namespace LawnDart.Messaging.SqlServer;
 /// </summary>
 public sealed class SqlServerInboxStore : IInboxStore
 {
-    /// <summary>Extended property written on a fresh inbox table. Mismatch is a wipe.</summary>
-    internal const string SchemaFormatPropertyName = "LawnDart_InboxSchemaFormat";
-
-    /// <summary>
-    /// Format 2: <c>ProcessedAt</c> is nullable and <c>ClaimedAt</c> holds an in-flight claim.
-    /// Format 1 is upgraded in place.
-    /// </summary>
-    internal const string CurrentSchemaFormat = "2";
-
-    internal const string UpgradableSchemaFormat = "1";
-
-    /// <summary>Maximum characters stored in <c>MessageId</c>.</summary>
+    /// <summary>Maximum characters stored in <c>message_id</c>.</summary>
     public const int MaxKeyLength = 256;
 
     private readonly string _connectionString;
@@ -55,7 +45,7 @@ public sealed class SqlServerInboxStore : IInboxStore
 
         _connectionString = inbox.ConnectionString;
         _schemaName = string.IsNullOrWhiteSpace(inbox.SchemaName) ? "lawndart" : inbox.SchemaName;
-        _tableName = string.IsNullOrWhiteSpace(inbox.TableName) ? "Inbox" : inbox.TableName;
+        _tableName = string.IsNullOrWhiteSpace(inbox.TableName) ? "inbox" : inbox.TableName;
         _qualifiedTableName = SqlIdentifier.Qualify(_schemaName, _tableName);
         _messagingOptions = messagingOptions.Value;
         _logger = logger;
@@ -67,17 +57,26 @@ public sealed class SqlServerInboxStore : IInboxStore
 
     internal string TableNameLiteral => SqlIdentifier.Literal(_tableName);
 
+    internal string QualifiedSchemaInfo => SqlIdentifier.Qualify(_schemaName, SqlServerInboxSchema.SchemaInfoTableName);
+
+    internal string QuotedPrimaryKey => SqlIdentifier.Quote(SqlServerInboxSchema.PrimaryKey(_tableName));
+
+    internal string QuotedMessageIdUnique => SqlIdentifier.Quote(SqlServerInboxSchema.MessageIdUnique(_tableName));
+
+    internal string QuotedProcessedAtIndex => SqlIdentifier.Quote(SqlServerInboxSchema.ProcessedAtIndex(_tableName));
+
     /// <inheritdoc />
     public async Task<bool> IsProcessedAsync(string messageId, CancellationToken cancellationToken = default)
     {
         ValidateKey(messageId);
 
-        var sql = $@"
+        var sql = $"""
             SELECT CASE WHEN EXISTS (
                 SELECT 1
                 FROM {_qualifiedTableName}
-                WHERE MessageId = @MessageId AND ProcessedAt >= @Cutoff
-            ) THEN 1 ELSE 0 END";
+                WHERE [message_id] = @MessageId AND [processed_at] >= @Cutoff
+            ) THEN 1 ELSE 0 END
+            """;
 
         using var connection = new SqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
@@ -86,7 +85,7 @@ public sealed class SqlServerInboxStore : IInboxStore
         command.Parameters.Add("@Cutoff", SqlDbType.DateTimeOffset).Value = Cutoff();
 
         var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return Convert.ToInt32(result) == 1;
+        return Convert.ToInt32(result, CultureInfo.InvariantCulture) == 1;
     }
 
     /// <inheritdoc />
@@ -97,14 +96,15 @@ public sealed class SqlServerInboxStore : IInboxStore
     {
         ValidateKey(messageId);
 
-        var sql = $@"
+        var sql = $"""
             MERGE {_qualifiedTableName} WITH (HOLDLOCK) AS target
-            USING (SELECT @MessageId AS MessageId) AS source
-            ON target.MessageId = source.MessageId
+            USING (SELECT @MessageId AS [message_id]) AS source
+            ON target.[message_id] = source.[message_id]
             WHEN MATCHED THEN
-                UPDATE SET ProcessedAt = @ProcessedAt, ClaimedAt = NULL
+                UPDATE SET [processed_at] = @ProcessedAt, [claimed_at] = NULL
             WHEN NOT MATCHED THEN
-                INSERT (MessageId, ProcessedAt) VALUES (@MessageId, @ProcessedAt);";
+                INSERT ([message_id], [processed_at]) VALUES (@MessageId, @ProcessedAt);
+            """;
 
         using var connection = new SqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
@@ -137,13 +137,15 @@ public sealed class SqlServerInboxStore : IInboxStore
     }
 
     /// <summary>
-    /// Creates the schema and inbox table when they are missing.
-    /// A second call is a no-op when the table already matches this format.
-    /// An existing table with another shape throws <see cref="IncompatibleInboxSchemaException"/>.
+    /// Creates the schema, <c>schema_info</c>, and the inbox table when they are missing.
+    /// A second call is a no-op when the table is already format 7.
+    /// An existing table with another stamp throws <see cref="IncompatibleInboxSchemaException"/> and is not changed.
     /// </summary>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <remarks>
     /// Run this from a deploy step. Normal app startup should not call it.
+    /// <c>schema_info</c> is created only when it is missing, so the inbox and the event store
+    /// can be initialized in either order in the same schema.
     /// </remarks>
     public async Task InitializeSchemaAsync(CancellationToken cancellationToken = default)
     {
@@ -159,49 +161,29 @@ public sealed class SqlServerInboxStore : IInboxStore
         using (var schemaCmd = new SqlCommand(schemaSql, connection))
             await schemaCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
 
-        using (var existsCmd = new SqlCommand(
-            $"SELECT CASE WHEN OBJECT_ID(N'{SqlIdentifier.Literal(_qualifiedTableName)}', 'U') IS NULL THEN 0 ELSE 1 END",
-            connection))
+        using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            var exists = Convert.ToInt32(
-                await existsCmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false)) == 1;
-            if (exists)
+            await SqlServerInboxSchema.EnsureAsync(
+                connection, transaction, _schemaName, _tableName, cancellationToken).ConfigureAwait(false);
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            if (transaction.Connection is not null)
             {
-                var found = await ReadSchemaFormatAsync(connection, cancellationToken).ConfigureAwait(false);
-                if (string.Equals(found, UpgradableSchemaFormat, StringComparison.Ordinal))
+                try
                 {
-                    await UpgradeFromFormat1Async(connection, cancellationToken).ConfigureAwait(false);
-                    return;
+                    await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
                 }
-
-                var shapeOk = await HasCurrentShapeAsync(connection, cancellationToken).ConfigureAwait(false);
-                if (!string.Equals(found, CurrentSchemaFormat, StringComparison.Ordinal) || !shapeOk)
-                    throw new IncompatibleInboxSchemaException(_qualifiedTableName, found, CurrentSchemaFormat, !shapeOk);
-                return;
+                catch (Exception)
+                {
+                }
             }
+
+            throw;
         }
 
-        var pkName = SqlIdentifier.Quote("PK_" + _tableName);
-        var indexName = SqlIdentifier.Quote("IX_" + _tableName + "_ProcessedAt");
-        var sql = $@"
-            CREATE TABLE {_qualifiedTableName} (
-                MessageId NVARCHAR(256) NOT NULL,
-                ProcessedAt DATETIMEOFFSET(7) NULL,
-                ClaimedAt DATETIMEOFFSET(7) NULL,
-                CONSTRAINT {pkName} PRIMARY KEY CLUSTERED (MessageId)
-            );
-
-            CREATE NONCLUSTERED INDEX {indexName}
-            ON {_qualifiedTableName} (ProcessedAt);
-
-            EXEC sys.sp_addextendedproperty
-                @name = N'{SchemaFormatPropertyName}',
-                @value = N'{CurrentSchemaFormat}',
-                @level0type = N'SCHEMA', @level0name = N'{SqlIdentifier.Literal(_schemaName)}',
-                @level1type = N'TABLE',  @level1name = N'{SqlIdentifier.Literal(_tableName)}';";
-
-        using var command = new SqlCommand(sql, connection);
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         _logger?.LogInformation("Inbox schema initialized for {Table}", _qualifiedTableName);
     }
 
@@ -212,6 +194,8 @@ public sealed class SqlServerInboxStore : IInboxStore
     /// <returns>Whether the inbox schema matches, which stamp was found, and any missing objects.</returns>
     /// <remarks>
     /// This method does not create or change objects. Call it at startup.
+    /// The stamp is the <c>schema_info</c> row for component <c>inbox</c>.
+    /// A stamp that is not 7 is reported as the found format, and the missing list says to recreate the inbox table.
     /// <see cref="SchemaCheckResult.ThrowIfMismatch"/> throws when the result does not match.
     /// </remarks>
     public async Task<SchemaCheckResult> VerifySchemaAsync(CancellationToken cancellationToken = default)
@@ -219,34 +203,41 @@ public sealed class SqlServerInboxStore : IInboxStore
         using var connection = new SqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
         await SqlSchemaProbe.RequireViewDefinitionAsync(connection, _schemaName, cancellationToken).ConfigureAwait(false);
-
-        var missing = new List<string>();
-        string? found = null;
-        if (await SqlSchemaProbe.ExistsAsync(connection, _schemaName, _tableName, "U", cancellationToken).ConfigureAwait(false))
-            found = await SqlSchemaProbe.ReadStampAsync(connection, _schemaName, _tableName, SchemaFormatPropertyName, cancellationToken).ConfigureAwait(false);
-        else
-            missing.Add(_tableName);
-
-        return SqlSchemaProbe.Finish(CurrentSchemaFormat, found, missing);
+        var check = await SqlServerInboxSchema.CheckAsync(connection, _schemaName, _tableName, cancellationToken).ConfigureAwait(false);
+        return SchemaCheckResult.FromRead(SqlServerInboxSchema.FormatText(), check.FoundFormat, check.Problems);
     }
 
     /// <summary>
     /// Deletes rows older than <see cref="MessagingOptions.InboxDeduplicationWindow"/>.
+    /// Each pass deletes up to 1000 rows. A row another session has locked stays until a later call.
     /// </summary>
-    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <param name="cancellationToken">Cancellation token. A cancel between passes leaves rows already deleted.</param>
     /// <returns>The number of rows deleted.</returns>
     public async Task<int> PurgeExpiredAsync(CancellationToken cancellationToken = default)
     {
-        var sql = $"DELETE FROM {_qualifiedTableName} WHERE ProcessedAt < @Cutoff";
+        var sql = $"""
+            DELETE TOP (@BatchSize) FROM {_qualifiedTableName} WITH (ROWLOCK, READPAST)
+            WHERE [processed_at] < @Cutoff
+            """;
 
         using var connection = new SqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-        using var command = new SqlCommand(sql, connection);
-        command.Parameters.Add("@Cutoff", SqlDbType.DateTimeOffset).Value = Cutoff();
+        var cutoff = Cutoff();
+        var total = 0;
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            using var command = new SqlCommand(sql, connection);
+            command.Parameters.Add("@BatchSize", SqlDbType.Int).Value = SqlServerInboxSchema.PurgeBatchSize;
+            command.Parameters.Add("@Cutoff", SqlDbType.DateTimeOffset).Value = cutoff;
+            var deleted = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            total += deleted;
+            if (deleted < SqlServerInboxSchema.PurgeBatchSize)
+                break;
+        }
 
-        var deleted = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        _logger?.LogInformation("Purged {Count} expired inbox row(s) from {Table}", deleted, _qualifiedTableName);
-        return deleted;
+        _logger?.LogInformation("Purged {Count} expired inbox row(s) from {Table}", total, _qualifiedTableName);
+        return total;
     }
 
     /// <inheritdoc />
@@ -257,16 +248,16 @@ public sealed class SqlServerInboxStore : IInboxStore
         var lease = _messagingOptions.InboxClaimLease;
         var leaseCutoff = lease > TimeSpan.Zero ? now - lease : DateTimeOffset.MaxValue;
 
-        var sql = $@"
+        var sql = $"""
             DECLARE @processed DATETIMEOFFSET(7);
             DECLARE @claimed DATETIMEOFFSET(7);
-            SELECT @processed = ProcessedAt, @claimed = ClaimedAt
+            SELECT @processed = [processed_at], @claimed = [claimed_at]
             FROM {_qualifiedTableName} WITH (UPDLOCK, HOLDLOCK)
-            WHERE MessageId = @MessageId;
+            WHERE [message_id] = @MessageId;
 
             IF @@ROWCOUNT = 0
             BEGIN
-                INSERT INTO {_qualifiedTableName} (MessageId, ClaimedAt) VALUES (@MessageId, @Now);
+                INSERT INTO {_qualifiedTableName} ([message_id], [claimed_at]) VALUES (@MessageId, @Now);
                 SELECT 1;
                 RETURN;
             END
@@ -284,9 +275,10 @@ public sealed class SqlServerInboxStore : IInboxStore
             END
 
             UPDATE {_qualifiedTableName}
-            SET ClaimedAt = @Now, ProcessedAt = NULL
-            WHERE MessageId = @MessageId;
-            SELECT 1;";
+            SET [claimed_at] = @Now, [processed_at] = NULL
+            WHERE [message_id] = @MessageId;
+            SELECT 1;
+            """;
 
         using var connection = new SqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
@@ -300,7 +292,7 @@ public sealed class SqlServerInboxStore : IInboxStore
             command.Parameters.Add("@LeaseCutoff", SqlDbType.DateTimeOffset).Value = leaseCutoff;
             var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
             await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-            return Convert.ToInt32(result) == 1;
+            return Convert.ToInt32(result, CultureInfo.InvariantCulture) == 1;
         }
         catch
         {
@@ -313,36 +305,15 @@ public sealed class SqlServerInboxStore : IInboxStore
     public async Task ReleaseClaimAsync(string messageId, CancellationToken cancellationToken = default)
     {
         ValidateKey(messageId);
-        var sql = $@"
+        var sql = $"""
             DELETE FROM {_qualifiedTableName}
-            WHERE MessageId = @MessageId AND ProcessedAt IS NULL";
+            WHERE [message_id] = @MessageId AND [processed_at] IS NULL
+            """;
 
         using var connection = new SqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
         using var command = new SqlCommand(sql, connection);
         AddKey(command, messageId);
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    private async Task UpgradeFromFormat1Async(SqlConnection connection, CancellationToken cancellationToken)
-    {
-        var sql = $@"
-            ALTER TABLE {_qualifiedTableName} ALTER COLUMN ProcessedAt DATETIMEOFFSET(7) NULL;
-            IF NOT EXISTS (
-                SELECT 1 FROM sys.columns
-                WHERE object_id = OBJECT_ID(N'{SqlIdentifier.Literal(_qualifiedTableName)}') AND name = N'ClaimedAt')
-                ALTER TABLE {_qualifiedTableName} ADD ClaimedAt DATETIMEOFFSET(7) NULL;
-            IF EXISTS (
-                SELECT 1 FROM sys.extended_properties
-                WHERE major_id = OBJECT_ID(N'{SqlIdentifier.Literal(_qualifiedTableName)}')
-                  AND name = N'{SchemaFormatPropertyName}' AND minor_id = 0)
-                EXEC sys.sp_updateextendedproperty
-                    @name = N'{SchemaFormatPropertyName}',
-                    @value = N'{CurrentSchemaFormat}',
-                    @level0type = N'SCHEMA', @level0name = N'{SqlIdentifier.Literal(_schemaName)}',
-                    @level1type = N'TABLE', @level1name = N'{SqlIdentifier.Literal(_tableName)}';
-            ";
-        using var command = new SqlCommand(sql, connection);
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -363,78 +334,4 @@ public sealed class SqlServerInboxStore : IInboxStore
 
     private static void AddKey(SqlCommand command, string messageId)
         => command.Parameters.Add("@MessageId", SqlDbType.NVarChar, MaxKeyLength).Value = messageId;
-
-    private async Task<string?> ReadSchemaFormatAsync(SqlConnection connection, CancellationToken cancellationToken)
-    {
-        const string sql = """
-            SELECT CAST(value AS nvarchar(128))
-            FROM sys.extended_properties
-            WHERE major_id = OBJECT_ID(@Table)
-              AND name = @Name
-              AND minor_id = 0
-            """;
-        using var command = new SqlCommand(sql, connection);
-        command.Parameters.Add("@Table", SqlDbType.NVarChar, 512).Value = _qualifiedTableName;
-        command.Parameters.Add("@Name", SqlDbType.NVarChar, 128).Value = SchemaFormatPropertyName;
-        var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return result is null or DBNull ? null : Convert.ToString(result);
-    }
-
-    private async Task<bool> HasCurrentShapeAsync(SqlConnection connection, CancellationToken cancellationToken)
-    {
-        const string sql = """
-            SELECT
-                COUNT(*) AS ColumnCount,
-                SUM(CASE WHEN c.name = N'MessageId'
-                          AND ty.name = N'nvarchar'
-                          AND c.max_length = 512
-                          AND c.is_nullable = 0
-                     THEN 1 ELSE 0 END) AS MessageIdOk,
-                SUM(CASE WHEN c.name = N'ProcessedAt'
-                          AND ty.name = N'datetimeoffset'
-                          AND c.scale = 7
-                          AND c.is_nullable = 1
-                     THEN 1 ELSE 0 END) AS ProcessedAtOk,
-                SUM(CASE WHEN c.name = N'ClaimedAt'
-                          AND ty.name = N'datetimeoffset'
-                          AND c.scale = 7
-                          AND c.is_nullable = 1
-                     THEN 1 ELSE 0 END) AS ClaimedAtOk
-            FROM sys.columns c
-            INNER JOIN sys.types ty ON c.user_type_id = ty.user_type_id
-            WHERE c.object_id = OBJECT_ID(@Table)
-            """;
-
-        using var command = new SqlCommand(sql, connection);
-        command.Parameters.Add("@Table", SqlDbType.NVarChar, 512).Value = _qualifiedTableName;
-        using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            return false;
-
-        var columnCount = reader.GetInt32(0);
-        var messageIdOk = reader.IsDBNull(1) ? 0 : reader.GetInt32(1);
-        var processedAtOk = reader.IsDBNull(2) ? 0 : reader.GetInt32(2);
-        var claimedAtOk = reader.IsDBNull(3) ? 0 : reader.GetInt32(3);
-        if (columnCount != 3 || messageIdOk != 1 || processedAtOk != 1 || claimedAtOk != 1)
-            return false;
-
-        await reader.CloseAsync().ConfigureAwait(false);
-
-        const string pkSql = """
-            SELECT COUNT(*)
-            FROM sys.indexes i
-            INNER JOIN sys.index_columns ic
-                ON ic.object_id = i.object_id AND ic.index_id = i.index_id
-            INNER JOIN sys.columns c
-                ON c.object_id = ic.object_id AND c.column_id = ic.column_id
-            WHERE i.object_id = OBJECT_ID(@Table)
-              AND i.is_primary_key = 1
-              AND ic.key_ordinal = 1
-              AND c.name = N'MessageId'
-            """;
-        using var pk = new SqlCommand(pkSql, connection);
-        pk.Parameters.Add("@Table", SqlDbType.NVarChar, 512).Value = _qualifiedTableName;
-        var pkCount = Convert.ToInt32(await pk.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false));
-        return pkCount == 1;
-    }
 }

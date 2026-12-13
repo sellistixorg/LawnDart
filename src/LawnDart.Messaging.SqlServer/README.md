@@ -15,3 +15,6 @@ The transport you registered stays.
 
 Call `InitializeSqlInboxStoreAsync` from a deploy or admin step. See
 [Schema initialization](https://github.com/sellistixorg/LawnDart/blob/main/docs/SCHEMA_INITIALIZATION.md).
+
+The table name defaults to `inbox`. Format 7 is stamped in `schema_info`.
+An older inbox table must be recreated.
