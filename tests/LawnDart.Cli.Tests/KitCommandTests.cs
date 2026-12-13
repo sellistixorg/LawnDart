@@ -283,6 +283,36 @@ public sealed class KitCommandTests
     }
 
     [Fact]
+    public void Null_manifest_entry_exits_1()
+    {
+        using var dir = new TempRepo();
+        Directory.CreateDirectory(Path.Combine(dir.Path, ".lawndart"));
+        File.WriteAllText(Path.Combine(dir.Path, ".lawndart", "kit.json"), """{"files":[null]}""");
+        Assert.Equal(1, Run(["kit", "update", "--path", dir.Path], out _, out var stderr));
+        Assert.Contains("null file entry", stderr, StringComparison.Ordinal);
+        Assert.False(Directory.Exists(Path.Combine(dir.Path, "lawndart")));
+    }
+
+    [Fact]
+    public void Manifest_path_outside_the_target_exits_1_and_changes_nothing()
+    {
+        using var dir = new TempRepo();
+        Assert.Equal(0, Run(["kit", "init", "--agents-md", "--path", dir.Path], out _, out _));
+        var outsideName = "lawndart-outside-" + Guid.NewGuid().ToString("N") + ".md";
+        var outside = Path.Combine(Directory.GetParent(dir.Path)!.FullName, outsideName);
+        File.WriteAllText(outside, "keep\n");
+        try
+        {
+            AssertOutsidePathRejected(dir.Path, "../" + outsideName, outside);
+            AssertOutsidePathRejected(dir.Path, outside.Replace('\\', '/'), outside);
+        }
+        finally
+        {
+            File.Delete(outside);
+        }
+    }
+
+    [Fact]
     public void Init_skips_an_existing_user_file_and_a_deleted_section()
     {
         using var dir = new TempRepo();
@@ -340,6 +370,87 @@ public sealed class KitCommandTests
         Assert.Contains("removed lawndart/retired.md", stdout, StringComparison.Ordinal);
         Assert.Equal("user changed\n", File.ReadAllText(edited));
         Assert.Contains("no longer in the kit", stderr, StringComparison.Ordinal);
+        Assert.DoesNotContain(ReadManifest(dir.Path).Files, file => file.Path == "lawndart/retired.md");
+
+        var kept = ReadManifest(dir.Path).Files.Single(file => file.Path == "lawndart/retired-edited.md");
+        Assert.Equal("retired", kept.Kind);
+        Assert.Equal(editedHash, kept.Sha256);
+
+        Assert.Equal(2, Run(["kit", "update", "--path", dir.Path], out _, out var again));
+        Assert.Contains("lawndart/retired-edited.md", again, StringComparison.Ordinal);
+        Assert.Equal("user changed\n", File.ReadAllText(edited));
+        Assert.Equal("retired", ReadManifest(dir.Path).Files.Single(file => file.Path == "lawndart/retired-edited.md").Kind);
+
+        File.Delete(edited);
+        Assert.Equal(0, Run(["kit", "update", "--path", dir.Path], out _, out var afterDelete));
+        Assert.DoesNotContain("retired-edited", afterDelete, StringComparison.Ordinal);
+        Assert.DoesNotContain(ReadManifest(dir.Path).Files, file => file.Path == "lawndart/retired-edited.md");
+    }
+
+    [Fact]
+    public void Update_force_removes_an_edited_file_that_left_the_kit()
+    {
+        using var dir = new TempRepo();
+        SeedDroppedEdit(dir.Path, out var edited);
+        Assert.Equal(0, Run(["kit", "update", "--force", "--path", dir.Path], out var stdout, out var stderr));
+        Assert.False(File.Exists(edited));
+        Assert.Contains("removed lawndart/retired-edited.md", stdout, StringComparison.Ordinal);
+        Assert.DoesNotContain("retired-edited", stderr, StringComparison.Ordinal);
+        Assert.DoesNotContain(ReadManifest(dir.Path).Files, file => file.Path == "lawndart/retired-edited.md");
+    }
+
+    private static void AssertOutsidePathRejected(string root, string relativePath, string outside)
+    {
+        var manifestPath = Path.Combine(root, ".lawndart", "kit.json");
+        var original = File.ReadAllText(manifestPath);
+        var injected = original.Replace(
+            """
+            "files": [
+            """,
+            $$"""
+            "files": [
+                {
+                  "path": "{{relativePath}}",
+                  "sha256": "abc",
+                  "kind": "file"
+                },
+            """,
+            StringComparison.Ordinal);
+        File.WriteAllText(manifestPath, injected);
+        var before = Snapshot(root);
+        Assert.Equal(1, Run(["kit", "update", "--path", root], out _, out var stderr));
+        Assert.Contains("not inside the target folder", stderr, StringComparison.Ordinal);
+        Assert.Equal("keep\n", File.ReadAllText(outside));
+        var after = Snapshot(root);
+        Assert.Equal(before.Count, after.Count);
+        foreach (var pair in before)
+            Assert.Equal(pair.Value, after[pair.Key]);
+        File.WriteAllText(manifestPath, original);
+    }
+
+    private static void SeedDroppedEdit(string root, out string edited)
+    {
+        Assert.Equal(0, Run(["kit", "init", "--agents-md", "--path", root], out _, out _));
+        edited = Path.Combine(root, "lawndart", "retired-edited.md");
+        File.WriteAllText(edited, "original\n");
+        var editedHash = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes("original\n"))).ToLowerInvariant();
+        File.WriteAllText(edited, "user changed\n");
+        var manifestPath = Path.Combine(root, ".lawndart", "kit.json");
+        var json = File.ReadAllText(manifestPath);
+        json = json.Replace(
+            """
+            "files": [
+            """,
+            $$"""
+            "files": [
+                {
+                  "path": "lawndart/retired-edited.md",
+                  "sha256": "{{editedHash}}",
+                  "kind": "file"
+                },
+            """,
+            StringComparison.Ordinal);
+        File.WriteAllText(manifestPath, json);
     }
 
     private static void AssertMarked(string path)

@@ -39,7 +39,7 @@ Running init again, with the same flags and no edits, does not change those file
 
 ## update
 
-`lawndart kit update` reads `.lawndart/kit.json`. It rewrites owned files whose bytes still match the recorded hash, and it replaces marked sections that still match. If you edited an owned file, the tool leaves it and prints the path. `--force` overwrites those files. `--path` selects the directory.
+`lawndart kit update` reads `.lawndart/kit.json`. It rewrites owned files whose bytes still match the recorded hash, and it replaces marked sections that still match. If you edited an owned file, the tool leaves it and prints the path. `--force` overwrites those files. A file that is no longer in the kit is deleted when it still matches. An edited file that left the kit stays on disk, is kept in `kit.json` as `retired`, and is printed again on each update until you delete it or pass `--force`. `--path` selects the directory.
 
 ## Exit codes
 

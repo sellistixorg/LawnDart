@@ -281,6 +281,9 @@ internal static class KitCommand
         Reads .lawndart/kit.json and rewrites files the tool owns.
         A file whose current hash differs from the recorded hash is left in place
         unless --force is given. The command prints each skipped path.
+        A file that is no longer in the kit is deleted when it still matches.
+        An edited file that left the kit stays, is kept in kit.json as retired,
+        and is printed again on each update until you delete it or pass --force.
 
         """;
 }

@@ -109,7 +109,7 @@ internal static class KitInstaller
         Dictionary<string, KitFileRecord> previousFiles;
         try
         {
-            previousFiles = IndexFiles(previous?.Files);
+            previousFiles = IndexFiles(root, previous?.Files);
         }
         catch (InvalidDataException ex)
         {
@@ -146,7 +146,7 @@ internal static class KitInstaller
         }
 
         if (updating && previous is not null)
-            skipped += RetireStale(root, previous.Files, plannedPaths, stdout, stderr);
+            skipped += RetireStale(root, previous.Files, plannedPaths, force, records, stdout, stderr);
 
         var manifest = new KitManifest
         {
@@ -301,13 +301,15 @@ internal static class KitInstaller
         string root,
         List<KitFileRecord> previous,
         HashSet<string> plannedPaths,
+        bool force,
+        List<KitFileRecord> records,
         TextWriter stdout,
         TextWriter stderr)
     {
         var skipped = 0;
         foreach (var prior in previous)
         {
-            if (string.IsNullOrWhiteSpace(prior.Path) || plannedPaths.Contains(prior.Path) || prior.Kind == "section")
+            if (prior is null || string.IsNullOrWhiteSpace(prior.Path) || plannedPaths.Contains(prior.Path) || prior.Kind == "section")
                 continue;
 
             var full = Path.Combine(root, prior.Path.Replace('/', Path.DirectorySeparatorChar));
@@ -315,7 +317,7 @@ internal static class KitInstaller
                 continue;
 
             var current = ReadOwnedText(full);
-            if (Hash(current) == prior.Sha256)
+            if (force || Hash(current) == prior.Sha256)
             {
                 File.Delete(full);
                 stdout.WriteLine($"removed {prior.Path}");
@@ -323,7 +325,13 @@ internal static class KitInstaller
             }
 
             skipped++;
-            stderr.WriteLine($"left {prior.Path}: edited since the last write, and this file is no longer in the kit.");
+            stderr.WriteLine($"left {prior.Path}: edited since the last write, and this file is no longer in the kit. Pass --force to remove it.");
+            records.Add(new KitFileRecord
+            {
+                Path = prior.Path,
+                Sha256 = prior.Sha256,
+                Kind = "retired",
+            });
         }
 
         return skipped;
@@ -363,7 +371,7 @@ internal static class KitInstaller
         return Normalize(KitLinks.Rewrite(text, repoDirectory, installDirectory, gitRef));
     }
 
-    private static Dictionary<string, KitFileRecord> IndexFiles(List<KitFileRecord>? files)
+    private static Dictionary<string, KitFileRecord> IndexFiles(string root, List<KitFileRecord>? files)
     {
         var index = new Dictionary<string, KitFileRecord>(StringComparer.Ordinal);
         if (files is null)
@@ -371,8 +379,11 @@ internal static class KitInstaller
 
         foreach (var file in files)
         {
+            if (file is null)
+                throw new InvalidDataException("kit.json has a null file entry.");
             if (string.IsNullOrWhiteSpace(file.Path))
                 throw new InvalidDataException("kit.json has a file entry with no path.");
+            EnsureInsideTarget(root, file.Path);
             if (string.IsNullOrWhiteSpace(file.Sha256))
                 throw new InvalidDataException($"kit.json entry '{file.Path}' has no sha256.");
             if (!index.TryAdd(file.Path, file))
@@ -380,6 +391,32 @@ internal static class KitInstaller
         }
 
         return index;
+    }
+
+    private static void EnsureInsideTarget(string root, string relativePath)
+    {
+        if (Path.IsPathRooted(relativePath))
+            throw new InvalidDataException($"kit.json path '{relativePath}' is not inside the target folder.");
+
+        var rootFull = Path.GetFullPath(root);
+        string full;
+        try
+        {
+            full = Path.GetFullPath(Path.Combine(rootFull, relativePath.Replace('/', Path.DirectorySeparatorChar)));
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            throw new InvalidDataException($"kit.json path '{relativePath}' is not inside the target folder.");
+        }
+
+        var relative = Path.GetRelativePath(rootFull, full);
+        if (relative == "."
+            || Path.IsPathRooted(relative)
+            || relative == ".."
+            || relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+        {
+            throw new InvalidDataException($"kit.json path '{relativePath}' is not inside the target folder.");
+        }
     }
 
     internal static bool TryExtract(string text, out string section, out int start, out int length)
@@ -499,6 +536,6 @@ internal sealed class KitFileRecord
     /// <summary>SHA-256 hex of the owned text.</summary>
     public string Sha256 { get; set; } = "";
 
-    /// <summary><c>file</c> for a whole file, <c>section</c> for a marked region.</summary>
+    /// <summary><c>file</c> for a whole file, <c>section</c> for a marked region, <c>retired</c> for an edited file that left the kit.</summary>
     public string Kind { get; set; } = "file";
 }
