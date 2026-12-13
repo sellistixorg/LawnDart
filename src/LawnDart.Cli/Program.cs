@@ -1,7 +1,7 @@
 namespace LawnDart.Cli;
 
 /// <summary>Entry point for the <c>lawndart</c> tool.</summary>
-public static class Program
+internal static class Program
 {
     /// <summary>Runs the tool and returns the process exit code.</summary>
     /// <param name="args">Command line arguments.</param>

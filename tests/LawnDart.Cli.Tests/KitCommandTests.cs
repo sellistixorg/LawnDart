@@ -144,9 +144,11 @@ public sealed class KitCommandTests
         File.WriteAllText(skill, File.ReadAllText(skill) + "\nUser edit.\n");
         var edited = File.ReadAllText(skill);
 
-        var code = Run(["kit", "update", "--path", dir.Path], out var stdout, out _);
+        var code = Run(["kit", "update", "--path", dir.Path], out var stdout, out var stderr);
         Assert.Equal(2, code);
         Assert.Contains("skipped lawndart/skills/lawndart-tenancy/SKILL.md", stdout, StringComparison.Ordinal);
+        Assert.Contains("edited since the last write", stderr, StringComparison.Ordinal);
+        Assert.Contains("--force", stderr, StringComparison.Ordinal);
         Assert.Equal(edited, File.ReadAllText(skill));
 
         Assert.Equal(0, Run(["kit", "update", "--force", "--path", dir.Path], out _, out _));
@@ -206,8 +208,138 @@ public sealed class KitCommandTests
             .ToArray();
         Assert.Equal(expected, actual);
 
-        var spec = File.ReadAllText(Path.Combine(repo, "build-kit", "SLICE_SPEC.md"));
-        Assert.Equal(spec, File.ReadAllText(Path.Combine(dir.Path, "lawndart", "build-kit", "SLICE_SPEC.md")));
+        Assert.Contains("specVersion", File.ReadAllText(Path.Combine(dir.Path, "lawndart", "build-kit", "SLICE_SPEC.md")), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Help_flag_with_extra_arguments_prints_help()
+    {
+        Assert.Equal(0, Run(["--help", "extra"], out var stdout, out var stderr));
+        Assert.Contains("kit init", stdout, StringComparison.Ordinal);
+        Assert.DoesNotContain("Unknown command", stderr, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Path_equals_form_and_recorded_hash_match_the_file()
+    {
+        using var dir = new TempRepo();
+        Assert.Equal(0, Run(["kit", "init", "--agents-md", "--path=" + dir.Path], out _, out _));
+        var skill = Path.Combine(dir.Path, "lawndart", "skills", "lawndart-host-setup", "SKILL.md");
+        var hash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(skill))).ToLowerInvariant();
+        var record = ReadManifest(dir.Path).Files.Single(file => file.Path == "lawndart/skills/lawndart-host-setup/SKILL.md");
+        Assert.Equal(hash, record.Sha256);
+        Assert.Contains(
+            "https://github.com/sellistixorg/LawnDart/blob/main/docs/",
+            File.ReadAllText(Path.Combine(dir.Path, "lawndart", "skills", "BUILD_KIT.md")),
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Installed_relative_links_resolve()
+    {
+        using var dir = new TempRepo();
+        Assert.Equal(0, Run(["kit", "init", "--claude", "--cursor", "--copilot", "--agents-md", "--path", dir.Path], out _, out _));
+        var link = new System.Text.RegularExpressions.Regex(@"\[[^\]]*\]\(([^)]+)\)");
+        foreach (var file in Directory.GetFiles(dir.Path, "*.md", SearchOption.AllDirectories))
+        {
+            var text = File.ReadAllText(file);
+            foreach (System.Text.RegularExpressions.Match match in link.Matches(text))
+            {
+                var target = match.Groups[1].Value.Split('#')[0];
+                if (target.Length == 0 || target.StartsWith("http://", StringComparison.Ordinal) || target.StartsWith("https://", StringComparison.Ordinal) || target.StartsWith("mailto:", StringComparison.Ordinal))
+                    continue;
+
+                var resolved = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(file)!, target));
+                Assert.True(File.Exists(resolved) || Directory.Exists(resolved), $"{file} -> {target}");
+            }
+        }
+    }
+
+    [Fact]
+    public void Init_preserves_crlf_in_an_existing_shared_file()
+    {
+        using var dir = new TempRepo();
+        var agents = Path.Combine(dir.Path, "AGENTS.md");
+        File.WriteAllText(agents, "# Notes\r\n\r\nKeep this.\r\n");
+        Assert.Equal(0, Run(["kit", "init", "--agents-md", "--path", dir.Path], out _, out _));
+        var bytes = File.ReadAllBytes(agents);
+        var text = System.Text.Encoding.UTF8.GetString(bytes);
+        Assert.Contains("\r\n", text, StringComparison.Ordinal);
+        Assert.StartsWith("# Notes\r\n\r\nKeep this.\r\n", text, StringComparison.Ordinal);
+        Assert.Contains("<!-- lawndart-kit:begin -->", text, StringComparison.Ordinal);
+        Assert.Equal(0, Run(["kit", "init", "--agents-md", "--path", dir.Path], out var stdout, out _));
+        Assert.Contains("unchanged AGENTS.md", stdout, StringComparison.Ordinal);
+        Assert.Equal(bytes, File.ReadAllBytes(agents));
+    }
+
+    [Fact]
+    public void Bad_manifest_exits_1()
+    {
+        using var dir = new TempRepo();
+        Directory.CreateDirectory(Path.Combine(dir.Path, ".lawndart"));
+        File.WriteAllText(Path.Combine(dir.Path, ".lawndart", "kit.json"), """{"files":[{"path":null}]}""");
+        Assert.Equal(1, Run(["kit", "update", "--path", dir.Path], out _, out var stderr));
+        Assert.Contains("no path", stderr, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Init_skips_an_existing_user_file_and_a_deleted_section()
+    {
+        using var dir = new TempRepo();
+        var skill = Path.Combine(dir.Path, "lawndart", "skills", "lawndart-tenancy", "SKILL.md");
+        Directory.CreateDirectory(Path.GetDirectoryName(skill)!);
+        File.WriteAllText(skill, "user skill\n");
+        Assert.Equal(2, Run(["kit", "init", "--agents-md", "--path", dir.Path], out _, out var stderr));
+        Assert.Contains("a file you wrote is already at that path", stderr, StringComparison.Ordinal);
+        Assert.Equal("user skill\n", File.ReadAllText(skill));
+
+        using var shared = new TempRepo();
+        Assert.Equal(0, Run(["kit", "init", "--agents-md", "--path", shared.Path], out _, out _));
+        File.WriteAllText(Path.Combine(shared.Path, "AGENTS.md"), "# Mine\n");
+        Assert.Equal(2, Run(["kit", "update", "--path", shared.Path], out _, out var updateError));
+        Assert.Contains("the marked section is missing", updateError, StringComparison.Ordinal);
+        Assert.Equal("# Mine\n", File.ReadAllText(Path.Combine(shared.Path, "AGENTS.md")));
+    }
+
+    [Fact]
+    public void Update_deletes_an_unchanged_file_that_left_the_kit_and_keeps_an_edit()
+    {
+        using var dir = new TempRepo();
+        Assert.Equal(0, Run(["kit", "init", "--agents-md", "--path", dir.Path], out _, out _));
+        var stale = Path.Combine(dir.Path, "lawndart", "retired.md");
+        File.WriteAllText(stale, "retired\n");
+        var hash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(stale))).ToLowerInvariant();
+        var edited = Path.Combine(dir.Path, "lawndart", "retired-edited.md");
+        File.WriteAllText(edited, "original\n");
+        var editedHash = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes("original\n"))).ToLowerInvariant();
+        File.WriteAllText(edited, "user changed\n");
+        var manifestPath = Path.Combine(dir.Path, ".lawndart", "kit.json");
+        var json = File.ReadAllText(manifestPath);
+        json = json.Replace(
+            """
+            "files": [
+            """,
+            $$"""
+            "files": [
+                {
+                  "path": "lawndart/retired.md",
+                  "sha256": "{{hash}}",
+                  "kind": "file"
+                },
+                {
+                  "path": "lawndart/retired-edited.md",
+                  "sha256": "{{editedHash}}",
+                  "kind": "file"
+                },
+            """,
+            StringComparison.Ordinal);
+        File.WriteAllText(manifestPath, json);
+
+        Assert.Equal(2, Run(["kit", "update", "--path", dir.Path], out var stdout, out var stderr));
+        Assert.False(File.Exists(stale));
+        Assert.Contains("removed lawndart/retired.md", stdout, StringComparison.Ordinal);
+        Assert.Equal("user changed\n", File.ReadAllText(edited));
+        Assert.Contains("no longer in the kit", stderr, StringComparison.Ordinal);
     }
 
     private static void AssertMarked(string path)

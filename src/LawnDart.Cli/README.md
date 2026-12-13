@@ -17,4 +17,6 @@ Use `--source` when the package is in a local folder feed.
 `lawndart --version` prints the version.
 `lawndart kit --help` prints the flags and the exit codes.
 
+A link that points outside the installed kit is rewritten to GitHub. The release tag prefix is `v`. A height build is not a tag, so those links use `main`.
+
 The docs page is `docs/BUILD_KIT.md` in the LawnDart repository.

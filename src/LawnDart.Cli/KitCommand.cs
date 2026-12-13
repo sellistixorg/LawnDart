@@ -1,7 +1,7 @@
 namespace LawnDart.Cli;
 
 /// <summary>Parses <c>lawndart</c> arguments and runs kit init or kit update.</summary>
-public static class KitCommand
+internal static class KitCommand
 {
     /// <summary>The command finished.</summary>
     public const int ExitOk = 0;
@@ -28,9 +28,15 @@ public static class KitCommand
         ArgumentNullException.ThrowIfNull(stdout);
         ArgumentNullException.ThrowIfNull(stderr);
 
-        if (args.Length == 0 || IsHelp(args[0]) && args.Length == 1)
+        if (args.Length == 0)
         {
             stdout.Write(RootHelp);
+            return ExitOk;
+        }
+
+        if (ContainsHelp(args))
+        {
+            stdout.Write(HelpFor(args));
             return ExitOk;
         }
 
@@ -174,6 +180,43 @@ public static class KitCommand
     }
 
     private static bool IsHelp(string arg) => arg is "--help" or "-h" or "help";
+
+    private static bool ContainsHelp(IReadOnlyList<string> args)
+    {
+        for (var i = 0; i < args.Count; i++)
+        {
+            if (args[i] == "--path" && i + 1 < args.Count)
+            {
+                i++;
+                continue;
+            }
+
+            if (args[i].StartsWith("--path=", StringComparison.Ordinal))
+                continue;
+
+            if (IsHelp(args[i]))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static string HelpFor(IReadOnlyList<string> args)
+    {
+        var kit = Array.IndexOf(args.ToArray(), "kit");
+        if (kit < 0)
+            return RootHelp;
+
+        for (var i = kit + 1; i < args.Count; i++)
+        {
+            if (args[i] == "init")
+                return InitHelp;
+            if (args[i] == "update")
+                return UpdateHelp;
+        }
+
+        return KitHelp;
+    }
 
     private const string RootHelp =
         """

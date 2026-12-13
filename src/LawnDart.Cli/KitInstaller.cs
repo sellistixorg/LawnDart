@@ -106,12 +106,21 @@ internal static class KitInstaller
                 targets.Add(target);
         }
 
-        var previousFiles = (previous?.Files ?? [])
-            .ToDictionary(file => file.Path, StringComparer.Ordinal);
+        Dictionary<string, KitFileRecord> previousFiles;
+        try
+        {
+            previousFiles = IndexFiles(previous?.Files);
+        }
+        catch (InvalidDataException ex)
+        {
+            stderr.WriteLine(ex.Message);
+            return KitCommand.ExitError;
+        }
 
         var planned = Plan(kit, targets);
         var skipped = 0;
         var records = new List<KitFileRecord>();
+        var plannedPaths = new HashSet<string>(planned.Select(file => file.RelativePath), StringComparer.Ordinal);
 
         foreach (var file in planned)
         {
@@ -122,6 +131,7 @@ internal static class KitInstaller
             if (outcome.Action == "skipped")
             {
                 skipped++;
+                stderr.WriteLine($"skipped {file.RelativePath}: {outcome.Reason} Pass --force to overwrite.");
                 if (prior is not null)
                     records.Add(prior);
                 continue;
@@ -130,10 +140,13 @@ internal static class KitInstaller
             records.Add(new KitFileRecord
             {
                 Path = file.RelativePath,
-                Sha256 = Hash(file.OwnedText),
+                Sha256 = Hash(outcome.StoredText),
                 Kind = file.Kind,
             });
         }
+
+        if (updating && previous is not null)
+            skipped += RetireStale(root, previous.Files, plannedPaths, stdout, stderr);
 
         var manifest = new KitManifest
         {
@@ -153,28 +166,27 @@ internal static class KitInstaller
 
     private static List<PlannedFile> Plan(IReadOnlyDictionary<string, string> kit, IReadOnlySet<string> targets)
     {
+        var gitRef = KitLinks.GitRef(EmbeddedKit.Version);
         var files = new List<PlannedFile>();
         foreach (var (key, text) in kit.OrderBy(pair => pair.Key, StringComparer.Ordinal))
         {
             var relative = "lawndart/" + key["kit/".Length..];
-            files.Add(new PlannedFile(relative, "file", Normalize(text), Normalize(text)));
+            var prepared = Prepare(key, relative, text, gitRef);
+            files.Add(new PlannedFile(relative, "file", prepared));
         }
 
         var skills = kit.Keys
             .Where(key => key.StartsWith("kit/skills/", StringComparison.Ordinal) && key.EndsWith("/SKILL.md", StringComparison.Ordinal))
             .OrderBy(key => key, StringComparer.Ordinal)
-            .Select(key => (Name: SkillName(key), Text: kit[key]))
+            .Select(key => (Key: key, Name: SkillName(key), Text: kit[key]))
             .ToList();
 
         if (targets.Contains("claude"))
         {
             foreach (var skill in skills)
             {
-                files.Add(new PlannedFile(
-                    $".claude/skills/{skill.Name}/SKILL.md",
-                    "file",
-                    Normalize(skill.Text),
-                    Normalize(skill.Text)));
+                var relative = $".claude/skills/{skill.Name}/SKILL.md";
+                files.Add(new PlannedFile(relative, "file", Prepare(skill.Key, relative, skill.Text, gitRef)));
             }
         }
 
@@ -182,15 +194,12 @@ internal static class KitInstaller
         {
             foreach (var skill in skills)
             {
-                files.Add(new PlannedFile(
-                    $".cursor/skills/{skill.Name}/SKILL.md",
-                    "file",
-                    Normalize(skill.Text),
-                    Normalize(skill.Text)));
+                var relative = $".cursor/skills/{skill.Name}/SKILL.md";
+                files.Add(new PlannedFile(relative, "file", Prepare(skill.Key, relative, skill.Text, gitRef)));
             }
 
             var rule = CursorRule();
-            files.Add(new PlannedFile(".cursor/rules/lawndart.mdc", "file", rule, rule));
+            files.Add(new PlannedFile(".cursor/rules/lawndart.mdc", "file", rule));
         }
 
         if (targets.Contains("copilot"))
@@ -198,26 +207,24 @@ internal static class KitInstaller
             foreach (var skill in skills)
             {
                 var body = StripFrontmatter(skill.Text);
-                var instructions = "---\napplyTo: \"**/*.cs\"\n---\n\n" + body.TrimStart('\n');
+                var relative = $".github/instructions/{skill.Name}.instructions.md";
+                var rewritten = KitLinks.Rewrite(body, "skills/" + skill.Name, ".github/instructions", gitRef);
+                var instructions = "---\napplyTo: \"**/*.cs\"\n---\n\n" + rewritten.TrimStart('\n');
                 if (!instructions.EndsWith('\n'))
                     instructions += "\n";
-                files.Add(new PlannedFile(
-                    $".github/instructions/{skill.Name}.instructions.md",
-                    "file",
-                    instructions,
-                    instructions));
+                files.Add(new PlannedFile(relative, "file", instructions));
             }
         }
 
         if (targets.Contains("claude") || targets.Contains("cursor") || targets.Contains("copilot") || targets.Contains("agents-md"))
         {
-            var section = Section(kit["kit/build-kit/CONSUMER_AGENTS.md"]);
+            var section = Section(Prepare("kit/build-kit/CONSUMER_AGENTS.md", "lawndart/build-kit/CONSUMER_AGENTS.md", kit["kit/build-kit/CONSUMER_AGENTS.md"], gitRef));
             if (targets.Contains("claude"))
-                files.Add(new PlannedFile("CLAUDE.md", "section", section, section));
+                files.Add(new PlannedFile("CLAUDE.md", "section", section));
             if (targets.Contains("cursor") || targets.Contains("agents-md"))
-                files.Add(new PlannedFile("AGENTS.md", "section", section, section));
+                files.Add(new PlannedFile("AGENTS.md", "section", section));
             if (targets.Contains("copilot"))
-                files.Add(new PlannedFile(".github/copilot-instructions.md", "section", section, section));
+                files.Add(new PlannedFile(".github/copilot-instructions.md", "section", section));
         }
 
         return files
@@ -240,18 +247,21 @@ internal static class KitInstaller
         if (!File.Exists(fullPath))
         {
             WriteText(fullPath, desired);
-            return new WriteOutcome("wrote");
+            return new WriteOutcome("wrote", null, desired);
         }
 
-        var current = File.ReadAllText(fullPath).Replace("\r\n", "\n", StringComparison.Ordinal);
+        var current = ReadOwnedText(fullPath);
         if (current == desired)
-            return new WriteOutcome("unchanged");
+            return new WriteOutcome("unchanged", null, desired);
 
-        if (!force && (recordedHash is null || Hash(current) != recordedHash))
-            return new WriteOutcome("skipped");
+        if (!force && recordedHash is null)
+            return new WriteOutcome("skipped", "a file you wrote is already at that path.", desired);
+
+        if (!force && Hash(current) != recordedHash)
+            return new WriteOutcome("skipped", "edited since the last write.", desired);
 
         WriteText(fullPath, desired);
-        return new WriteOutcome("wrote");
+        return new WriteOutcome("wrote", null, desired);
     }
 
     private static WriteOutcome WriteSection(string fullPath, string desired, string? recordedHash, bool force)
@@ -259,31 +269,68 @@ internal static class KitInstaller
         if (!File.Exists(fullPath))
         {
             WriteText(fullPath, desired);
-            return new WriteOutcome("wrote");
+            return new WriteOutcome("wrote", null, desired);
         }
 
-        var text = File.ReadAllText(fullPath).Replace("\r\n", "\n", StringComparison.Ordinal);
+        var text = File.ReadAllText(fullPath);
+        var newline = text.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+        var desiredLocal = newline == "\n" ? desired : desired.Replace("\n", "\r\n", StringComparison.Ordinal);
         if (!TryExtract(text, out var section, out var start, out var length))
         {
             if (!force && recordedHash is not null)
-                return new WriteOutcome("skipped");
+                return new WriteOutcome("skipped", "the marked section is missing.", desiredLocal);
 
-            WriteText(fullPath, AppendSection(text, desired));
-            return new WriteOutcome("wrote");
+            WriteText(fullPath, AppendSection(text, desiredLocal, newline));
+            return new WriteOutcome("wrote", null, desiredLocal);
         }
 
-        if (section == desired)
-            return new WriteOutcome("unchanged");
+        if (section == desiredLocal)
+            return new WriteOutcome("unchanged", null, desiredLocal);
 
         if (!force && recordedHash is not null && Hash(section) != recordedHash)
-            return new WriteOutcome("skipped");
+            return new WriteOutcome("skipped", "edited since the last write.", desiredLocal);
 
         if (!force && recordedHash is null)
-            return new WriteOutcome("skipped");
+            return new WriteOutcome("skipped", "a file you wrote is already at that path.", desiredLocal);
 
-        WriteText(fullPath, string.Concat(text.AsSpan(0, start), desired, text.AsSpan(start + length)));
-        return new WriteOutcome("wrote");
+        WriteText(fullPath, string.Concat(text.AsSpan(0, start), desiredLocal, text.AsSpan(start + length)));
+        return new WriteOutcome("wrote", null, desiredLocal);
     }
+
+    private static int RetireStale(
+        string root,
+        List<KitFileRecord> previous,
+        HashSet<string> plannedPaths,
+        TextWriter stdout,
+        TextWriter stderr)
+    {
+        var skipped = 0;
+        foreach (var prior in previous)
+        {
+            if (string.IsNullOrWhiteSpace(prior.Path) || plannedPaths.Contains(prior.Path) || prior.Kind == "section")
+                continue;
+
+            var full = Path.Combine(root, prior.Path.Replace('/', Path.DirectorySeparatorChar));
+            if (!File.Exists(full))
+                continue;
+
+            var current = ReadOwnedText(full);
+            if (Hash(current) == prior.Sha256)
+            {
+                File.Delete(full);
+                stdout.WriteLine($"removed {prior.Path}");
+                continue;
+            }
+
+            skipped++;
+            stderr.WriteLine($"left {prior.Path}: edited since the last write, and this file is no longer in the kit.");
+        }
+
+        return skipped;
+    }
+
+    private static string ReadOwnedText(string fullPath)
+        => File.ReadAllText(fullPath).Replace("\r\n", "\n", StringComparison.Ordinal);
 
     private static void WriteText(string fullPath, string text)
     {
@@ -297,13 +344,42 @@ internal static class KitInstaller
         return Begin + "\n" + body + End + "\n";
     }
 
-    private static string AppendSection(string existing, string section)
+    private static string AppendSection(string existing, string section, string newline)
     {
         if (existing.Length == 0)
             return section;
 
-        var separator = existing.EndsWith('\n') ? "\n" : "\n\n";
+        var separator = existing.EndsWith('\n') ? newline : newline + newline;
         return existing + separator + section;
+    }
+
+    private static string Prepare(string resourceKey, string installRelative, string text, string gitRef)
+    {
+        var repoPath = resourceKey["kit/".Length..];
+        var slash = repoPath.LastIndexOf('/');
+        var repoDirectory = slash < 0 ? "" : repoPath[..slash];
+        var installSlash = installRelative.LastIndexOf('/');
+        var installDirectory = installSlash < 0 ? "" : installRelative[..installSlash];
+        return Normalize(KitLinks.Rewrite(text, repoDirectory, installDirectory, gitRef));
+    }
+
+    private static Dictionary<string, KitFileRecord> IndexFiles(List<KitFileRecord>? files)
+    {
+        var index = new Dictionary<string, KitFileRecord>(StringComparer.Ordinal);
+        if (files is null)
+            return index;
+
+        foreach (var file in files)
+        {
+            if (string.IsNullOrWhiteSpace(file.Path))
+                throw new InvalidDataException("kit.json has a file entry with no path.");
+            if (string.IsNullOrWhiteSpace(file.Sha256))
+                throw new InvalidDataException($"kit.json entry '{file.Path}' has no sha256.");
+            if (!index.TryAdd(file.Path, file))
+                throw new InvalidDataException($"kit.json lists '{file.Path}' more than once.");
+        }
+
+        return index;
     }
 
     internal static bool TryExtract(string text, out string section, out int start, out int length)
@@ -325,6 +401,8 @@ internal static class KitInstaller
         }
 
         var stop = end + End.Length;
+        if (stop < text.Length && text[stop] == '\r')
+            stop++;
         if (stop < text.Length && text[stop] == '\n')
             stop++;
 
@@ -391,9 +469,9 @@ internal static class KitInstaller
         return manifest;
     }
 
-    private sealed record PlannedFile(string RelativePath, string Kind, string OwnedText, string DiskText);
+    private sealed record PlannedFile(string RelativePath, string Kind, string OwnedText);
 
-    private sealed record WriteOutcome(string Action);
+    private sealed record WriteOutcome(string Action, string? Reason, string StoredText);
 }
 
 /// <summary>The <c>.lawndart/kit.json</c> record.</summary>
