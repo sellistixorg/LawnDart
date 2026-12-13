@@ -36,6 +36,8 @@ SQL Server does not. The pending and sent indexes are filtered on SQL Server
 and partial on Postgres. The predicates match.
 See [Position ranges](POSITION_RANGES.md).
 
+SQL Server and Postgres projection checkpoints keep the row on delete. The stored position becomes -1 and `leader_epoch` increases by 1. The in-memory checkpoint store removes the row. A later save can start again from the new position. SQL Server runs one copy of each projection for each node number with a session application lock. Postgres uses a session lock, and a lease row when the connection cannot hold a session lock. Both reject a checkpoint save whose epoch is older than the stored epoch.
+
 ## Related
 
 - [Backend selection](BACKEND_SELECTION.md)

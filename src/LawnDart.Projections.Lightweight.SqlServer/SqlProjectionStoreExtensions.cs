@@ -1,7 +1,8 @@
+using LawnDart;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
-using LawnDart;
 using LawnDart.Projections.Checkpoints;
+using LawnDart.Projections.Lightweight.Hosting;
 using LawnDart.Projections.Storage;
 
 namespace LawnDart.Projections.Lightweight.SqlServer;
@@ -12,62 +13,90 @@ namespace LawnDart.Projections.Lightweight.SqlServer;
 public static class SqlProjectionStoreExtensions
 {
     /// <summary>
-    /// Registers keyed SQL Server <see cref="IViewStore"/> and <see cref="ICheckpointStore"/>
-    /// for the specified bounded context, using schema-qualified tables.
+    /// Registers keyed SQL Server <see cref="IViewStore"/>, <see cref="ICheckpointStore"/>,
+    /// and, unless opted out, <see cref="IProjectionRunnerLock"/>.
     /// </summary>
     /// <remarks>
-    /// Call this <b>before</b> <c>WithProjections</c>.
-    /// When <paramref name="schemaName"/> is null or whitespace, the SQL schema defaults to
-    /// <paramref name="contextName"/>. Pass <c>"dbo"</c> explicitly
-    /// to keep that schema while still using a non-dbo dependency injection key.
-    /// <paramref name="contextName"/> is checked with <see cref="LawnDartNames"/>.
-    /// <para>
-    /// Call <see cref="InitializeSqlProjectionStoresAsync"/> from a deploy or admin step,
-    /// once per deploy, with a connection that can change the schema, so tables and indexes
-    /// exist before runners start.
-    /// </para>
+    /// Call this before <c>WithProjections</c>. When <paramref name="schemaName"/> is null
+    /// or whitespace, the <c>default</c> context uses schema <c>lawndart</c> and any other
+    /// context uses its own name. Pass <c>dbo</c> to keep that schema.
+    /// <paramref name="configure"/> can set <see cref="SqlProjectionStoreOptions.EnableSingleRunnerLock"/>.
+    /// The single-runner lock is on unless that flag is set false.
+    /// The view store, the checkpoint store, and <see cref="IAtomicProjectionFlush"/> are one
+    /// <see cref="SqlProjectionStore"/>.
+    /// Call <see cref="InitializeSqlProjectionStoresAsync"/> from a deploy or admin
+    /// step, once per deploy, so the tables exist before runners start.
     /// </remarks>
     /// <param name="services">The service collection.</param>
     /// <param name="contextName">The bounded context name (dependency injection key).</param>
-    /// <param name="connectionString">SQL Server connection string.</param>
-    /// <param name="schemaName">
-    /// Optional SQL schema. Defaults to <paramref name="contextName"/> when null or empty.
-    /// </param>
+    /// <param name="connectionString">SQL Server connection string for reads and writes.</param>
+    /// <param name="schemaName">Optional schema. See the remarks for the default.</param>
+    /// <param name="configure">Optional override for lock and connection settings.</param>
     /// <returns>The service collection for chaining.</returns>
     public static IServiceCollection AddSqlProjectionStores(
         this IServiceCollection services,
         string contextName,
         string connectionString,
-        string? schemaName = null)
+        string? schemaName = null,
+        Action<SqlProjectionStoreOptions>? configure = null)
     {
         LawnDartNames.RequireContextName(services, contextName, nameof(contextName));
         if (string.IsNullOrWhiteSpace(connectionString))
             throw new ArgumentException("Connection string must not be null or whitespace.", nameof(connectionString));
 
-        var effectiveSchema = string.IsNullOrWhiteSpace(schemaName) ? contextName : schemaName;
+        var options = new SqlProjectionStoreOptions
+        {
+            ConnectionString = connectionString,
+            SchemaName = string.IsNullOrWhiteSpace(schemaName)
+                ? SqlServerProjectionSchema.SchemaForContext(contextName)
+                : schemaName
+        };
+        configure?.Invoke(options);
+        options.EnsureValid();
 
-        services.AddKeyedSingleton<IViewStore>(contextName, (sp, _) =>
+        services.AddKeyedSingleton(contextName, options);
+        services.AddKeyedSingleton<SqlViewStore>(contextName, (sp, _) =>
             new SqlViewStore(
-                connectionString,
+                options.ConnectionString!,
                 sp.GetService<ILogger<SqlViewStore>>(),
-                effectiveSchema));
-
-        services.AddKeyedSingleton<ICheckpointStore>(contextName, (sp, key) =>
+                options.SchemaName));
+        services.AddKeyedSingleton<SqlCheckpointStore>(contextName, (sp, key) =>
             new SqlCheckpointStore(
-                connectionString,
-                sp.GetRequiredKeyedService<IViewStore>(key!),
+                options.ConnectionString!,
+                sp.GetRequiredKeyedService<SqlViewStore>(key!),
                 sp.GetService<ILogger<SqlCheckpointStore>>(),
-                effectiveSchema));
+                options.SchemaName));
+        services.AddKeyedSingleton<SqlProjectionStore>(contextName, (sp, key) =>
+            new SqlProjectionStore(
+                sp.GetRequiredKeyedService<SqlViewStore>(key!),
+                sp.GetRequiredKeyedService<SqlCheckpointStore>(key!)));
+        services.AddKeyedSingleton<IViewStore>(contextName, (sp, key) =>
+            sp.GetRequiredKeyedService<SqlProjectionStore>(key!));
+        services.AddKeyedSingleton<ICheckpointStore>(contextName, (sp, key) =>
+            sp.GetRequiredKeyedService<SqlProjectionStore>(key!));
+        services.AddKeyedSingleton<IAtomicProjectionFlush>(contextName, (sp, key) =>
+            sp.GetRequiredKeyedService<SqlProjectionStore>(key!));
+
+        if (options.EnableSingleRunnerLock)
+        {
+            services.AddKeyedSingleton<IProjectionRunnerLock>(contextName, (sp, key) =>
+                new SqlProjectionRunnerLock(
+                    sp.GetRequiredKeyedService<SqlCheckpointStore>(key!),
+                    options,
+                    sp.GetService<ILogger<SqlProjectionRunnerLock>>()));
+        }
 
         return services;
     }
 
     /// <summary>
-    /// Initializes schema for the keyed SQL <see cref="IViewStore"/> and
-    /// <see cref="ICheckpointStore"/> registered by <see cref="AddSqlProjectionStores"/>.
+    /// Creates the keyed SQL Server view and checkpoint tables registered by
+    /// <see cref="AddSqlProjectionStores"/>.
     /// </summary>
     /// <remarks>
-    /// Run this from a deploy step. Normal app startup should not call it.
+    /// Run this from a deploy job, a migration step, or an admin tool, once per deploy.
+    /// Normal app startup should not call it. After the tables exist, a later call
+    /// does not create them again and leaves the rows.
     /// </remarks>
     /// <param name="services">Built service provider.</param>
     /// <param name="contextName">Bounded context dependency injection key.</param>
@@ -77,37 +106,17 @@ public static class SqlProjectionStoreExtensions
         string contextName,
         CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(contextName))
-            throw new ArgumentException("Context name must not be null or whitespace.", nameof(contextName));
-
-        var viewStore = services.GetRequiredKeyedService<IViewStore>(contextName);
-        var checkpointStore = services.GetRequiredKeyedService<ICheckpointStore>(contextName);
-
-        if (viewStore is not SqlViewStore sqlViewStore)
-        {
-            throw new InvalidOperationException(
-                $"Keyed IViewStore '{contextName}' is {viewStore.GetType().Name}, not SqlViewStore. " +
-                "Call AddSqlProjectionStores(contextName, connectionString) before InitializeSqlProjectionStoresAsync.");
-        }
-
-        if (checkpointStore is not SqlCheckpointStore sqlCheckpointStore)
-        {
-            throw new InvalidOperationException(
-                $"Keyed ICheckpointStore '{contextName}' is {checkpointStore.GetType().Name}, not SqlCheckpointStore. " +
-                "Call AddSqlProjectionStores(contextName, connectionString) before InitializeSqlProjectionStoresAsync.");
-        }
-
-        await sqlViewStore.InitializeSchemaAsync(cancellationToken).ConfigureAwait(false);
-        await sqlCheckpointStore.InitializeSchemaAsync(cancellationToken).ConfigureAwait(false);
+        var store = ResolveStore(services, contextName, nameof(InitializeSqlProjectionStoresAsync));
+        await store.InitializeSchemaAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
-    /// Reads the keyed SQL Server view and checkpoint tables registered by <see cref="AddSqlProjectionStores"/>.
+    /// Reads the keyed SQL Server projection schema registered by <see cref="AddSqlProjectionStores"/>.
     /// </summary>
     /// <param name="services">Built service provider.</param>
     /// <param name="contextName">Bounded context dependency injection key.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>A match when both tables exist. These stores have no format stamp.</returns>
+    /// <returns>Whether the projection schema matches format 7.</returns>
     /// <remarks>
     /// This method does not create or change objects. Call it at startup.
     /// <see cref="SchemaCheckResult.ThrowIfMismatch"/> throws when the result does not match.
@@ -117,40 +126,23 @@ public static class SqlProjectionStoreExtensions
         string contextName,
         CancellationToken cancellationToken = default)
     {
+        var store = ResolveStore(services, contextName, nameof(VerifySqlProjectionStoresAsync));
+        return await store.VerifySchemaAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static SqlProjectionStore ResolveStore(IServiceProvider services, string contextName, string caller)
+    {
         if (string.IsNullOrWhiteSpace(contextName))
             throw new ArgumentException("Context name must not be null or whitespace.", nameof(contextName));
 
-        var viewStore = services.GetRequiredKeyedService<IViewStore>(contextName);
-        var checkpointStore = services.GetRequiredKeyedService<ICheckpointStore>(contextName);
-
-        if (viewStore is not SqlViewStore sqlViewStore)
+        var views = services.GetRequiredKeyedService<IViewStore>(contextName);
+        if (views is not SqlProjectionStore store)
         {
             throw new InvalidOperationException(
-                $"Keyed IViewStore '{contextName}' is {viewStore.GetType().Name}, not SqlViewStore. " +
-                "Call AddSqlProjectionStores(contextName, connectionString) before VerifySqlProjectionStoresAsync.");
+                $"Keyed IViewStore '{contextName}' is {views.GetType().Name}, not SqlProjectionStore. " +
+                $"Call AddSqlProjectionStores before {caller}.");
         }
 
-        if (checkpointStore is not SqlCheckpointStore sqlCheckpointStore)
-        {
-            throw new InvalidOperationException(
-                $"Keyed ICheckpointStore '{contextName}' is {checkpointStore.GetType().Name}, not SqlCheckpointStore. " +
-                "Call AddSqlProjectionStores(contextName, connectionString) before VerifySqlProjectionStoresAsync.");
-        }
-
-        var views = await sqlViewStore.VerifySchemaAsync(cancellationToken).ConfigureAwait(false);
-        var checkpoints = await sqlCheckpointStore.VerifySchemaAsync(cancellationToken).ConfigureAwait(false);
-        if (views.Matches && checkpoints.Matches)
-            return views;
-
-        var missing = new List<string>(views.Missing.Count + checkpoints.Missing.Count);
-        foreach (var name in views.Missing)
-            missing.Add(name);
-        foreach (var name in checkpoints.Missing)
-        {
-            if (!missing.Contains(name, StringComparer.Ordinal))
-                missing.Add(name);
-        }
-
-        return new SchemaCheckResult(false, null, null, missing);
+        return store;
     }
 }

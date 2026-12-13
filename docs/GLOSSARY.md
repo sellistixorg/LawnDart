@@ -43,7 +43,7 @@ and optional projections. Not the same as multi-tenancy.
 
 The name starts with a letter or digit. Then letters, digits, `.`, `_`, or `-`, up to 63 characters. The spelling is kept. Uniqueness ignores case. The default context is `default`. `Default` is rejected. `LawnDartOptions.ValidateNames` (default true) turns the format check off. See [Stream IDs](STREAM_IDS.md).
 
-`AddSqlProjectionStores` (package `LawnDart.Projections.Lightweight.SqlServer`) uses the context name as the SQL Server schema when you omit the schema.
+`AddSqlProjectionStores` (package `LawnDart.Projections.Lightweight.SqlServer`) uses schema `lawndart` for the default context and the context name otherwise. Pass `schemaName` to choose a different schema, including `dbo`.
 
 ## C
 

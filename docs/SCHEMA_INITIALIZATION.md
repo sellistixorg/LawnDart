@@ -127,8 +127,16 @@ Recreate the inbox table.
 
 On Postgres, the view call and the checkpoint call each create
 `projection_views`, `projection_checkpoints`, `projection_runner_leases`, and
-`save_projection_flush`. SQL Server setup creates `ProjectionViews` and
-`ProjectionCheckpoints`.
+`save_projection_flush`. On SQL Server, either call creates `projection_views`,
+`projection_checkpoints`, and a `schema_info` row for component `projections`
+at format 7. `schema_info` is created only when it is missing, so the event
+store, the outbox, the inbox, and the projection stores can be initialized in
+any order in the same schema. An earlier layout, including `ProjectionViews`
+or `ProjectionCheckpoints` with no format 7 stamp, throws
+`IncompatibleProjectionSchemaException` and changes nothing. Recreate the
+projection tables. Views rebuild from the event log. The default schema is
+`lawndart` for the default context and the context name otherwise. Pass
+`schemaName: "dbo"` to keep `dbo`.
 
 `IOutboxWriter.InitializeSchemaAsync` is the shared outbox call.
 `InMemoryOutboxWriter.InitializeSchemaAsync` completes without a database.
@@ -246,12 +254,12 @@ need `USAGE` on the schema.
 | `SqlServerEventStore.VerifySchemaAsync`, `VerifySqlServerEventStoreAsync` | The `schema_info` stamp, position range settings, the tables, the sequences, `pk_events`, `ix_events_stream`, `ix_events_type`, `ix_events_tenant` (shared tenancy), `ix_streams_aggregate_type`, `ix_streams_stream_id`, `ix_stream_tags_stream`, `ix_event_tags_type`, the partition function and scheme when ranges are on, aligned indexes, `ensure_event_partitions` and its marker, and row compression. It reports missing ranges through the one that holds the newest position, and when those newest rows still sit in the last range. When many ranges are missing it names the first ones and how many more. A missing function or scheme is reported as itself. A format 7 database with an earlier table layout does not match, including one created before position ranges, and `InitializeSchemaAsync` asks you to recreate the database. |
 | `SqlServerOutboxWriter.VerifySchemaAsync` | Outbox stamp 7 in `schema_info`, the outbox table, `ix_outbox_pending`, and `ix_outbox_sent`. `SqlServerEventStore.VerifySchemaAsync` checks the same outbox objects. |
 | `SqlServerSnapshotStore.VerifySchemaAsync` | `event_snapshots` and `dcb_snapshots` |
-| `SqlViewStore.VerifySchemaAsync`, `SqlCheckpointStore.VerifySchemaAsync`, `VerifySqlProjectionStoresAsync` | `ProjectionViews` and `ProjectionCheckpoints` |
+| `SqlViewStore.VerifySchemaAsync`, `SqlCheckpointStore.VerifySchemaAsync`, `SqlProjectionStore.VerifySchemaAsync`, `VerifySqlProjectionStoresAsync` | Format 7 stamp in `schema_info` (component `projections`), `projection_views`, `projection_checkpoints`, `leader_epoch`, and `ix_projection_views_type_updated`. A stamp other than 7 asks you to recreate the projection tables. |
 | `SqlServerInboxStore.VerifySchemaAsync`, `VerifySqlInboxStoreAsync` | Inbox stamp 7 in `schema_info` (component `inbox`), the inbox table, and `ix_inbox_processed_at`. A stamp other than 7 asks you to recreate the inbox table. |
 
 A login that only reads needs a database user. Grant `VIEW DEFINITION` on
 the schema to that user. That grant shows the objects. The SQL Server event
-store, the outbox, and the inbox keep their format stamps in `schema_info`, so that user needs
+store, the outbox, the inbox, and the projection stores keep their format stamps in `schema_info`, so that user needs
 `SELECT` on that table. Without the schema grant, the check throws and
 says the login lacks permission to read the schema definition. When the
 schema is not there, the message says the schema does not exist, or the

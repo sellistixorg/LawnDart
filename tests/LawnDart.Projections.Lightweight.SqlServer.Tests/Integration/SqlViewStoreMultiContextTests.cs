@@ -36,8 +36,8 @@ public class SqlViewStoreMultiContextTests : IAsyncLifetime
 
         await store.InitializeSchemaAsync();
 
-        Assert.True(await TableExistsAsync("ordering", "ProjectionViews"));
-        Assert.False(await TableExistsAsync("dbo", "ProjectionViews"));
+        Assert.True(await TableExistsAsync("ordering", "projection_views"));
+        Assert.False(await TableExistsAsync("dbo", "projection_views"));
     }
 
     [Fact]
@@ -49,29 +49,29 @@ public class SqlViewStoreMultiContextTests : IAsyncLifetime
         await storeOrdering.InitializeSchemaAsync();
         await storeContext2.InitializeSchemaAsync();
 
-        Assert.True(await TableExistsAsync("ordering", "ProjectionViews"));
-        Assert.True(await TableExistsAsync("context2", "ProjectionViews"));
+        Assert.True(await TableExistsAsync("ordering", "projection_views"));
+        Assert.True(await TableExistsAsync("context2", "projection_views"));
     }
 
 
     [Fact]
-    public async Task DefaultCtor_CreatesDboProjectionViews()
+    public async Task DefaultCtor_CreatesLawndartProjectionViews()
     {
         var store = new SqlViewStore(_connectionString);
 
         await store.InitializeSchemaAsync();
 
-        Assert.True(await TableExistsAsync("dbo", "ProjectionViews"));
+        Assert.True(await TableExistsAsync("lawndart", "projection_views"));
     }
 
     [Fact]
-    public async Task WhitespaceSchemaName_DefaultsToDbo()
+    public async Task WhitespaceSchemaName_DefaultsToLawndart()
     {
         var store = new SqlViewStore(_connectionString, schemaName: "   ");
 
         await store.InitializeSchemaAsync();
 
-        Assert.True(await TableExistsAsync("dbo", "ProjectionViews"));
+        Assert.True(await TableExistsAsync("lawndart", "projection_views"));
     }
 
 

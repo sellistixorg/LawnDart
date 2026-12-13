@@ -3,7 +3,7 @@
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <PackageId>LawnDart.Projections.Lightweight.SqlServer</PackageId>
-    <Description>SQL Server view and checkpoint stores for LawnDart.Projections.Lightweight.</Description>
+    <Description>SQL Server view and checkpoint stores, and a single-runner lock, for LawnDart.Projections.Lightweight.</Description>
     <IsPackable>true</IsPackable>
   </PropertyGroup>
 
@@ -25,6 +25,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="LawnDart.Projections.Lightweight.SqlServer.Tests" />
+    <InternalsVisibleTo Include="LawnDart.Backends.Contract.Tests" />
   </ItemGroup>
 
 </Project>

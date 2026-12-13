@@ -17,8 +17,8 @@ namespace LawnDart.Projections.Lightweight.Tests.Integration;
 
 /// <summary>
 /// Rebuild round-trip against SQL stores (Testcontainers).
-/// Asserts that <c>ProjectionViews</c> / <c>ProjectionCheckpoints</c> rows are physically
-/// deleted, then rebuilt from scratch by <see cref="IProjectionAdmin.RebuildAsync"/>.
+/// Asserts that a rebuild clears <c>projection_views</c> and resets
+/// <c>projection_checkpoints</c>, then rebuilds the view from the event log.
 /// </summary>
 [Collection("SqlRebuild")]
 [Trait("Category", "Integration")]
@@ -62,7 +62,7 @@ public sealed class ProjectionRebuildSqlTests : IAsyncLifetime
         await using var conn = new SqlConnection(_cs);
         await conn.OpenAsync(ct);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT COUNT(*) FROM [dbo].[ProjectionViews] WHERE ProjectionType = @p";
+        cmd.CommandText = "SELECT COUNT(*) FROM [lawndart].[projection_views] WHERE projection_type = @p";
         cmd.Parameters.AddWithValue("@p", storageKey);
         return (long)(int)await cmd.ExecuteScalarAsync(ct)!;
     }
@@ -72,7 +72,7 @@ public sealed class ProjectionRebuildSqlTests : IAsyncLifetime
         await using var conn = new SqlConnection(_cs);
         await conn.OpenAsync(ct);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT COUNT(*) FROM [dbo].[ProjectionCheckpoints] WHERE ProjectionType = @p";
+        cmd.CommandText = "SELECT COUNT(*) FROM [lawndart].[projection_checkpoints] WHERE projection_type = @p AND last_position >= 0";
         cmd.Parameters.AddWithValue("@p", storageKey);
         return (long)(int)await cmd.ExecuteScalarAsync(ct)!;
     }
@@ -87,9 +87,9 @@ public sealed class ProjectionRebuildSqlTests : IAsyncLifetime
         var reg        = MakeCounterReg();
         var viewStore  = new SqlViewStore(_cs);
         var checkpoints = new SqlCheckpointStore(_cs, viewStore);
+        var store = new SqlProjectionStore(viewStore, checkpoints);
 
-        await viewStore.InitializeSchemaAsync(cts.Token);
-        await checkpoints.InitializeSchemaAsync(cts.Token);
+        await store.InitializeSchemaAsync(cts.Token);
 
         var eventStore = new InMemoryEventStore(options: new InMemoryEventStoreOptions { Tenancy = Tenancy.Single });
         var streamId   = $"Counter:{Guid.NewGuid()}";
@@ -102,10 +102,10 @@ public sealed class ProjectionRebuildSqlTests : IAsyncLifetime
 
         // 2. Run projection to steady state
         var runner1 = new LightweightProjectionRunnerService(
-            reg, eventStore, viewStore, checkpoints, new SingleNodePartitioningService(), AggressiveOptions);
+            reg, eventStore, store, store, new SingleNodePartitioningService(), AggressiveOptions);
         await runner1.StartAsync(CancellationToken.None);
         await ProjectionRunnerTestHarness.WaitForCheckpointAtLeastAsync(
-            checkpoints, reg.StorageKey, 4, TimeSpan.FromSeconds(30));
+            store, reg.StorageKey, 4, TimeSpan.FromSeconds(30));
         await runner1.StopAsync(cts.Token);
         runner1.Dispose();
 
@@ -116,8 +116,8 @@ public sealed class ProjectionRebuildSqlTests : IAsyncLifetime
         Assert.True(checkpointRowsBefore > 0, "Expected checkpoint rows after first run");
 
         // 4. Physically delete using the store APIs (verifies the SQL store implementations)
-        await viewStore.DeleteAllViewsAsync(reg.StorageKey, cts.Token);
-        await checkpoints.DeleteCheckpointAsync(reg.StorageKey, cancellationToken: cts.Token);
+        await store.DeleteAllViewsAsync(reg.StorageKey, cts.Token);
+        await store.DeleteCheckpointAsync(reg.StorageKey, cancellationToken: cts.Token);
 
         Assert.Equal(0, await CountViewRowsAsync(reg.StorageKey, cts.Token));
         Assert.Equal(0, await CountCheckpointRowsAsync(reg.StorageKey, cts.Token));
@@ -126,10 +126,10 @@ public sealed class ProjectionRebuildSqlTests : IAsyncLifetime
         var manager = new BoundedContextProjectionRunnerManager(
             [reg],
             r => new LightweightProjectionRunnerService(
-                r, eventStore, viewStore, checkpoints, new SingleNodePartitioningService(), AggressiveOptions));
+                r, eventStore, store, store, new SingleNodePartitioningService(), AggressiveOptions));
 
         var admin = new BoundedContextProjectionAdmin(
-            manager, checkpoints, viewStore,
+            manager, store, store,
             new ProjectionRegistrationCatalog([reg]),
             new SingleNodePartitioningService());
 
@@ -137,7 +137,7 @@ public sealed class ProjectionRebuildSqlTests : IAsyncLifetime
 
         // 6. Wait for runner (started by RebuildAsync) to reach checkpoint >= 5 (all 5 events)
         await ProjectionRunnerTestHarness.WaitForCheckpointAtLeastAsync(
-            checkpoints, reg.StorageKey, 5, TimeSpan.FromSeconds(30));
+            store, reg.StorageKey, 5, TimeSpan.FromSeconds(30));
 
         // 7. Assert rows physically re-created in SQL
         Assert.True(await CountViewRowsAsync(reg.StorageKey, cts.Token) > 0,
@@ -146,7 +146,7 @@ public sealed class ProjectionRebuildSqlTests : IAsyncLifetime
             "Expected checkpoint rows after rebuild");
 
         // 8. Assert view state is correct (count = 1+2+3+4+5 = 15)
-        var viewJson = await viewStore.GetViewAsync(reg.StorageKey, streamId, cts.Token);
+        var viewJson = await store.GetViewAsync(reg.StorageKey, streamId, cts.Token);
         Assert.NotNull(viewJson);
         var view = System.Text.Json.JsonSerializer.Deserialize<CounterView>(viewJson!, ProjectionViewJson.Read);
         Assert.Equal(15, view!.Count);

@@ -1,40 +1,123 @@
+using System.Collections.Concurrent;
+using System.Data;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Logging;
-using System.Text.Json;
 using LawnDart;
+using LawnDart.Projections;
 using LawnDart.Projections.Checkpoints;
+using LawnDart.Projections.Lightweight.Hosting;
 using LawnDart.Projections.Storage;
 using LawnDart.Sql;
 
 namespace LawnDart.Projections.Lightweight.SqlServer;
 
 /// <summary>
-/// SQL Server implementation of checkpoint storage.
+/// SQL Server checkpoint store. A save keeps the stored position when the new
+/// position is older. When this copy took the lead, the save also has to carry
+/// the epoch it started with.
 /// </summary>
-public class SqlCheckpointStore : ICheckpointStore
+public class SqlCheckpointStore : ICheckpointStore, IAtomicProjectionFlush
 {
     private readonly string _connectionString;
     private readonly ILogger<SqlCheckpointStore>? _logger;
-    private readonly string _tableName = "ProjectionCheckpoints";
     private readonly string _schemaName;
     private readonly string _qualifiedTableName;
-
-    internal string QualifiedTableName => _qualifiedTableName;
     private readonly IViewStore _viewStore;
+    private readonly ConcurrentDictionary<(string Type, int Node), long> _epochs = new();
+    private int _failNextFlush;
 
+    /// <summary>
+    /// Runs after the checkpoint reset and before the view delete, inside the
+    /// same transaction. Tests use this to save from a waiting copy in that gap.
+    /// </summary>
+    internal Func<SqlConnection, SqlTransaction, CancellationToken, Task>? BeforeDeletingViews { get; set; }
+
+    /// <summary>Schema-qualified <c>projection_checkpoints</c> table.</summary>
+    internal string QualifiedTableName => _qualifiedTableName;
+
+    /// <summary>Schema that owns <c>projection_checkpoints</c>.</summary>
+    internal string SchemaName => _schemaName;
+
+    /// <summary>
+    /// Creates a checkpoint store. Call <see cref="InitializeSchemaAsync"/> from a deploy or admin step before the first write.
+    /// </summary>
+    /// <param name="connectionString">SQL Server connection string.</param>
+    /// <param name="viewStore">View store used for stream checkpoint reads and for view rows in a flush.</param>
+    /// <param name="logger">Optional logger.</param>
+    /// <param name="schemaName">
+    /// SQL schema that owns <c>projection_checkpoints</c>. Null or whitespace uses <c>lawndart</c>.
+    /// Pass <c>dbo</c> to keep that schema.
+    /// </param>
     public SqlCheckpointStore(
-        string connectionString, 
+        string connectionString,
         IViewStore viewStore,
         ILogger<SqlCheckpointStore>? logger = null,
-        string schemaName = "dbo")
+        string? schemaName = null)
     {
-        _connectionString    = connectionString ?? throw new ArgumentNullException(nameof(connectionString));
-        _viewStore           = viewStore ?? throw new ArgumentNullException(nameof(viewStore));
-        _logger              = logger;
-        _schemaName          = string.IsNullOrWhiteSpace(schemaName) ? "dbo" : schemaName;
-        _qualifiedTableName  = SqlIdentifier.Qualify(_schemaName, _tableName);
+        _connectionString = connectionString ?? throw new ArgumentNullException(nameof(connectionString));
+        _viewStore = viewStore ?? throw new ArgumentNullException(nameof(viewStore));
+        _logger = logger;
+        _schemaName = string.IsNullOrWhiteSpace(schemaName) ? SqlServerProjectionSchema.DefaultSchemaName : schemaName;
+        _qualifiedTableName = SqlIdentifier.Qualify(_schemaName, SqlServerProjectionSchema.CheckpointsTable);
     }
 
+    /// <summary>
+    /// Creates <c>projection_views</c>, <c>projection_checkpoints</c>, and the format 7 stamp when they are missing.
+    /// A later call leaves the rows.
+    /// </summary>
+    /// <remarks>
+    /// Run this from a deploy job, a migration step, or an admin tool, once per deploy.
+    /// Normal app startup should not call it. The same work runs from
+    /// <see cref="SqlViewStore.InitializeSchemaAsync"/>.
+    /// </remarks>
+    public async Task InitializeSchemaAsync(CancellationToken cancellationToken = default)
+    {
+        var connection = new SqlConnection(_connectionString);
+        await using var connectionDisposal = connection.ConfigureAwait(false);
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        await SqlServerProjectionSchema.EnsureAsync(connection, _schemaName, cancellationToken).ConfigureAwait(false);
+        _logger?.LogInformation("Initialized SQL Server projection schema {SchemaName}.", _schemaName);
+    }
+
+    /// <summary>
+    /// Reads <c>projection_views</c>, <c>projection_checkpoints</c>, and the <c>projections</c> stamp.
+    /// </summary>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>A match when the stamp is format 7 and the tables and index are present.</returns>
+    /// <remarks>
+    /// This method does not create or change objects. Call it at startup.
+    /// <see cref="SchemaCheckResult.ThrowIfMismatch"/> throws when the result does not match.
+    /// </remarks>
+    public async Task<SchemaCheckResult> VerifySchemaAsync(CancellationToken cancellationToken = default)
+    {
+        var connection = new SqlConnection(_connectionString);
+        await using var disposal = connection.ConfigureAwait(false);
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        return await SqlServerProjectionSchema.VerifyAsync(connection, _schemaName, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The next <see cref="SaveViewsAndCheckpointAsync"/> writes the views and then throws
+    /// before the checkpoint write. Both stay as they were. Used by tests.
+    /// </summary>
+    internal void FailNextFlushAfterViews() => Interlocked.Exchange(ref _failNextFlush, 1);
+
+    /// <summary>Remembers the epoch this copy must send on later checkpoint saves.</summary>
+    internal void BindLeaderEpoch(string projectionType, int nodeId, long epoch)
+        => _epochs[(projectionType, nodeId)] = epoch;
+
+    /// <summary>
+    /// Maps SQL error 51001 to <see cref="ProjectionLeadershipLostException"/>.
+    /// Any other error is returned unchanged.
+    /// </summary>
+    internal static Exception MapFlushException(Exception exception)
+    {
+        if (exception is SqlException { Number: 51001 } sql)
+            return new ProjectionLeadershipLostException(sql.Message, sql);
+        return exception;
+    }
+
+    /// <inheritdoc/>
     public async Task<ProjectionCheckpoint?> GetCheckpointAsync(
         string projectionType,
         int nodeId,
@@ -45,94 +128,56 @@ public class SqlCheckpointStore : ICheckpointStore
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
 
         var sql = $@"
-            SELECT ProjectionType, NodeId, LastSequencePosition, LastUpdated, TotalEventsProcessed
+            SELECT projection_type, node_id, last_position, last_updated, total_events
             FROM {_qualifiedTableName}
-            WHERE ProjectionType = @ProjectionType AND NodeId = @NodeId";
+            WHERE projection_type = @ProjectionType AND node_id = @NodeId AND last_position >= 0";
 
         var command = new SqlCommand(sql, connection);
         await using var commandDisposal = command.ConfigureAwait(false);
         command.Parameters.AddWithValue("@ProjectionType", projectionType);
         command.Parameters.AddWithValue("@NodeId", nodeId);
 
-        var reader = (await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false));
+        var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         await using var readerDisposal = reader.ConfigureAwait(false);
         if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            return new ProjectionCheckpoint
-            {
-                ProjectionType = reader.GetString(0),
-                NodeId = reader.GetInt32(1),
-                LastSequencePosition = reader.GetInt64(2),
-                LastUpdated = reader.GetDateTime(3),
-                TotalEventsProcessed = reader.GetInt64(4)
-            };
-        }
+            return ReadCheckpoint(reader);
 
         return null;
     }
 
+    /// <inheritdoc/>
     public async Task SaveCheckpointAsync(
         ProjectionCheckpoint checkpoint,
         CancellationToken cancellationToken = default)
     {
         const int maxRetries = 3;
-        int retryCount = 0;
-        
+        var retryCount = 0;
+
         while (retryCount < maxRetries)
         {
             try
             {
-                var connection = new SqlConnection(_connectionString);
-                await using var connectionDisposal = connection.ConfigureAwait(false);
-                await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+                await SaveViewsAndCheckpointAsync(
+                    checkpoint.ProjectionType,
+                    [],
+                    checkpoint,
+                    cancellationToken).ConfigureAwait(false);
 
-                // CRITICAL: LastSequencePosition must be monotonically increasing.
-                // Multiple projection instances on the same node process different streams with different sequence positions.
-                // We must use MAX to ensure the checkpoint only moves forward, never backward.
-                // TotalEventsProcessed is the actual count of events the coordinator read and sent (per-node, per-projection-type).
-                // Since there's only one coordinator per projection type per node, we can directly overwrite TotalEventsProcessed.
-                var sql = $@"
-                    MERGE {_qualifiedTableName} AS target
-                    USING (SELECT @ProjectionType AS ProjectionType, @NodeId AS NodeId) AS source
-                    ON (target.ProjectionType = source.ProjectionType AND target.NodeId = source.NodeId)
-                    WHEN MATCHED THEN
-                        UPDATE SET 
-                            -- Only update LastSequencePosition if new value is higher (ensures monotonic increase)
-                            LastSequencePosition = CASE 
-                                WHEN @LastSequencePosition > target.LastSequencePosition 
-                                THEN @LastSequencePosition 
-                                ELSE target.LastSequencePosition 
-                            END,
-                            LastUpdated = @LastUpdated,
-                            -- TotalEventsProcessed is the actual count from the coordinator (single source of truth)
-                            TotalEventsProcessed = @TotalEventsProcessed
-                    WHEN NOT MATCHED THEN
-                        INSERT (ProjectionType, NodeId, LastSequencePosition, LastUpdated, TotalEventsProcessed)
-                        VALUES (@ProjectionType, @NodeId, @LastSequencePosition, @LastUpdated, @TotalEventsProcessed);";
-
-                var command = new SqlCommand(sql, connection);
-                await using var commandDisposal = command.ConfigureAwait(false);
-                command.Parameters.AddWithValue("@ProjectionType", checkpoint.ProjectionType);
-                command.Parameters.AddWithValue("@NodeId", checkpoint.NodeId);
-                command.Parameters.AddWithValue("@LastSequencePosition", checkpoint.LastSequencePosition);
-                command.Parameters.AddWithValue("@LastUpdated", checkpoint.LastUpdated);
-                command.Parameters.AddWithValue("@TotalEventsProcessed", checkpoint.TotalEventsProcessed);
-
-                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-                
                 if (_logger is not null)
                     SqlCheckpointStoreLog.CheckpointSaved(
                         _logger, checkpoint.ProjectionType, checkpoint.NodeId, checkpoint.LastSequencePosition);
-                return; // Success - exit retry loop
+                return;
+            }
+            catch (ProjectionLeadershipLostException)
+            {
+                throw;
             }
             catch (SqlException sqlEx) when (
-                (sqlEx.Number == 2 || sqlEx.Number == 10053) && 
+                (sqlEx.Number == 2 || sqlEx.Number == 10053) &&
                 retryCount < maxRetries - 1)
             {
-                // 2 = Timeout expired (connection pool exhausted)
-                // 10053 = Connection broken/reset
                 retryCount++;
-                var delay = TimeSpan.FromMilliseconds(50 * Math.Pow(2, retryCount)); // 100ms, 200ms, 400ms
+                var delay = TimeSpan.FromMilliseconds(50 * Math.Pow(2, retryCount));
                 if (_logger is not null)
                     SqlCheckpointStoreLog.CheckpointSaveRetry(
                         _logger, retryCount, maxRetries, checkpoint.ProjectionType, checkpoint.NodeId, delay.TotalMilliseconds);
@@ -144,11 +189,81 @@ public class SqlCheckpointStore : ICheckpointStore
                     SqlCheckpointStoreLog.CheckpointSaveFailed(
                         _logger, ex, checkpoint.ProjectionType, checkpoint.NodeId,
                         ex.GetType().FullName, ex.Message, retryCount);
-                throw; // Re-throw if not a retryable error or max retries reached
+                throw;
             }
         }
     }
 
+    /// <inheritdoc/>
+    public async Task SaveViewsAndCheckpointAsync(
+        string projectionType,
+        IReadOnlyList<(string InstanceId, string ViewData, long Checkpoint)> views,
+        ProjectionCheckpoint checkpoint,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(views);
+        ArgumentNullException.ThrowIfNull(checkpoint);
+        var rows = views.Count == 0
+            ? new List<SqlViewStore.BulkViewRow>()
+            : SqlViewStore.Dedupe(views);
+        var requireEpoch = _epochs.TryGetValue((projectionType, checkpoint.NodeId), out var epoch);
+
+        if (Interlocked.Exchange(ref _failNextFlush, 0) == 1)
+        {
+            var failing = new SqlConnection(_connectionString);
+            await using var failingDisposal = failing.ConfigureAwait(false);
+            await failing.OpenAsync(cancellationToken).ConfigureAwait(false);
+            var failingTransaction = (SqlTransaction)await failing.BeginTransactionAsync(
+                IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
+            await using var failingTransactionDisposal = failingTransaction.ConfigureAwait(false);
+            if (rows.Count > 0)
+            {
+                await ViewStore().SaveViewsInTransactionAsync(
+                    failing, failingTransaction, projectionType, RowsOf(rows), checkpoint.LastUpdated, cancellationToken).ConfigureAwait(false);
+            }
+
+            throw new InvalidOperationException(
+                "The flush stopped after the view writes. Views and the checkpoint are unchanged.");
+        }
+
+        var connection = new SqlConnection(_connectionString);
+        await using var connectionDisposal = connection.ConfigureAwait(false);
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        var transaction = (SqlTransaction)await connection.BeginTransactionAsync(
+            IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
+        await using var transactionDisposal = transaction.ConfigureAwait(false);
+        var committed = false;
+        try
+        {
+            await ExecuteAsync(connection, transaction, "SET XACT_ABORT ON;", cancellationToken).ConfigureAwait(false);
+            if (requireEpoch)
+                await RequireEpochAsync(connection, transaction, projectionType, checkpoint.NodeId, epoch, cancellationToken).ConfigureAwait(false);
+            if (rows.Count > 0)
+            {
+                await ViewStore().SaveViewsInTransactionAsync(
+                    connection, transaction, projectionType, RowsOf(rows), checkpoint.LastUpdated, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (requireEpoch)
+                await UpdateFencedCheckpointAsync(connection, transaction, projectionType, checkpoint, epoch, cancellationToken).ConfigureAwait(false);
+            else
+                await MergeCheckpointAsync(connection, transaction, projectionType, checkpoint, cancellationToken).ConfigureAwait(false);
+
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            committed = true;
+        }
+        catch (SqlException ex) when (ex.Number == 51001)
+        {
+            throw new ProjectionLeadershipLostException(ex.Message, ex);
+        }
+        finally
+        {
+            if (!committed)
+                await RollbackQuietAsync(transaction).ConfigureAwait(false);
+        }
+    }
+
+    /// <inheritdoc/>
     public async Task<IEnumerable<ProjectionCheckpoint>> GetCheckpointsForProjectionAsync(
         string projectionType,
         CancellationToken cancellationToken = default)
@@ -158,33 +273,18 @@ public class SqlCheckpointStore : ICheckpointStore
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
 
         var sql = $@"
-            SELECT ProjectionType, NodeId, LastSequencePosition, LastUpdated, TotalEventsProcessed
+            SELECT projection_type, node_id, last_position, last_updated, total_events
             FROM {_qualifiedTableName}
-            WHERE ProjectionType = @ProjectionType
-            ORDER BY NodeId";
+            WHERE projection_type = @ProjectionType AND last_position >= 0
+            ORDER BY node_id";
 
         var command = new SqlCommand(sql, connection);
         await using var commandDisposal = command.ConfigureAwait(false);
         command.Parameters.AddWithValue("@ProjectionType", projectionType);
-        var checkpoints = new List<ProjectionCheckpoint>();
-
-        var reader = (await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false));
-        await using var readerDisposal = reader.ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            checkpoints.Add(new ProjectionCheckpoint
-            {
-                ProjectionType = reader.GetString(0),
-                NodeId = reader.GetInt32(1),
-                LastSequencePosition = reader.GetInt64(2),
-                LastUpdated = reader.GetDateTime(3),
-                TotalEventsProcessed = reader.GetInt64(4)
-            });
-        }
-
-        return checkpoints;
+        return await ReadAllAsync(command, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <inheritdoc/>
     public async Task<IEnumerable<ProjectionCheckpoint>> GetAllCheckpointsAsync(
         CancellationToken cancellationToken = default)
     {
@@ -193,213 +293,280 @@ public class SqlCheckpointStore : ICheckpointStore
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
 
         var sql = $@"
-            SELECT ProjectionType, NodeId, LastSequencePosition, LastUpdated, TotalEventsProcessed
+            SELECT projection_type, node_id, last_position, last_updated, total_events
             FROM {_qualifiedTableName}
-            ORDER BY ProjectionType, NodeId";
+            WHERE last_position >= 0
+            ORDER BY projection_type, node_id";
 
         var command = new SqlCommand(sql, connection);
         await using var commandDisposal = command.ConfigureAwait(false);
-        var checkpoints = new List<ProjectionCheckpoint>();
-
-        var reader = (await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false));
-        await using var readerDisposal = reader.ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            checkpoints.Add(new ProjectionCheckpoint
-            {
-                ProjectionType = reader.GetString(0),
-                NodeId = reader.GetInt32(1),
-                LastSequencePosition = reader.GetInt64(2),
-                LastUpdated = reader.GetDateTime(3),
-                TotalEventsProcessed = reader.GetInt64(4)
-            });
-        }
-
-        return checkpoints;
+        return await ReadAllAsync(command, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <inheritdoc/>
     public async Task<long?> GetStreamCheckpointAsync(
         string projectionType,
         string streamId,
         CancellationToken cancellationToken = default)
     {
-        // Delegate to view store to read checkpoint from view metadata
         var result = await _viewStore.GetViewWithCheckpointAsync(
             projectionType, streamId, cancellationToken).ConfigureAwait(false);
-        
+
         if (result.HasValue)
         {
             if (_logger is not null)
                 SqlCheckpointStoreLog.StreamCheckpointRetrieved(
                     _logger, projectionType, streamId, result.Value.Checkpoint);
-            
             return result.Value.Checkpoint;
         }
-        
+
         return null;
     }
 
+    /// <inheritdoc/>
     public Task SaveStreamCheckpointAsync(
         string projectionType,
         string streamId,
         long sequencePosition,
         CancellationToken cancellationToken = default)
     {
-        // Checkpoint is saved with view in ProjectionInstanceActor.SaveView()
-        // This method is a no-op - checkpoint already persisted with view
         if (_logger is not null)
             SqlCheckpointStoreLog.StreamCheckpointSaveNoOp(_logger, projectionType, streamId, sequencePosition);
-        
         return Task.CompletedTask;
     }
 
-    public async Task DeleteCheckpointAsync(
+    /// <summary>
+    /// Sets the checkpoint position below zero and adds 1 to <c>leader_epoch</c>.
+    /// The row stays. A later save that still has the old epoch is rejected.
+    /// </summary>
+    /// <inheritdoc/>
+    public Task DeleteCheckpointAsync(
         string projectionType,
         int? nodeId = null,
+        CancellationToken cancellationToken = default)
+        => ResetCheckpointsAsync(connection: null, transaction: null, projectionType, nodeId, cancellationToken);
+
+    /// <summary>
+    /// Sets every checkpoint for <paramref name="projectionType"/> below zero, raises its epoch,
+    /// and deletes its views. Both happen in one transaction. The checkpoint is cleared first.
+    /// </summary>
+    internal async Task ClearCheckpointAndViewsAsync(
+        string projectionType,
         CancellationToken cancellationToken = default)
     {
         var connection = new SqlConnection(_connectionString);
         await using var connectionDisposal = connection.ConfigureAwait(false);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        var transaction = (SqlTransaction)await connection.BeginTransactionAsync(
+            IsolationLevel.ReadCommitted, cancellationToken).ConfigureAwait(false);
+        await using var transactionDisposal = transaction.ConfigureAwait(false);
+        await ExecuteAsync(connection, transaction, "SET XACT_ABORT ON;", cancellationToken).ConfigureAwait(false);
+        await ResetCheckpointsAsync(connection, transaction, projectionType, nodeId: null, cancellationToken).ConfigureAwait(false);
+        if (BeforeDeletingViews is { } beforeViews)
+            await beforeViews(connection, transaction, cancellationToken).ConfigureAwait(false);
 
-        string sql;
-        if (nodeId.HasValue)
+        var views = ViewStore();
+        var deleteViews = $"DELETE FROM {views.QualifiedTableName} WHERE projection_type = @type";
+        var command = new SqlCommand(deleteViews, connection, transaction);
+        await using (command.ConfigureAwait(false))
         {
-            sql = $"DELETE FROM {_qualifiedTableName} WHERE ProjectionType = @ProjectionType AND NodeId = @NodeId";
-        }
-        else
-        {
-            sql = $"DELETE FROM {_qualifiedTableName} WHERE ProjectionType = @ProjectionType";
+            command.Parameters.AddWithValue("@type", projectionType);
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        var command = new SqlCommand(sql, connection);
-        await using var commandDisposal = command.ConfigureAwait(false);
-        command.Parameters.AddWithValue("@ProjectionType", projectionType);
-        if (nodeId.HasValue)
-            command.Parameters.AddWithValue("@NodeId", nodeId.Value);
-
-        var rows = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        _logger?.LogDebug("Deleted {Rows} checkpoint row(s) for {ProjectionType} (nodeId={NodeId})",
-            rows, projectionType, nodeId?.ToString() ?? "all");
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>
-    /// Initializes the checkpoint table schema.
-    /// Idempotent - safe to call multiple times.
-    /// Migrates existing schema if NodeId column doesn't exist.
-    /// </summary>
-    /// <remarks>
-    /// Run this from a deploy step. Normal app startup should not call it.
-    /// </remarks>
-    public async Task InitializeSchemaAsync(CancellationToken cancellationToken = default)
+    private async Task RequireEpochAsync(
+        SqlConnection connection,
+        SqlTransaction transaction,
+        string projectionType,
+        int nodeId,
+        long epoch,
+        CancellationToken cancellationToken)
     {
-        var connection = new SqlConnection(_connectionString);
-        await using var connectionDisposal = connection.ConfigureAwait(false);
-        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        var sql = $@"
+            DECLARE @current bigint;
+            SELECT @current = leader_epoch
+            FROM {_qualifiedTableName} WITH (UPDLOCK, HOLDLOCK)
+            WHERE projection_type = @type AND node_id = @node;
 
-        // Ensure the target schema exists before creating any objects within it.
-        var schemaSql = $@"
-            IF NOT EXISTS (SELECT * FROM sys.schemas WHERE name = '{SqlIdentifier.Literal(_schemaName)}')
+            IF @@ROWCOUNT = 0 OR @current IS NULL OR @current <> @epoch
             BEGIN
-                EXEC('CREATE SCHEMA {SqlIdentifier.Literal(SqlIdentifier.Quote(_schemaName))} AUTHORIZATION dbo');
+                DECLARE @stored nvarchar(30) = COALESCE(CONVERT(nvarchar(30), @current), N'');
+                DECLARE @msg nvarchar(2048) =
+                    N'The checkpoint for ' + @type + N' on node ' + CONVERT(nvarchar(11), @node) +
+                    N' was not saved. This copy started with epoch ' + CONVERT(nvarchar(30), @epoch) +
+                    N' and the stored epoch is ' + @stored +
+                    N'. Another copy has taken the lead.';
+                THROW 51001, @msg, 1;
             END";
-        var schemaCmd = new SqlCommand(schemaSql, connection);
-        await using var schemaCmdDisposal = schemaCmd.ConfigureAwait(false);
-        await schemaCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        var command = new SqlCommand(sql, connection, transaction);
+        await using var commandDisposal = command.ConfigureAwait(false);
+        command.Parameters.AddWithValue("@type", projectionType);
+        command.Parameters.AddWithValue("@node", nodeId);
+        command.Parameters.AddWithValue("@epoch", epoch);
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
 
-        // Check if table exists and if it has NodeId column
-        var checkColumnSql = $@"
-            IF EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'{SqlIdentifier.Literal(_qualifiedTableName)}') AND type in (N'U'))
-            BEGIN
-                IF NOT EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID(N'{SqlIdentifier.Literal(_qualifiedTableName)}') AND name = 'NodeId')
-                BEGIN
-                    -- Migrate existing table: Add NodeId column with default 0, then update primary key
-                    ALTER TABLE {_qualifiedTableName} ADD [NodeId] INT NOT NULL DEFAULT 0;
-                    
-                    -- Drop old primary key if it exists
-                    DECLARE @PKName NVARCHAR(200) = (SELECT name FROM sys.key_constraints WHERE parent_object_id = OBJECT_ID(N'{SqlIdentifier.Literal(_qualifiedTableName)}') AND type = 'PK');
-                    IF @PKName IS NOT NULL
-                    BEGIN
-                        DECLARE @DropPk NVARCHAR(MAX) = N'ALTER TABLE {SqlIdentifier.Literal(_qualifiedTableName)} DROP CONSTRAINT ' + QUOTENAME(@PKName);
-                        EXEC(@DropPk);
-                    END
-                    
-                    -- Create new composite primary key
-                    ALTER TABLE {_qualifiedTableName} ADD CONSTRAINT {SqlIdentifier.Quote("PK_" + _tableName)} PRIMARY KEY ([ProjectionType], [NodeId]);
-                END
-            END";
+    private async Task UpdateFencedCheckpointAsync(
+        SqlConnection connection,
+        SqlTransaction transaction,
+        string projectionType,
+        ProjectionCheckpoint checkpoint,
+        long epoch,
+        CancellationToken cancellationToken)
+    {
+        var sql = $@"
+            UPDATE {_qualifiedTableName}
+            SET last_position = @pos,
+                last_updated = @updated,
+                total_events = @total
+            WHERE projection_type = @type
+              AND node_id = @node
+              AND leader_epoch = @epoch
+              AND last_position <= @pos";
+        var command = new SqlCommand(sql, connection, transaction);
+        await using var commandDisposal = command.ConfigureAwait(false);
+        AddCheckpointParameters(command, projectionType, checkpoint);
+        command.Parameters.AddWithValue("@epoch", epoch);
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
 
-        var createTableSql = $@"
-            IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'{SqlIdentifier.Literal(_qualifiedTableName)}') AND type in (N'U'))
-            BEGIN
-                CREATE TABLE {_qualifiedTableName} (
-                    [ProjectionType] NVARCHAR(200) NOT NULL,
-                    [NodeId] INT NOT NULL,
-                    [LastSequencePosition] BIGINT NOT NULL,
-                    [LastUpdated] DATETIME2 NOT NULL,
-                    [TotalEventsProcessed] BIGINT NOT NULL DEFAULT 0,
-                    CONSTRAINT {SqlIdentifier.Quote("PK_" + _tableName)} PRIMARY KEY ([ProjectionType], [NodeId])
-                );
-            END";
+    private async Task MergeCheckpointAsync(
+        SqlConnection connection,
+        SqlTransaction transaction,
+        string projectionType,
+        ProjectionCheckpoint checkpoint,
+        CancellationToken cancellationToken)
+    {
+        var sql = $@"
+            MERGE {_qualifiedTableName} AS target
+            USING (SELECT @type AS projection_type, @node AS node_id) AS source
+            ON target.projection_type = source.projection_type AND target.node_id = source.node_id
+            WHEN MATCHED AND target.last_position <= @pos THEN
+                UPDATE SET
+                    last_position = @pos,
+                    last_updated = @updated,
+                    total_events = @total
+            WHEN NOT MATCHED THEN
+                INSERT (projection_type, node_id, last_position, last_updated, total_events, leader_epoch)
+                VALUES (@type, @node, @pos, @updated, @total, 0);";
+        var command = new SqlCommand(sql, connection, transaction);
+        await using var commandDisposal = command.ConfigureAwait(false);
+        AddCheckpointParameters(command, projectionType, checkpoint);
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
 
-        // PK (ProjectionType, NodeId) covers all store query patterns.
-        // Drop obsolete nonclustered indexes that duplicate the PK or are unused.
-        var indexSql = $@"
-            IF EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'{SqlIdentifier.Literal(_qualifiedTableName)}') AND type in (N'U'))
-            BEGIN
-                IF EXISTS (SELECT * FROM sys.indexes WHERE name = 'IX_LastUpdated' AND object_id = OBJECT_ID(N'{SqlIdentifier.Literal(_qualifiedTableName)}'))
-                    DROP INDEX [IX_LastUpdated] ON {_qualifiedTableName};
-
-                IF EXISTS (SELECT * FROM sys.indexes WHERE name = 'IX_ProjectionType_NodeId' AND object_id = OBJECT_ID(N'{SqlIdentifier.Literal(_qualifiedTableName)}'))
-                    DROP INDEX [IX_ProjectionType_NodeId] ON {_qualifiedTableName};
-            END";
+    private async Task ResetCheckpointsAsync(
+        SqlConnection? connection,
+        SqlTransaction? transaction,
+        string projectionType,
+        int? nodeId,
+        CancellationToken cancellationToken)
+    {
+        var ownsConnection = connection is null;
+        if (connection is null)
+        {
+            connection = new SqlConnection(_connectionString);
+            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        }
 
         try
         {
-            // First, migrate existing table if needed
-            var migrateCommand = new SqlCommand(checkColumnSql, connection);
-            await using var migrateCommandDisposal = migrateCommand.ConfigureAwait(false);
-            await migrateCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            
-            // Then, create table if it doesn't exist
-            var createCommand = new SqlCommand(createTableSql, connection);
-            await using var createCommandDisposal = createCommand.ConfigureAwait(false);
-            await createCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-
-            var indexCommand = new SqlCommand(indexSql, connection);
-            await using var indexCommandDisposal = indexCommand.ConfigureAwait(false);
-            await indexCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-            
-            _logger?.LogInformation(
-                "Initialized checkpoint store schema {SchemaName}.{TableName} (with NodeId support)",
-                _schemaName, _tableName);
+            var sql = nodeId.HasValue
+                ? $"""
+                  UPDATE {_qualifiedTableName}
+                  SET last_position = -1, total_events = 0, last_updated = SYSUTCDATETIME(), leader_epoch = leader_epoch + 1
+                  WHERE projection_type = @type AND node_id = @node
+                  """
+                : $"""
+                  UPDATE {_qualifiedTableName}
+                  SET last_position = -1, total_events = 0, last_updated = SYSUTCDATETIME(), leader_epoch = leader_epoch + 1
+                  WHERE projection_type = @type
+                  """;
+            var command = transaction is null
+                ? new SqlCommand(sql, connection)
+                : new SqlCommand(sql, connection, transaction);
+            await using var commandDisposal = command.ConfigureAwait(false);
+            command.Parameters.AddWithValue("@type", projectionType);
+            if (nodeId.HasValue)
+                command.Parameters.AddWithValue("@node", nodeId.Value);
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            _logger?.LogDebug(
+                "Reset checkpoint for {ProjectionType} (nodeId={NodeId})",
+                projectionType,
+                nodeId?.ToString() ?? "all");
         }
-        catch (Microsoft.Data.SqlClient.SqlException ex) when (ex.Number == 2714 || ex.Number == 1913)
+        finally
         {
-            // 2714 = Object already exists, 1913 = Index already exists
-            // This can happen in race conditions with multiple nodes initializing simultaneously
-            _logger?.LogDebug("Checkpoint store schema already exists (idempotent check): {Message}", ex.Message);
+            if (ownsConnection)
+                await connection.DisposeAsync().ConfigureAwait(false);
         }
     }
 
-    /// <summary>
-    /// Reads whether <c>ProjectionCheckpoints</c> is present.
-    /// </summary>
-    /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>A match when the table exists. This store has no format stamp.</returns>
-    /// <remarks>
-    /// This method does not create or change objects. Call it at startup.
-    /// <see cref="SchemaCheckResult.ThrowIfMismatch"/> throws when the result does not match.
-    /// </remarks>
-    public async Task<SchemaCheckResult> VerifySchemaAsync(CancellationToken cancellationToken = default)
-    {
-        var connection = new SqlConnection(_connectionString);
-        await using var disposal = connection.ConfigureAwait(false);
-        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-        await SqlSchemaProbe.RequireViewDefinitionAsync(connection, _schemaName, cancellationToken).ConfigureAwait(false);
+    private SqlViewStore ViewStore()
+        => _viewStore as SqlViewStore
+            ?? throw new InvalidOperationException("SqlCheckpointStore writes views through a SqlViewStore.");
 
-        var missing = new List<string>();
-        await SqlSchemaProbe.AddMissingAsync(connection, _schemaName, _tableName, "U", missing, cancellationToken).ConfigureAwait(false);
-        return SqlSchemaProbe.Finish(expected: null, found: null, missing);
+    private static List<(string InstanceId, string ViewData, long Checkpoint)> RowsOf(
+        List<SqlViewStore.BulkViewRow> rows)
+    {
+        var list = new List<(string, string, long)>(rows.Count);
+        foreach (var row in rows)
+            list.Add((row.InstanceId, row.ViewData, row.Checkpoint));
+        return list;
     }
+
+    private static void AddCheckpointParameters(SqlCommand command, string projectionType, ProjectionCheckpoint checkpoint)
+    {
+        command.Parameters.AddWithValue("@type", projectionType);
+        command.Parameters.AddWithValue("@node", checkpoint.NodeId);
+        command.Parameters.AddWithValue("@pos", checkpoint.LastSequencePosition);
+        command.Parameters.AddWithValue("@updated", checkpoint.LastUpdated);
+        command.Parameters.AddWithValue("@total", checkpoint.TotalEventsProcessed);
+    }
+
+    private static async Task ExecuteAsync(
+        SqlConnection connection,
+        SqlTransaction transaction,
+        string sql,
+        CancellationToken cancellationToken)
+    {
+        var command = new SqlCommand(sql, connection, transaction);
+        await using var commandDisposal = command.ConfigureAwait(false);
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task RollbackQuietAsync(SqlTransaction transaction)
+    {
+        try
+        {
+            await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // The transaction is already finished.
+        }
+    }
+
+    private static async Task<List<ProjectionCheckpoint>> ReadAllAsync(SqlCommand command, CancellationToken cancellationToken)
+    {
+        var list = new List<ProjectionCheckpoint>();
+        var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await using var readerDisposal = reader.ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            list.Add(ReadCheckpoint(reader));
+        return list;
+    }
+
+    private static ProjectionCheckpoint ReadCheckpoint(SqlDataReader reader)
+        => new()
+        {
+            ProjectionType = reader.GetString(0),
+            NodeId = reader.GetInt32(1),
+            LastSequencePosition = reader.GetInt64(2),
+            LastUpdated = reader.GetDateTime(3),
+            TotalEventsProcessed = reader.GetInt64(4)
+        };
 }

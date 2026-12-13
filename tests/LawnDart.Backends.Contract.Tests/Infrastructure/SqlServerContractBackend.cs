@@ -249,12 +249,12 @@ public sealed class SqlServerContractBackend : IFullContractBackend
     {
         var views = new SqlViewStore(_connectionString, schemaName: options.SchemaName);
         var checkpoints = new SqlCheckpointStore(_connectionString, views, schemaName: options.SchemaName);
-        await views.InitializeSchemaAsync(cancellationToken).ConfigureAwait(false);
-        await checkpoints.InitializeSchemaAsync(cancellationToken).ConfigureAwait(false);
+        var store = new SqlProjectionStore(views, checkpoints);
+        await store.InitializeSchemaAsync(cancellationToken).ConfigureAwait(false);
         return new ContractProjectionStores
         {
-            Views = views,
-            Checkpoints = checkpoints
+            Views = store,
+            Checkpoints = store
         };
     }
 
