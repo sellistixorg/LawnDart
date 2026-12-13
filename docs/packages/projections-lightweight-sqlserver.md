@@ -1,8 +1,8 @@
 # LawnDart.Projections.Lightweight.SqlServer
 
-SQL Server `IViewStore` and `ICheckpointStore` for
+SQL Server view store and checkpoint store for
 `LawnDart.Projections.Lightweight`. Views and checkpoints survive a process
-restart and are shared by every instance that uses the same tables.
+restart. One copy runs each projection for each node number.
 
 Add this package when read models run on SQL Server. The projection host
 stays in `LawnDart.Projections.Lightweight`.
@@ -15,9 +15,20 @@ using LawnDart.Projections.Lightweight.SqlServer;
 services.AddSqlProjectionStores("default", connectionString);
 ```
 
-Call `AddSqlProjectionStores` before `WithProjections`. When you omit the
-schema, the SQL Server schema is the bounded context name. Pass
-`schemaName: "dbo"` to keep the `dbo` schema.
+Call `AddSqlProjectionStores` before `WithProjections`. The `default` context
+uses schema `lawndart`. Any other context uses its own name. Pass `schemaName`
+to choose a different schema, including `dbo`.
+
+`AddSqlProjectionStores` registers one `SqlProjectionStore` as `IViewStore`,
+`ICheckpointStore`, and `IAtomicProjectionFlush`. A flush writes the views and
+the checkpoint in one transaction. A rebuild resets the checkpoint and deletes
+the views in one transaction. The checkpoint is cleared first.
+
+The single-runner lock is on unless `EnableSingleRunnerLock` is false. The
+copy that takes the lead holds a session application lock and stores a higher
+`leader_epoch` on `projection_checkpoints`. A second copy with the same node
+number waits. A save from a copy that started with an older epoch is rejected.
+`LockProbeInterval` defaults to 2 seconds.
 
 Create the tables from a deploy or admin step, once per deploy. Normal app
 startup does not run it. See
@@ -29,18 +40,22 @@ startup does not run it. See
 await provider.InitializeSqlProjectionStoresAsync("default");
 ```
 
-At startup, call `VerifySqlProjectionStoresAsync`. It reads `ProjectionViews`
-and `ProjectionCheckpoints`. It does not create or change them.
+That call creates `projection_views` and `projection_checkpoints` and stamps
+format 7 in `schema_info` with component `projections`. A later call leaves
+the rows. An older layout throws `IncompatibleProjectionSchemaException` and
+changes nothing. Recreate the projection tables. Views rebuild from the event log.
 
-Run that from a connection that can create tables. After the tables exist,
-a later call does not create them again.
+At startup, call `VerifySqlProjectionStoresAsync`. It reads the stamp, the
+tables, `leader_epoch`, and `ix_projection_views_type_updated`. It does not
+create or change them.
 
 ## Types
 
-`SqlViewStore` stores one row per projection instance in `ProjectionViews`.
+`SqlViewStore` stores one row per projection instance in `projection_views`.
 `SqlCheckpointStore` stores one row per projection per node in
-`ProjectionCheckpoints`. Both types are in the namespace
-`LawnDart.Projections.Lightweight.SqlServer`.
+`projection_checkpoints`. `SqlProjectionStore` is both stores.
+`SqlProjectionRunnerLock` is the single-runner lock. These types are in the
+namespace `LawnDart.Projections.Lightweight.SqlServer`.
 
 ## Related
 

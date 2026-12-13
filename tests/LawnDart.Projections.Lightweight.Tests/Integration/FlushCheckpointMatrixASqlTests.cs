@@ -330,7 +330,7 @@ public sealed class FlushCheckpointMatrixASqlTests
         await using var conn = new SqlConnection(_fx.ConnectionString);
         await conn.OpenAsync(cts.Token);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT COUNT(*) FROM [ctx_b].[ProjectionViews]";
+        cmd.CommandText = "SELECT COUNT(*) FROM [ctx_b].[projection_views]";
         var countB = (int)(await cmd.ExecuteScalarAsync(cts.Token))!;
         Assert.Equal(0, countB);
     }

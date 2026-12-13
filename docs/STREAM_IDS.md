@@ -128,4 +128,4 @@ Postgres matches a prefix exactly, including case. When the prefix has three or 
 
 SQL Server stores a stream id in `NVARCHAR(255)` on `streams`. Events and stream snapshots store the registry's `stream_key` instead. A longer id throws `ArgumentException` before the write.
 
-`AddSqlProjectionStores` (package `LawnDart.Projections.Lightweight.SqlServer`) uses the context name as the SQL Server schema when you omit the schema. The name rule fits a schema identifier. Pass `schemaName: "dbo"` to keep the `dbo` schema. The event store and the inbox follow the same rule: `lawndart` for the default context, the context name otherwise.
+`AddSqlProjectionStores` (package `LawnDart.Projections.Lightweight.SqlServer`) uses schema `lawndart` for the default context and the context name otherwise. Pass `schemaName` to choose a different schema, including `dbo`. The event store and the inbox follow the same rule.

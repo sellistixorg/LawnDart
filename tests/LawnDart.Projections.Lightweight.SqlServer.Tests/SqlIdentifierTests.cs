@@ -30,7 +30,7 @@ public class SqlIdentifierTests
     public void ViewStore_QualifiesConfiguredSchema()
     {
         var store = new SqlViewStore("Server=localhost;Database=test;", schemaName: "odd]schema");
-        Assert.Equal("[odd]]schema].[ProjectionViews]", store.QualifiedTableName);
+        Assert.Equal("[odd]]schema].[projection_views]", store.QualifiedTableName);
     }
 
     [Fact]
@@ -40,6 +40,6 @@ public class SqlIdentifierTests
             "Server=localhost;Database=test;",
             new InMemoryViewStore(),
             schemaName: "odd]schema");
-        Assert.Equal("[odd]]schema].[ProjectionCheckpoints]", store.QualifiedTableName);
+        Assert.Equal("[odd]]schema].[projection_checkpoints]", store.QualifiedTableName);
     }
 }

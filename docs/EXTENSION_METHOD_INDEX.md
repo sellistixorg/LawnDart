@@ -53,8 +53,9 @@ These live on `IAggregateRepository` in Core (not `Add*` extensions). Guid overl
 | Method | Package | Purpose |
 |---|---|---|
 | `AddInMemoryProjectionStores` | `LawnDart.Projections.Lightweight` | Dev/test view + checkpoint stores |
-| `AddSqlProjectionStores` | `LawnDart.Projections.Lightweight.SqlServer` | Durable SQL Server view + checkpoint stores |
-| `InitializeSqlProjectionStoresAsync` | `LawnDart.Projections.Lightweight.SqlServer` | Create the view and checkpoint tables |
+| `AddSqlProjectionStores` | `LawnDart.Projections.Lightweight.SqlServer` | Durable SQL Server view and checkpoint stores, and the single-runner lock |
+| `InitializeSqlProjectionStoresAsync` | `LawnDart.Projections.Lightweight.SqlServer` | Create the view and checkpoint tables and stamp format 7 |
+| `VerifySqlProjectionStoresAsync` | `LawnDart.Projections.Lightweight.SqlServer` | Read the projection tables and the format 7 stamp |
 | `AddPostgresProjectionStores` | `LawnDart.Projections.Lightweight.Postgres` | Durable Postgres view and checkpoint stores, and the single-runner lock |
 | `InitializePostgresProjectionStoresAsync` | `LawnDart.Projections.Lightweight.Postgres` | Create the view and checkpoint tables |
 | `WithProjections` | `LawnDart.Projections.Lightweight` | Scan projectors for a context |
