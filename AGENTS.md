@@ -33,6 +33,7 @@ Benchmarks are `Category=Benchmark` and are not part of that unit run.
 Public and protected members need a `<summary>`.
 A user-facing change gets a bullet under `## [Unreleased]` in `CHANGELOG.md`.
 Do not add a version heading.
+When a public API, option, or schema name used in `skills/` changes, update the skill in the same change and run `python3 tools/check-build-kit.py`.
 
 ## Dependencies and versions
 

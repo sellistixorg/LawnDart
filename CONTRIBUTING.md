@@ -120,6 +120,7 @@ generated diffs that the author cannot walk through will be closed.
 | Demo | User-facing features are reachable from Academy when relevant |
 | Docs | A `docs/` guide is created or updated |
 | Changelog | A line is added under `## [Unreleased]` in `CHANGELOG.md` |
+| Build kit | When a public API, option, or schema name used in `skills/` changes, update the skill in the same change and run `python3 tools/check-build-kit.py` |
 
 ## Coding standards
 

@@ -1,0 +1,15 @@
+---
+description: Voice and excerpt rules for the LawnDart build kit
+globs: skills/**,build-kit/**,docs/BUILD_KIT.md
+alwaysApply: false
+---
+
+# Build kit
+
+When you edit `skills/`, `build-kit/`, or `docs/BUILD_KIT.md`:
+
+- Plain professional prose. State only what the code does.
+- No em dash (U+2014) and no en dash (U+2013). Use a period, comma, colon, or parentheses.
+- No ticket ids. Do not name sibling products.
+- Every fenced C# block in `skills/` is an excerpt of `samples/` or of a test file named in `tools/check-build-kit.py`.
+- When a public API, option, or schema name used in a skill changes, update the skill in the same change and run `python3 tools/check-build-kit.py`.
