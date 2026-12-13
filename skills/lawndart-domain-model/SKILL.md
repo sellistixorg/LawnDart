@@ -8,17 +8,20 @@ description: Author LawnDart commands, events, aggregates, and DCB entities. Use
 App-facing dispatch is `ICommandHandler<T>`. Aggregates and DCB entities
 declare closed `Handle(TCommand)`. Persist with `HandleCommandAsync`.
 
-**Load:** aggregate `GetOrCreateAsync<T>(id)` when the stream is
-`{type}:{guid}` (or `{tenant}:{type}:{guid}`); `GetOrCreateAsync<T>(streamId)`
-otherwise. DCB `GetOrCreateEntityAsync<T>(query)` then `Emit(event, tags)`.
+**Load:** aggregate `GetOrCreateAsync<T>(Guid)` when the stream is
+`{type}:{guid}` (or `{tenant}:{type}:{guid}`). Otherwise pass a `StreamId`:
+`StreamId.For(type, id)`, `StreamId.For(tenantId, type, id)`, `StreamId.Dcb(tenantId)`, or `StreamId.Parse(text)`. There is no implicit conversion from `string`.
+DCB uses `GetOrCreateEntityAsync<T>(query)` then `Emit(event, tags)`.
+`Emit` takes tag text (`params string[]`). Query tags are `Tag.Create(key, value)` or `Tag.Parse(text)`.
 Do not implement `IProjector<TState>`.
 
-Stream IDs: `{tenant}:{type}:{id}`. Tags for DCB: `type:{id}` (Guids, not
-names). See `docs/STREAM_IDS.md` and `docs/TAGGING.md`.
+See `docs/STREAM_IDS.md` and `docs/TAGGING.md`. Tenancy is in [`lawndart-tenancy`](../lawndart-tenancy/SKILL.md).
 
 Every written `IEvent` needs `[EventTypeName]`. `Id` and `Timestamp` are
 required properties. Putting them first keeps events easy to scan.
 Declaration order is not a runtime rule. See `docs/EVENT_SCHEMA_VERSIONING.md`.
+
+When append metadata has no event id, the stores assign a UUID version 7 (`Guid.CreateVersion7()`). A caller id on the event is kept. Event ids are not unique on SQL Server or Postgres. The reference handlers pass `Guid.CreateVersion7()` as `IEvent.Id`.
 
 ## Aggregate
 
@@ -98,6 +101,10 @@ public sealed class BorrowBookHandler : ICommandHandler<BorrowBookCommand>
 DCB when a rule spans identities. `DcbEntity` + `IDcbRepository`, not two
 aggregates plus a distributed transaction. Aggregates `Apply` events; DCB
 entities `Emit` with tags. Input: `build-kit/library-dcb-slice.json`.
+
+Every DCB append goes to one stream per tenant: `dcb`, or `{tenantId}:dcb` (`StreamId.Dcb(tenantId)`). Versions in that stream only increase, and they have gaps. Rely on `SequencePosition`. `ReadStreamAsync`, `ReadStreamEnumerableAsync`, and `EventSubscriptionFilter.ForStream` throw `ArgumentException` for that stream. Read it with a tag or type query. An expected version on `AppendAsync(StreamId.Dcb(tenantId), ...)` throws `ArgumentException`.
+
+DCB entities still override `ApplyEventToState`. The aggregate excerpt shows the switch. In `samples/Library.Dcb.Domain/BookLoan.cs`, `BookAdded` sets `Exists`, `BookBorrowed` increments `MemberActiveLoans` and sets `OnLoan` when the event is for this book, and `BookReturned` decrements that count and clears the loan for this book. Add loads `ForBook`. Borrow and return load `ForLoan`.
 
 Excerpt from `samples/Library.Dcb.Domain/BookLoan.cs`, `Handlers.cs`:
 

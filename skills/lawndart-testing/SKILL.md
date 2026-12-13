@@ -9,9 +9,13 @@ Package `LawnDart.Testing`, namespace `LawnDart.Testing.Bdd`. Events in
 `Given` / `When` need `[EventTypeName]`. Pass those types to
 `BddTestContext.CreateInMemory(...)`.
 
+`CreateInMemory` uses `Tenancy.Single`. A shared-tenancy test builds the host itself. See [`lawndart-tenancy`](../lawndart-tenancy/SKILL.md).
+
 Domain rules throw `DomainException`. Assert with
 `ThenThrows<DomainException>()`. Wrapping `RunAsync` in
 `Assert.ThrowsAsync<InvalidOperationException>` is the wrong check.
+
+`LawnDart.EventSourcing.Testing` is the contract suite for a custom event store. `LawnDart.Messaging.Testing` is the contract suite for a custom transport.
 
 ## Aggregate
 
@@ -61,6 +65,26 @@ await DcbSpec
     .AndAssert(result =>
         Assert.Equal("Book is already on loan.", result.Exception!.Message))
     .RunAsync();
+```
+
+## SQL Server and Postgres
+
+The reference host tests live in `tests/LawnDart.Backends.Contract.Tests`. They need Docker. Schema setup is the deploy step in the test, not inside host registration.
+
+Excerpt from `tests/LawnDart.Backends.Contract.Tests/SqlLibraryHostTests.cs`:
+
+```csharp
+LibraryHost.AddSqlLibrary(services, sql.ConnectionString);
+await using var provider = services.BuildServiceProvider();
+await LibraryHost.InitializeSqlLibraryAsync(provider);
+```
+
+Excerpt from `tests/LawnDart.Backends.Contract.Tests/PostgresLibraryHostTests.cs`:
+
+```csharp
+LibraryHost.AddPostgresLibrary(services, postgres.AdminConnectionString);
+await using var provider = services.BuildServiceProvider();
+await LibraryHost.InitializePostgresLibraryAsync(provider);
 ```
 
 See `docs/testing/BDD_TESTING.md`.
