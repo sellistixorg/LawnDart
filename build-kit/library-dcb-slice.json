@@ -1,21 +1,79 @@
 {
+  "$schema": "./slice.schema.json",
+  "specVersion": "1",
   "slice": "library-book-dcb",
   "context": "library",
   "commands": [
-    { "name": "AddBook", "fields": ["BookId", "Title", "Isbn"] },
-    { "name": "BorrowBook", "fields": ["BookId", "MemberId", "MemberName"] },
-    { "name": "ReturnBook", "fields": ["BookId", "MemberId"] }
+    {
+      "name": "AddBook",
+      "fields": [
+        { "name": "BookId", "type": "Guid" },
+        { "name": "Title", "type": "string" },
+        { "name": "Isbn", "type": "string" }
+      ]
+    },
+    {
+      "name": "BorrowBook",
+      "fields": [
+        { "name": "BookId", "type": "Guid" },
+        { "name": "MemberId", "type": "Guid" },
+        { "name": "MemberName", "type": "string" }
+      ]
+    },
+    {
+      "name": "ReturnBook",
+      "fields": [
+        { "name": "BookId", "type": "Guid" },
+        { "name": "MemberId", "type": "Guid" }
+      ]
+    }
   ],
   "events": [
-    { "name": "BookAdded", "token": "book-added", "fields": ["Id", "Timestamp", "BookId", "Title", "Isbn"] },
-    { "name": "BookBorrowed", "token": "book-borrowed", "fields": ["Id", "Timestamp", "BookId", "MemberId", "MemberName"] },
-    { "name": "BookReturned", "token": "book-returned", "fields": ["Id", "Timestamp", "BookId", "MemberId"] }
+    {
+      "name": "BookAdded",
+      "token": "book-added",
+      "fields": [
+        { "name": "Id", "type": "Guid" },
+        { "name": "Timestamp", "type": "DateTime" },
+        { "name": "BookId", "type": "Guid" },
+        { "name": "Title", "type": "string" },
+        { "name": "Isbn", "type": "string" }
+      ]
+    },
+    {
+      "name": "BookBorrowed",
+      "token": "book-borrowed",
+      "fields": [
+        { "name": "Id", "type": "Guid" },
+        { "name": "Timestamp", "type": "DateTime" },
+        { "name": "BookId", "type": "Guid" },
+        { "name": "MemberId", "type": "Guid" },
+        { "name": "MemberName", "type": "string" }
+      ]
+    },
+    {
+      "name": "BookReturned",
+      "token": "book-returned",
+      "fields": [
+        { "name": "Id", "type": "Guid" },
+        { "name": "Timestamp", "type": "DateTime" },
+        { "name": "BookId", "type": "Guid" },
+        { "name": "MemberId", "type": "Guid" }
+      ]
+    }
   ],
   "entity": {
     "name": "BookLoan",
     "kind": "dcb",
     "state": "BookLoanState",
-    "stateFields": ["BookId", "Exists", "OnLoan", "BorrowedBy", "BorrowedByMemberId", "MemberActiveLoans"],
+    "stateFields": [
+      { "name": "BookId", "type": "Guid" },
+      { "name": "Exists", "type": "bool" },
+      { "name": "OnLoan", "type": "bool" },
+      { "name": "BorrowedBy", "type": "string", "required": false },
+      { "name": "BorrowedByMemberId", "type": "Guid", "required": false },
+      { "name": "MemberActiveLoans", "type": "int" }
+    ],
     "queries": [
       {
         "name": "ForBook",

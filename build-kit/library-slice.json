@@ -1,26 +1,100 @@
 {
+  "$schema": "./slice.schema.json",
+  "specVersion": "1",
   "slice": "library-book",
   "context": "library",
   "commands": [
-    { "name": "AddBook", "fields": ["BookId", "Title", "Isbn"] },
-    { "name": "BorrowBook", "fields": ["BookId", "MemberName"] },
-    { "name": "ReturnBook", "fields": ["BookId"] },
-    { "name": "NotifyMember", "fields": ["BookId", "MemberName"] }
+    {
+      "name": "AddBook",
+      "fields": [
+        { "name": "BookId", "type": "Guid" },
+        { "name": "Title", "type": "string" },
+        { "name": "Isbn", "type": "string" }
+      ]
+    },
+    {
+      "name": "BorrowBook",
+      "fields": [
+        { "name": "BookId", "type": "Guid" },
+        { "name": "MemberName", "type": "string" }
+      ]
+    },
+    {
+      "name": "ReturnBook",
+      "fields": [
+        { "name": "BookId", "type": "Guid" }
+      ]
+    },
+    {
+      "name": "NotifyMember",
+      "fields": [
+        { "name": "BookId", "type": "Guid" },
+        { "name": "MemberName", "type": "string" }
+      ]
+    }
   ],
   "events": [
-    { "name": "BookAdded", "token": "book-added", "fields": ["Id", "Timestamp", "BookId", "Title", "Isbn"] },
-    { "name": "BookBorrowed", "token": "book-borrowed", "fields": ["Id", "Timestamp", "BookId", "MemberName"] },
-    { "name": "BookReturned", "token": "book-returned", "fields": ["Id", "Timestamp", "BookId"] }
+    {
+      "name": "BookAdded",
+      "token": "book-added",
+      "fields": [
+        { "name": "Id", "type": "Guid" },
+        { "name": "Timestamp", "type": "DateTime" },
+        { "name": "BookId", "type": "Guid" },
+        { "name": "Title", "type": "string" },
+        { "name": "Isbn", "type": "string" }
+      ]
+    },
+    {
+      "name": "BookBorrowed",
+      "token": "book-borrowed",
+      "fields": [
+        { "name": "Id", "type": "Guid" },
+        { "name": "Timestamp", "type": "DateTime" },
+        { "name": "BookId", "type": "Guid" },
+        { "name": "MemberName", "type": "string" }
+      ]
+    },
+    {
+      "name": "BookReturned",
+      "token": "book-returned",
+      "fields": [
+        { "name": "Id", "type": "Guid" },
+        { "name": "Timestamp", "type": "DateTime" },
+        { "name": "BookId", "type": "Guid" }
+      ]
+    }
   ],
   "entity": {
     "name": "Book",
     "kind": "aggregate",
     "state": "BookState",
-    "stateFields": ["BookId", "Exists", "OnLoan", "BorrowedBy"]
+    "stateFields": [
+      { "name": "BookId", "type": "Guid" },
+      { "name": "Exists", "type": "bool" },
+      { "name": "OnLoan", "type": "bool" },
+      { "name": "BorrowedBy", "type": "string", "required": false }
+    ]
   },
   "views": [
-    { "name": "BookCatalogView", "fields": ["BookId", "Title", "Isbn", "OnLoan", "BorrowedBy"] },
-    { "name": "BorrowedBookView", "fields": ["BookId", "MemberName"], "removedOn": "BookReturned" }
+    {
+      "name": "BookCatalogView",
+      "fields": [
+        { "name": "BookId", "type": "Guid" },
+        { "name": "Title", "type": "string" },
+        { "name": "Isbn", "type": "string" },
+        { "name": "OnLoan", "type": "bool" },
+        { "name": "BorrowedBy", "type": "string", "required": false }
+      ]
+    },
+    {
+      "name": "BorrowedBookView",
+      "fields": [
+        { "name": "BookId", "type": "Guid" },
+        { "name": "MemberName", "type": "string" }
+      ],
+      "removedOn": "BookReturned"
+    }
   ],
   "process": [
     { "name": "LoanNotice", "on": "BookBorrowed", "command": "NotifyMember" }
@@ -42,7 +116,7 @@
       "name": "cannot_borrow_when_already_on_loan",
       "given": ["BookAdded", "BookBorrowed"],
       "when": "BorrowBook",
-      "then": ["throws InvalidOperationException"]
+      "then": ["throws DomainException"]
     }
   ]
 }
