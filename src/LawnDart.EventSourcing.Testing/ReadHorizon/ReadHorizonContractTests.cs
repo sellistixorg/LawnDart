@@ -1,5 +1,7 @@
 using System.Text.RegularExpressions;
+using LawnDart;
 using LawnDart.EventStore;
+using LawnDart.Metadata;
 using Microsoft.Extensions.Logging;
 
 namespace LawnDart.EventSourcing.Testing;
@@ -201,6 +203,86 @@ public abstract class ReadHorizonContractTests : ContractSuite
         await opened.Store.AppendAsync(StreamId.Parse("test:next"), [ContractEvent.Tick()]);
         Assert.Single(await opened.Store.ReadStreamAsync(StreamId.Parse("test:next")));
     }
+
+    [ContractFact]
+    public async Task LostReply_WhenReadBackFails_ThrowsUnknown_AndStoresOne()
+    {
+        SkipUnless(Cap.CanFailAppendReadBack, CannotFailReadBack);
+        var opened = await Backend.OpenEventStoreAsync(ContractStores.Isolated());
+        var stream = StreamId.Parse("test:s1");
+        opened.Hooks.DropNextCommitReply();
+        opened.Hooks.FailNextReadBack();
+
+        var ex = await Assert.ThrowsAsync<AppendOutcomeUnknownException>(() =>
+            opened.Store.AppendAsync(stream, [ContractEvent.Tick()]));
+
+        Assert.NotNull(ex.InnerException);
+        Assert.Equal(1, opened.Hooks.CommitAttempts);
+        Assert.Single(await opened.Store.ReadStreamAsync(stream));
+    }
+
+    [ContractFact]
+    public async Task UnknownThenExpectedVersion_ThrowsConcurrencyException_AndStoresOne()
+    {
+        SkipUnless(Cap.CanFailAppendReadBack, CannotFailReadBack);
+        var options = ContractStores.Isolated();
+        var opened = await Backend.OpenEventStoreAsync(options);
+        var stream = StreamId.Parse("test:s1");
+        opened.Hooks.DropNextCommitReply();
+        opened.Hooks.FailNextReadBack();
+        await Assert.ThrowsAsync<AppendOutcomeUnknownException>(() =>
+            opened.Store.AppendAsync(stream, [ContractEvent.Tick()]));
+
+        var again = await Backend.OpenEventStoreAsync(options);
+        await Assert.ThrowsAsync<ConcurrencyException>(() =>
+            again.Store.AppendAsync(stream, [ContractEvent.Tick()], expectedVersion: 0));
+        Assert.Single(await again.Store.ReadStreamAsync(stream));
+    }
+
+    [ContractFact]
+    public async Task UnknownThenOwnTagCondition_ThrowsConcurrencyException_AndStoresOne()
+    {
+        SkipUnless(Cap.CanFailAppendReadBack, CannotFailReadBack);
+        var options = ContractStores.Isolated(tenancy: Tenancy.Shared);
+        var opened = await Backend.OpenEventStoreAsync(options);
+        var tag = Tag.Create("order", Guid.NewGuid().ToString("N"));
+        var condition = AppendCondition.FailIfMatches(Query.FromItems(QueryItem.ByTags(tag)).ForTenant("acme"));
+        var metadata = new EventMetadata { TenantId = "acme" };
+        opened.Hooks.DropNextCommitReply();
+        opened.Hooks.FailNextReadBack();
+        await Assert.ThrowsAsync<AppendOutcomeUnknownException>(() => opened.Store.AppendAsync(
+            [new TaggedEvent(ContractEvent.Tick(), [tag])],
+            condition,
+            metadata));
+
+        var again = await Backend.OpenEventStoreAsync(options);
+        await Assert.ThrowsAsync<ConcurrencyException>(() => again.Store.AppendAsync(
+            [new TaggedEvent(ContractEvent.Tick(), [tag])],
+            condition,
+            metadata));
+        var matched = await again.Store.ReadByQueryAsync(Query.FromItems(QueryItem.ByTags(tag)).ForTenant("acme"));
+        Assert.Single(matched.Events);
+    }
+
+    [ContractFact]
+    public async Task UnknownThenNoVersionAndNoCondition_IsStoredAgain()
+    {
+        SkipUnless(Cap.CanFailAppendReadBack, CannotFailReadBack);
+        var options = ContractStores.Isolated();
+        var opened = await Backend.OpenEventStoreAsync(options);
+        var stream = StreamId.Parse("test:s1");
+        opened.Hooks.DropNextCommitReply();
+        opened.Hooks.FailNextReadBack();
+        await Assert.ThrowsAsync<AppendOutcomeUnknownException>(() =>
+            opened.Store.AppendAsync(stream, [ContractEvent.Tick()]));
+
+        var again = await Backend.OpenEventStoreAsync(options);
+        await again.Store.AppendAsync(stream, [ContractEvent.Tick()]);
+        Assert.Equal(2, (await again.Store.ReadStreamAsync(stream)).Count);
+    }
+
+    private const string CannotFailReadBack =
+        "This backend cannot fail the read that follows a commit, because its append has no separate commit step.";
 
     private static async Task<long> WaitForHeadAsync(IEventStore store, long expected, TimeSpan timeout)
     {

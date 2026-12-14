@@ -61,6 +61,9 @@ public sealed class ContractCapabilities
     /// <summary>The test can throw from the commit step before the transaction commits.</summary>
     public bool CanFailCommit { get; init; }
 
+    /// <summary>The test can make the read after a commit attempt fail, so the caller sees an unknown outcome.</summary>
+    public bool CanFailAppendReadBack { get; init; }
+
     /// <summary>The test can kill the connection that holds an open append.</summary>
     public bool CanKillConnection { get; init; }
 
@@ -238,6 +241,9 @@ public interface IContractHooks
 
     bool CanFailCommit { get; }
 
+    /// <summary>The test can make the read after a commit attempt fail.</summary>
+    bool CanFailAppendReadBack { get; }
+
     bool CanKillConnection { get; }
 
     bool CanBreakLiveReads { get; }
@@ -249,6 +255,9 @@ public interface IContractHooks
     void DropNextCommitReply();
 
     void FailNextCommit();
+
+    /// <summary>The next append's read after commit throws, so the caller sees an unknown outcome.</summary>
+    void FailNextReadBack();
 
     Task KillOpenConnectionAsync(CancellationToken cancellationToken = default);
 
@@ -408,6 +417,8 @@ public sealed class UnavailableHooks : IContractHooks
 
     public bool CanFailCommit => false;
 
+    public bool CanFailAppendReadBack => false;
+
     public bool CanKillConnection => false;
 
     public bool CanBreakLiveReads => false;
@@ -422,6 +433,9 @@ public sealed class UnavailableHooks : IContractHooks
 
     public void FailNextCommit()
         => throw new InvalidOperationException("This backend cannot fail a commit after it was attempted.");
+
+    public void FailNextReadBack()
+        => throw new InvalidOperationException("This backend cannot fail the read after a commit.");
 
     public Task KillOpenConnectionAsync(CancellationToken cancellationToken = default)
         => throw new InvalidOperationException("This backend cannot kill the append connection.");

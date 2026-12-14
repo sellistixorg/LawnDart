@@ -168,9 +168,13 @@ dotnet test tests/LawnDart.Backends.Contract.Tests -c Release --filter "FullyQua
 | InMemoryReadHorizonContractTests.HeldAppend_ShorterThanGrace_IsReadInOrder | HasReadHorizon && CanPauseBeforeCommit | This backend's append commits in the same call and has no read horizon. |
 | InMemoryReadHorizonContractTests.HeldAppend_WaitForever_IsReadInOrder | HasReadHorizon && CanPauseBeforeCommit | This backend's append commits in the same call and has no read horizon. |
 | InMemoryReadHorizonContractTests.LostCommitReply_ReturnsTheLandedAppend_AndDoesNotRetry | CanDropCommitReply | This backend cannot drop a commit reply, because its append has no separate commit step. |
+| InMemoryReadHorizonContractTests.LostReply_WhenReadBackFails_ThrowsUnknown_AndStoresOne | CanFailAppendReadBack | This backend cannot fail the read that follows a commit, because its append has no separate commit step. |
 | InMemoryReadHorizonContractTests.OpenAppend_DoesNotLetALaterCommitSkipIt_SnapshotOff | HasReadHorizon && CanPauseBeforeCommit | This backend's append commits in the same call and has no read horizon. |
 | InMemoryReadHorizonContractTests.OpenAppend_DoesNotLetALaterCommitSkipIt_SnapshotOn | HasReadHorizon && CanPauseBeforeCommit | This backend's append commits in the same call and has no read horizon. |
 | InMemoryReadHorizonContractTests.PausedAppend_KillConnection_NextAppendStillCommits | CanPauseBeforeCommit && CanKillConnection | This backend cannot kill a connection, because its append does not hold one. |
+| InMemoryReadHorizonContractTests.UnknownThenExpectedVersion_ThrowsConcurrencyException_AndStoresOne | CanFailAppendReadBack | This backend cannot fail the read that follows a commit, because its append has no separate commit step. |
+| InMemoryReadHorizonContractTests.UnknownThenNoVersionAndNoCondition_IsStoredAgain | CanFailAppendReadBack | This backend cannot fail the read that follows a commit, because its append has no separate commit step. |
+| InMemoryReadHorizonContractTests.UnknownThenOwnTagCondition_ThrowsConcurrencyException_AndStoresOne | CanFailAppendReadBack | This backend cannot fail the read that follows a commit, because its append has no separate commit step. |
 | InMemorySnapshotContractTests.CorruptSnapshot_FallsBackToFullReplay | CanCorruptDcbSnapshot | This backend does not expose the stored snapshot bytes to replace. |
 | InMemorySubscriptionContractTests.FailedSubscription_CompletesWithSubscriptionFailedException | CanBreakLiveReads | This backend has no table to rename while a subscription is reading. |
 | InMemorySubscriptionContractTests.Signal_IsRaisedOnlyAfterCommit | CanPauseBeforeCommit | This backend's append commits before the call returns, so there is no moment to pause before commit. |

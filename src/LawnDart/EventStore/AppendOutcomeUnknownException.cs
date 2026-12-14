@@ -5,7 +5,7 @@ namespace LawnDart.EventStore;
 /// </summary>
 public sealed class AppendOutcomeUnknownException : InvalidOperationException
 {
-    private const string Message =
+    private const string OutcomeMessage =
         "The append was sent and the store could not tell whether it was saved. Read the stream, or run the append condition's query, before sending it again.";
 
     /// <summary>Creates the exception.</summary>
@@ -25,7 +25,7 @@ public sealed class AppendOutcomeUnknownException : InvalidOperationException
     /// The message says to read the stream, or to run the append condition's query, before sending the append again.
     /// </summary>
     public AppendOutcomeUnknownException(Exception inner)
-        : base(Message, inner)
+        : base(OutcomeMessage, inner)
     {
     }
 }

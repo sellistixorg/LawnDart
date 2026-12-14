@@ -74,6 +74,7 @@ changes to the public API.
 - SQL Server tables, columns, indexes, sequences, and the format stamp are listed in `docs/SQL_SERVER_TABLES.md`.
 - Tenancy modes, query scope, and how a host maps a caller onto `Query.ForTenant` or `Query.ForAllTenants` are in `docs/TENANCY.md`.
 - SQL Server projections register `SqlProjectionStoreOptions` (`EnableSingleRunnerLock`, `LockProbeInterval` default 2 seconds) and `SqlProjectionRunnerLock`.
+- `ContractCapabilities.CanFailAppendReadBack` and `IContractHooks.FailNextReadBack` let a contract test fail the read that follows a commit. The caller then sees `AppendOutcomeUnknownException`.
 
 ### Fixed
 

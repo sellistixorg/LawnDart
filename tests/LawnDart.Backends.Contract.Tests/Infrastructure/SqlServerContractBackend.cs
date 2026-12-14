@@ -40,6 +40,7 @@ public sealed class SqlServerContractBackend : IFullContractBackend
         AppendLocksPerTag = true,
         CanDropCommitReply = true,
         CanFailCommit = true,
+        CanFailAppendReadBack = true,
         CanKillConnection = true,
         CanBreakLiveReads = true,
         CanCorruptDcbSnapshot = true,
@@ -341,6 +342,8 @@ sealed class SqlServerContractHooks : IContractHooks
 
     public bool CanFailCommit => true;
 
+    public bool CanFailAppendReadBack => true;
+
     public bool CanKillConnection => true;
 
     public bool CanBreakLiveReads => true;
@@ -377,6 +380,8 @@ sealed class SqlServerContractHooks : IContractHooks
             throw new InvalidOperationException("commit did not finish");
         };
     }
+
+    public void FailNextReadBack() => _store.FailAppendReadBack = true;
 
     public async Task KillOpenConnectionAsync(CancellationToken cancellationToken = default)
     {
