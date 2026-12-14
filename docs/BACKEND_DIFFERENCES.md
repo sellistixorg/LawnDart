@@ -38,9 +38,20 @@ See [Position ranges](POSITION_RANGES.md).
 
 SQL Server and Postgres projection checkpoints keep the row on delete. The stored position becomes -1 and `leader_epoch` increases by 1. The in-memory checkpoint store removes the row. A later save can start again from the new position. SQL Server runs one copy of each projection for each node number with a session application lock. Postgres uses a session lock, and a lease row when the connection cannot hold a session lock. Both reject a checkpoint save whose epoch is older than the stored epoch.
 
+## Appends with an unknown outcome
+
+SQL Server and Postgres do not send an append again after the commit is attempted. The shared type is `AppendOutcomeUnknownException` in `LawnDart.EventStore`.
+
+SQL Server reads the reserved positions with `READCOMMITTEDLOCK`. A match returns the landed append. A completed read that finds a position missing throws the original error, and the caller may send the append again. A read that fails throws `AppendOutcomeUnknownException`. See [SQL Server](packages/eventsourcing-sqlserver.md#appends-with-an-unknown-outcome).
+
+Postgres returns the saved rows when it can read them back. When it can tell the append was not saved, it tries once. When it cannot tell, it throws `AppendOutcomeUnknownException`. See [Postgres](packages/eventsourcing-postgres.md#append).
+
+A retry with an expected version or a condition is safe. A retry with neither is stored again. Event ids are not unique.
+
 ## Related
 
 - [Backend selection](BACKEND_SELECTION.md)
 - [Position ranges](POSITION_RANGES.md)
 - [Postgres event store](packages/eventsourcing-postgres.md)
 - [SQL Server event store](packages/eventsourcing-sqlserver.md)
+- [Contract tests](packages/eventsourcing-testing.md)

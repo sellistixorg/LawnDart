@@ -132,6 +132,18 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
     /// </summary>
     internal Func<SqlTransaction, CancellationToken, Task>? CommitHook { get; set; }
 
+    /// <summary>
+    /// Test seam. Throws before the append transaction opens, inside the retry loop.
+    /// A transient <see cref="SqlException"/> here is retried. Commit has not been attempted.
+    /// </summary>
+    internal Func<Exception?>? FailAppendBeforeBatch { get; set; }
+
+    /// <summary>
+    /// Test seam. The follow-up read of the reserved positions throws, so the caller sees
+    /// <see cref="AppendOutcomeUnknownException"/> and the append is not sent again.
+    /// </summary>
+    internal bool FailAppendReadBack { get; set; }
+
     internal string QualifiedEventsTable => _qTable;
 
     internal string QualifiedRegistryTable => _qRegistry;
@@ -436,13 +448,21 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            var landed = await TryReadCommittedAppendAsync(tenantKey, eventIds, result, cancellationToken).ConfigureAwait(false);
-            if (landed)
+            // Roll our transaction back before the read. A locking read of rows this
+            // transaction still holds would wait for a rollback that is waiting for the read.
+            // A commit that already finished is left as it is. A commit still arriving on
+            // the server is waited for by the read.
+            await RollbackQuietlyAsync(transaction, CancellationToken.None).ConfigureAwait(false);
+            switch (await TryReadCommittedAppendAsync(tenantKey, eventIds, result, cancellationToken).ConfigureAwait(false))
             {
-                SignalCommitted(result);
-                return result;
+                case AppendReadBack.Landed:
+                    SignalCommitted(result);
+                    return result;
+                case AppendReadBack.NotLanded:
+                    throw new CommitUncertainException(ex);
+                default:
+                    throw new AppendOutcomeUnknownException(AppendOutcomeUnknownException.DefaultMessage, ex);
             }
-            throw new CommitUncertainException(ex);
         }
     }
 
@@ -482,30 +502,52 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
         }
     }
 
+    private enum AppendReadBack
+    {
+        Landed,
+        NotLanded,
+        Unknown
+    }
+
     /// <summary>
-    /// After a failed commit, reads the positions this append reserved. The append landed when every
-    /// position holds the event id and tenant this append wrote. Event ids are not unique, so the
-    /// position is the key and the id and tenant are compared here.
+    /// After a commit was attempted, reads the positions this append reserved.
+    /// Landed means every position holds this append's event id and tenant.
+    /// Not landed means the read completed and a position is missing or holds something else.
+    /// Unknown means the read itself failed, including a lock wait that ended.
+    /// The read takes shared locks (<c>READCOMMITTEDLOCK</c>) so a commit that is still
+    /// arriving is visible when it finishes. Event ids are not unique, so the position
+    /// is the key and the id and tenant are compared here.
     /// </summary>
-    private async Task<bool> TryReadCommittedAppendAsync(
+    private async Task<AppendReadBack> TryReadCommittedAppendAsync(
         int tenantKey,
         IReadOnlyList<Guid> eventIds,
         AppendResult result,
         CancellationToken cancellationToken)
     {
         if (eventIds.Count == 0 || result.SequencePositions.Count != eventIds.Count)
-            return false;
+            return AppendReadBack.NotLanded;
 
         try
         {
+            if (FailAppendReadBack)
+                throw new InvalidOperationException("read-back failed");
+
             var first = result.SequencePositions.Min();
             var last = result.SequencePositions.Max();
             var connection = new SqlConnection(_connectionString);
             await using var connectionDisposal = connection.ConfigureAwait(false);
             await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
             var command = new SqlCommand(
-                $"SELECT global_position, event_id, tenant_key FROM {_qTable} WHERE global_position BETWEEN @First AND @Last",
-                connection);
+                $"""
+                SET LOCK_TIMEOUT 30000;
+                SELECT global_position, event_id, tenant_key
+                FROM {_qTable} WITH (READCOMMITTEDLOCK)
+                WHERE global_position BETWEEN @First AND @Last
+                """,
+                connection)
+            {
+                CommandTimeout = 60
+            };
             await using var commandDisposal = command.ConfigureAwait(false);
             command.Parameters.Add(new SqlParameter("@First", SqlDbType.BigInt) { Value = first });
             command.Parameters.Add(new SqlParameter("@Last", SqlDbType.BigInt) { Value = last });
@@ -520,14 +562,14 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
                 if (!found.TryGetValue(result.SequencePositions[i], out var row)
                     || row.Id != eventIds[i]
                     || row.Tenant != tenantKey)
-                    return false;
+                    return AppendReadBack.NotLanded;
             }
 
-            return true;
+            return AppendReadBack.Landed;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return false;
+            return AppendReadBack.Unknown;
         }
     }
 
@@ -1410,6 +1452,9 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
         bool isDcb,
         CancellationToken cancellationToken)
     {
+        if (FailAppendBeforeBatch?.Invoke() is { } batchFailure)
+            throw batchFailure;
+
         var connection = new SqlConnection(_connectionString);
         await using var connectionDisposal = connection.ConfigureAwait(false);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);

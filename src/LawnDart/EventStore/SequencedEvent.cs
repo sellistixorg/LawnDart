@@ -40,7 +40,12 @@ public class SequencedEvent
     public IReadOnlyList<Tag> Tags { get; init; } = Array.Empty<Tag>();
 
     /// <summary>Creates a sequenced event.</summary>
+    /// <param name="event">The event.</param>
+    /// <param name="sequencePosition">Global sequence position assigned when the event was appended.</param>
+    /// <param name="streamId">Stream the event belongs to.</param>
     /// <param name="version">Version within the stream. For a dynamic consistency boundary event, versions only increase. They are not a count and they have gaps.</param>
+    /// <param name="metadata">Event metadata.</param>
+    /// <param name="tags">Tags stored on the event. A null list is stored empty.</param>
     public SequencedEvent(
         IEvent @event,
         long sequencePosition,

@@ -114,6 +114,8 @@ public interface IEventStore : IStreamRegistry
     /// and an optional <see cref="AppendResult.ConsistencyMarker"/> populated by backends that support
     /// hash-based concurrency control. Null for SQL Server / in-memory backends.
     /// </returns>
+    /// <exception cref="ConcurrencyException">The expected version was not met.</exception>
+    /// <exception cref="AppendOutcomeUnknownException">The append was sent and the store could not tell whether it was saved. Read the stream before sending it again.</exception>
     [System.Diagnostics.CodeAnalysis.SuppressMessage("ApiDesign", "RS0026:Do not add multiple public overloads with optional parameters", Justification = "The two appends take different required parameters (a stream id or an append condition), so a call always picks one.")]
     Task<AppendResult> AppendAsync(
         StreamId streamId,
@@ -139,7 +141,8 @@ public interface IEventStore : IStreamRegistry
     /// and an optional <see cref="AppendResult.ConsistencyMarker"/> populated by backends that support
     /// hash-based concurrency control. Null for SQL Server / in-memory backends.
     /// </returns>
-    /// <exception cref="ConcurrencyException">Thrown if the append condition fails.</exception>
+    /// <exception cref="ConcurrencyException">The append condition failed.</exception>
+    /// <exception cref="AppendOutcomeUnknownException">The append was sent and the store could not tell whether it was saved. Run the same query before sending it again.</exception>
     [System.Diagnostics.CodeAnalysis.SuppressMessage("ApiDesign", "RS0026:Do not add multiple public overloads with optional parameters", Justification = "The two appends take different required parameters (a stream id or an append condition), so a call always picks one.")]
     Task<AppendResult> AppendAsync(
         IEnumerable<TaggedEvent> events,
