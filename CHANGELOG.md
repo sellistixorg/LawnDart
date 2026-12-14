@@ -66,6 +66,7 @@ changes to the public API.
 - `OutboxMessage.PublishedTo` records which publishers already published a row, one bit per publisher in registration order.
 - `EventSourcingOptions.OutboxSentRetention` (default 7 days) and `IOutboxWriter.DeleteSentAsync`. The outbox processor deletes sent rows on its own loop. `OutboxTelemetry` counts `outbox.deleted`.
 - SQL Server tables, columns, indexes, sequences, and the format stamp are listed in `docs/SQL_SERVER_TABLES.md`.
+- Tenancy modes, query scope, and how a host maps a caller onto `Query.ForTenant` or `Query.ForAllTenants` are in `docs/TENANCY.md`.
 
 ### Fixed
 

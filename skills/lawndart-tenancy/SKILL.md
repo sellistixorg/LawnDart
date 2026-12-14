@@ -67,4 +67,4 @@ The stream id carries the tenant. Metadata tenant, when set, must match it.
 
 `AddLawnDart` registers `AmbientTenantContextProvider` unless you replace `ITenantContextProvider`. `FixedTenantContextProvider` always returns one tenant id. `AmbientTenantContextProvider.SetTenant` sets the id for the current async flow.
 
-See `docs/METADATA.md` and `docs/TAGGING.md`.
+See `docs/TENANCY.md`, `docs/METADATA.md`, and `docs/TAGGING.md`.

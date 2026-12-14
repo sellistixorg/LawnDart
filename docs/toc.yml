@@ -36,6 +36,8 @@
   href: SQL_SERVER_TABLES.md
 - name: Stream IDs
   href: STREAM_IDS.md
+- name: Tenancy
+  href: TENANCY.md
 - name: Tagging
   href: TAGGING.md
 - name: DCB
