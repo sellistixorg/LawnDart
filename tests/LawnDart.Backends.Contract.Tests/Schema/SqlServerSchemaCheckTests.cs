@@ -517,7 +517,7 @@ public sealed class SqlServerSchemaCheckFixture : IAsyncLifetime
     public async Task InitializeAsync()
     {
         _container = await MsSqlContainerStartup.StartAsync(() =>
-            new MsSqlBuilder(MsSqlTestImage.Server2025)
+            new MsSqlBuilder(MsSqlTestImage.Current)
                 .WithPassword("Test123!")
                 .Build());
         AdminConnectionString = _container.GetConnectionString();

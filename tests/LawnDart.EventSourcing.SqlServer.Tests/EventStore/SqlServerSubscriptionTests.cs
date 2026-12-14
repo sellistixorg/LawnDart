@@ -25,7 +25,7 @@ public class SqlServerSubscriptionTests : IAsyncLifetime
     public async Task InitializeAsync()
     {
         _container = await MsSqlContainerStartup.StartAsync(() =>
-            new MsSqlBuilder(MsSqlTestImage.Server2025)
+            new MsSqlBuilder(MsSqlTestImage.Current)
                 .WithPassword("Test123!")
                 .Build());
         _connectionString = _container.GetConnectionString();

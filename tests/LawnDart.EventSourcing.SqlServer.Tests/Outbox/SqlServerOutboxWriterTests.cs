@@ -21,7 +21,7 @@ public class SqlServerOutboxWriterTests : IAsyncLifetime
     public async Task InitializeAsync()
     {
         _container = await MsSqlContainerStartup.StartAsync(() =>
-            new MsSqlBuilder(MsSqlTestImage.Server2025).Build());
+            new MsSqlBuilder(MsSqlTestImage.Current).Build());
         _connectionString = _container.GetConnectionString();
 
         _writer = new SqlServerOutboxWriter(_connectionString, logger: NullLogger<SqlServerOutboxWriter>.Instance);
