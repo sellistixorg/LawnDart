@@ -71,9 +71,9 @@ The repository check is `python3 tools/check-build-kit.py`. It checks the Target
 
 ## Version
 
-Clone the git tag that matches your package versions. A height-suffixed build such as `0.7.0-alpha.1.1` still matches Targets `0.7`. The Targets line in `skills/BUILD_KIT.md` is the kit's declared minor. `LawnDart.Cli` embeds the kit from the same commit, so the tool and the kit stay on one version.
+Clone the git tag that matches your package versions. A height-suffixed build such as `0.8.0-alpha.1.1` still matches Targets `0.8`. The Targets line in `skills/BUILD_KIT.md` is the kit's declared minor. `LawnDart.Cli` embeds the kit from the same commit, so the tool and the kit stay on one version.
 
-`LawnDart.Cli` rewrites a link that is not inside the installed kit to a GitHub URL. Release tags use the `v` prefix (`v0.7.0-alpha.8` for version `0.7.0-alpha.8`). A height build such as `0.7.0-alpha.8.32` is not a tag, so those links use `main`.
+`LawnDart.Cli` rewrites a link that is not inside the installed kit to a GitHub URL. Release tags use the `v` prefix (`v0.8.0-alpha.1` for version `0.8.0-alpha.1`). A height build such as `0.8.0-alpha.1.32` is not a tag, so those links use `main`.
 
 The skill files in this repository:
 

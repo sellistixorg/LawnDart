@@ -6,7 +6,7 @@ The kit lives in this repository. Its version is the git tag, and it is the same
 
 The kit has 11 skills.
 
-Targets LawnDart 0.7
+Targets LawnDart 0.8
 
 This line is the kit minor. A maintainer updates it in the same change as `MinVerMinimumMajorMinor`. See [CONTRIBUTING.md](../CONTRIBUTING.md).
 
