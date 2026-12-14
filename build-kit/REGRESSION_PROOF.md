@@ -1,14 +1,11 @@
-# One-time regression proof (RDY-08)
+# Regression proof
 
-Not a CI job. Recorded so the tripwire is known to work.
+If a public API the sample host calls is removed, `samples/Library.Host` stops compiling. CI builds the samples, so the break is caught. This file records one time that check was tried by hand. It is not a CI job.
 
-**When:** 2026-09-14  
-**What:** Commented out `WithCommandHandlers<TMarker>()` in
-`src/LawnDart.EventSourcing/Context/BoundedContextBuilderExtensions.cs`
-(the `RDY-02` marker overload).  
-**Result:** `dotnet build samples/Library.Host` failed with CS1061 on
-`LibraryHost.cs` lines 24, 46, and 55 (`ctx.WithCommandHandlers<BorrowBookHandler>()`).  
-**Restore:** The method was put back. `dotnet test samples/Library.Domain.Tests`
-was green again (4 passed).
+**When:** 2026-09-14.
 
-Do not automate this. Repeat only if the check itself is rewritten.
+**What:** The marker overload of `WithCommandHandlers<TMarker>()` was commented out of the bounded-context builder.
+
+**Result:** `dotnet build samples/Library.Host` failed. The host calls that method. The method was restored, and `dotnet test samples/Library.Domain.Tests` passed again.
+
+Repeat the edit only if you are checking the tripwire itself. Put the method back. Do not automate it.

@@ -1,6 +1,8 @@
 using LawnDart;
 using LawnDart.Aggregates;
 using LawnDart.EventStore;
+using LawnDart.Metadata;
+using LawnDart.Publishing;
 using LawnDart.Testing.Bdd;
 using Library.Domain;
 using Library.Host;
@@ -120,5 +122,38 @@ public sealed class LibraryBookTests
         Assert.Equal(
             "PostgresEventStore",
             sp.GetRequiredKeyedService<IEventStore>("default").GetType().Name);
+    }
+
+    [Fact]
+    public void add_sql_library_with_translated_notice_registers()
+    {
+        var services = new ServiceCollection();
+        LibraryHost.AddSqlLibraryWithTranslatedNotice(
+            services,
+            "Server=127.0.0.1;Database=unused;TrustServerCertificate=True");
+        using var sp = services.BuildServiceProvider();
+        Assert.NotNull(sp.GetService<IAggregateRepository>());
+        Assert.Contains(
+            typeof(BookBorrowedNotice),
+            sp.GetRequiredService<PublishedEventCatalog>().PublishedTypes);
+    }
+
+    [Fact]
+    public async Task shared_tenancy_appends_for_a_tenant_and_reads_with_for_tenant()
+    {
+        var services = new ServiceCollection();
+        LibraryHost.AddSharedTenancyLibrary(services);
+        await using var provider = services.BuildServiceProvider();
+        var store = provider.GetRequiredService<IEventStore>();
+        var bookId = Guid.NewGuid();
+        await store.AppendAsync(
+            StreamId.For("acme", "Book", bookId.ToString()),
+            [new BookAdded(Guid.CreateVersion7(), DateTime.UtcNow, bookId, "Shared", "ISBN-1")],
+            metadata: new EventMetadata { TenantId = "acme" });
+        var read = await store.ReadByQueryAsync(Query.All().ForTenant("acme"));
+        Assert.Single(read.Events);
+        var added = Assert.IsType<BookAdded>(read.Events[0].Event);
+        Assert.Equal(bookId, added.BookId);
+        Assert.Equal("acme", read.Events[0].Metadata.TenantId);
     }
 }

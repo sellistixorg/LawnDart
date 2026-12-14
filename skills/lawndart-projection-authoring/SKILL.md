@@ -16,6 +16,8 @@ A view that spans stream types uses `[MultiStreamProjection]` and implements
 
 Do not implement `IProjector<TState>`. Lightweight does not call it.
 
+The single-runner lock is described in [`lawndart-lightweight-projections`](../lawndart-lightweight-projections/SKILL.md).
+
 Excerpt from `samples/Library.Host/LibraryCatalogProjection.cs`.
 `BookCatalogView` is in `samples/Library.Domain/Projections/LibraryProjector.cs`.
 

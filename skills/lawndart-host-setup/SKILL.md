@@ -7,11 +7,13 @@ description: Hub skill for wiring LawnDart in Program.cs. Packages, AddLawnDart,
 
 Use this skill first when wiring a new application on LawnDart packages.
 
+Tenancy rules are in [`lawndart-tenancy`](../lawndart-tenancy/SKILL.md). Schema initialization is in [`lawndart-schema-setup`](../lawndart-schema-setup/SKILL.md).
+
 ## Frozen surface
 
 1. **App-facing dispatch** is `ICommandHandler<T>` (HTTP, jobs). Register with `WithCommandHandlers<TMarker>()`.
 2. **Aggregates / DCB** declare closed `Handle(TCommand)`. `HandleCommandAsync` is persistence + authorization. Do not write the obsolete entity `HandleAsync<TCommand>` switch.
-3. **Load:** aggregate `GetOrCreateAsync<T>(id)` when the stream is `{type}:{guid}` (or `{tenant}:{type}:{guid}`); `GetOrCreateAsync<T>(streamId)` otherwise. DCB `GetOrCreateEntityAsync<T>(query)` then `Emit(event, tags)`.
+3. **Load:** aggregate `GetOrCreateAsync<T>(id)` when the stream is `{type}:{guid}` (or `{tenant}:{type}:{guid}`); `GetOrCreateAsync<T>(StreamId)` otherwise. Build the id with `StreamId.For`, `StreamId.Dcb`, or `StreamId.Parse`. DCB `GetOrCreateEntityAsync<T>(query)` then `Emit(event, tags)`.
 4. **Projections:** `ProjectionBase<TView>` plus a scope attribute (`[SingleStreamProjection]`, `[GlobalProjection]`, `[DcbProjection]`, `[MultiStreamProjection]`). `[ProjectionEndpoint]` is optional GET mapping. Multi-stream handlers also implement `IMultiStreamEntityResolver`. Do not implement `IProjector<TState>`.
 5. **Stores:** `UseInMemory` / `UseSqlServer` / `UsePostgres` on `AddBoundedContext(name)`. When `EnableOutbox` is true, call `PublishEvents` after `WithEventTypes`.
 
@@ -21,41 +23,53 @@ Use this skill first when wiring a new application on LawnDart packages.
 |---|---|
 | `LawnDart` | Always. Contracts and host core. |
 | `LawnDart.EventSourcing` | Runtime and `UseInMemory()`. |
-| `LawnDart.EventSourcing.SqlServer` | Durable store (`UseSqlServer`). |
+| `LawnDart.EventSourcing.SqlServer` | Durable SQL Server store (`UseSqlServer`). |
+| `LawnDart.EventSourcing.Postgres` | Durable Postgres store (`UsePostgres`). |
+| `LawnDart.EventSourcing.Testing` | Contract suite for a custom event store. |
 | `LawnDart.Projections.Lightweight` | Read models. |
-| `LawnDart.Projections.Lightweight.SqlServer` | SQL Server view and checkpoint stores (`AddSqlProjectionStores`). |
+| `LawnDart.Projections.Lightweight.SqlServer` | SQL Server projection store (`AddSqlProjectionStores`): one `SqlProjectionStore` (view store, checkpoint store, and atomic flush) and `SqlProjectionRunnerLock`. |
+| `LawnDart.Projections.Lightweight.Postgres` | Postgres projection store (`AddPostgresProjectionStores`). |
 | `LawnDart.Messaging` | Reactors or task processors. |
 | `LawnDart.Messaging.InMemory` | Choreography without a broker. |
 | `LawnDart.Messaging.RabbitMQ` | A RabbitMQ broker (`AddRabbitMqTransport`). |
 | `LawnDart.Messaging.AzureServiceBus` | An Azure Service Bus namespace (`AddAzureServiceBusTransport`). |
 | `LawnDart.Messaging.AwsSqs` | Amazon SQS with SNS fan-out (`AddAwsSqsTransport`). |
-| `LawnDart.Messaging.SqlServer` | Inbox dedup that survives a restart (`AddSqlInboxStore`). |
+| `LawnDart.Messaging.SqlServer` | SQL Server inbox (`AddSqlInboxStore`). |
+| `LawnDart.Messaging.Postgres` | Postgres inbox (`AddPostgresInboxStore`). |
+| `LawnDart.Messaging.Testing` | Contract suite for a custom transport. |
 | `LawnDart.AspNetCore` | HTTP POST to a command. |
 | `LawnDart.Authorization.AspNetCore` | HTTP claims on those commands. |
 | `LawnDart.Testing` | Given / when / then against InMemory. |
-| `LawnDart.Analyzers` | Optional `LDT*` schema checks at `dotnet build`. |
+| `LawnDart.Analyzers` | Optional `LDT001`, `LDT002`, and `LDT003` event-schema checks at `dotnet build`. |
+
+Install with `dotnet add package <name> --prerelease`.
 
 ## Decision tree
 
-1. **Tests only?** → `lawndart-event-store` → `UseInMemory()` on `"default"`, then `lawndart-testing`.
-2. **Durable store?** → `lawndart-event-store` → `UseSqlServer()`. Call `SqlServerEventStore.InitializeSchemaAsync` from a deploy or admin step, not on every app startup. SQL snapshots are opt-in (`WithSnapshots`). See `docs/SCHEMA_INITIALIZATION.md`.
-3. **More than one domain store?** → `lawndart-bounded-context`.
-4. **Domain types?** → `lawndart-domain-model`. DCB entity → the DCB section there.
-5. **GWT proof?** → `lawndart-testing`.
-6. **Process / reaction?** → `lawndart-reactions`.
-7. **Read models?** → `lawndart-lightweight-projections` after the store, then `lawndart-projection-authoring`. SQL Server views: package `LawnDart.Projections.Lightweight.SqlServer`, `using LawnDart.Projections.Lightweight.SqlServer`, then `AddSqlProjectionStores` and `InitializeSqlProjectionStoresAsync` from a deploy or admin step. See `docs/SCHEMA_INITIALIZATION.md`.
-8. **HTTP?** → `lawndart-aspnet-hosting`.
+1. **Tests only?** `lawndart-event-store`, then `UseInMemory()` on `"default"`, then `lawndart-testing`.
+2. **Durable store?** `lawndart-event-store`, then `UseSqlServer()` or `UsePostgres()`. Call the matching `Initialize*Async` from a deploy or admin step, not on every app startup. See `lawndart-schema-setup`. SQL snapshots are opt-in (`WithSnapshots`).
+3. **Tenancy?** `lawndart-tenancy`. The default is `Tenancy.Shared`.
+4. **More than one domain store?** `lawndart-bounded-context`.
+5. **Domain types?** `lawndart-domain-model`. DCB entity: the DCB section there.
+6. **GWT proof?** `lawndart-testing`.
+7. **Process / reaction?** `lawndart-reactions`.
+8. **Read models?** `lawndart-lightweight-projections` after the store, then `lawndart-projection-authoring`.
+9. **HTTP?** `lawndart-aspnet-hosting`.
 
-Bounded context ≠ multi-tenancy. Multiple contexts = separate event stores.
+Bounded context is not multi-tenancy. Multiple contexts are separate event stores. Tenant ids belong on stream ids and on queries. See `lawndart-tenancy`.
 
 `WithUpcasters` follows `WithEventTypes` when a family has historical types. See `docs/EVENT_SCHEMA_VERSIONING.md`.
 
 ## Base registration
 
-Excerpt from `samples/Library.Host/LibraryHost.cs` (`AddInMemoryLibrary`):
+`Tenancy` is in namespace `LawnDart`. Excerpt from `samples/Library.Host/LibraryHost.cs` (`AddInMemoryLibrary`):
 
 ```csharp
-services.AddLawnDart(o => o.RequireTenantId = false);
+using LawnDart;
+```
+
+```csharp
+services.AddLawnDart(o => o.Tenancy = Tenancy.Single);
 services.AddInMemoryMessaging();
 services.AddReactor<LoanNoticeReactor, BookBorrowed>();
 services.AddInMemoryProjectionStores("default");

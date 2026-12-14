@@ -2,10 +2,10 @@
 
 LawnDart is the .NET runtime that event-modeled systems compile into.
 
-You model slices in Eventhesis, in prooph board, in eventmodelers.ai, or on a
-whiteboard, and LawnDart is what they become: commands, events, state,
-projections, with a production path that swaps the event store, views, and
-checkpoints to SQL Server or Postgres by dependency injection.
+You model slices in Eventhesis or on a whiteboard, and LawnDart is what they
+become: commands, events, state, projections, with a production path that
+swaps the event store, views, and checkpoints to SQL Server or Postgres by
+dependency injection.
 
 That is a different product from the ones readers usually compare first.
 
@@ -35,12 +35,3 @@ Supported today:
 - **Modelling:** aggregates and DCB behind one store contract.
 
 That set is the product.
-
-## A separate store on the same contract
-
-[Boomerang](https://github.com/sellistix/Sellistix.Patterns) is a separate
-product, not a LawnDart package or tier. It is a generic event store that
-implements LawnDart's frozen `IEventStore` contract. Its own published numbers
-(eight subscribers, two writers, thirty seconds, fsync on: p50 0.28 ms, p99
-0.55 ms, ~50K events/sec) are Boomerang's, not LawnDart's. They show what that
-contract can be driven by.
