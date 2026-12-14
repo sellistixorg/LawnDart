@@ -207,7 +207,9 @@ public abstract class ReadHorizonContractTests : ContractSuite
     [ContractFact]
     public async Task LostReply_WhenReadBackFails_ThrowsUnknown_AndStoresOne()
     {
-        SkipUnless(Cap.CanFailAppendReadBack, CannotFailReadBack);
+        SkipUnless(
+            Cap.CanFailAppendReadBack,
+            "This backend cannot fail the read that follows a commit, because its append has no separate commit step.");
         var opened = await Backend.OpenEventStoreAsync(ContractStores.Isolated());
         var stream = StreamId.Parse("test:s1");
         opened.Hooks.DropNextCommitReply();
@@ -224,7 +226,9 @@ public abstract class ReadHorizonContractTests : ContractSuite
     [ContractFact]
     public async Task UnknownThenExpectedVersion_ThrowsConcurrencyException_AndStoresOne()
     {
-        SkipUnless(Cap.CanFailAppendReadBack, CannotFailReadBack);
+        SkipUnless(
+            Cap.CanFailAppendReadBack,
+            "This backend cannot fail the read that follows a commit, because its append has no separate commit step.");
         var options = ContractStores.Isolated();
         var opened = await Backend.OpenEventStoreAsync(options);
         var stream = StreamId.Parse("test:s1");
@@ -242,7 +246,9 @@ public abstract class ReadHorizonContractTests : ContractSuite
     [ContractFact]
     public async Task UnknownThenOwnTagCondition_ThrowsConcurrencyException_AndStoresOne()
     {
-        SkipUnless(Cap.CanFailAppendReadBack, CannotFailReadBack);
+        SkipUnless(
+            Cap.CanFailAppendReadBack,
+            "This backend cannot fail the read that follows a commit, because its append has no separate commit step.");
         var options = ContractStores.Isolated(tenancy: Tenancy.Shared);
         var opened = await Backend.OpenEventStoreAsync(options);
         var tag = Tag.Create("order", Guid.NewGuid().ToString("N"));
@@ -267,7 +273,9 @@ public abstract class ReadHorizonContractTests : ContractSuite
     [ContractFact]
     public async Task UnknownThenNoVersionAndNoCondition_IsStoredAgain()
     {
-        SkipUnless(Cap.CanFailAppendReadBack, CannotFailReadBack);
+        SkipUnless(
+            Cap.CanFailAppendReadBack,
+            "This backend cannot fail the read that follows a commit, because its append has no separate commit step.");
         var options = ContractStores.Isolated();
         var opened = await Backend.OpenEventStoreAsync(options);
         var stream = StreamId.Parse("test:s1");
@@ -280,9 +288,6 @@ public abstract class ReadHorizonContractTests : ContractSuite
         await again.Store.AppendAsync(stream, [ContractEvent.Tick()]);
         Assert.Equal(2, (await again.Store.ReadStreamAsync(stream)).Count);
     }
-
-    private const string CannotFailReadBack =
-        "This backend cannot fail the read that follows a commit, because its append has no separate commit step.";
 
     private static async Task<long> WaitForHeadAsync(IEventStore store, long expected, TimeSpan timeout)
     {

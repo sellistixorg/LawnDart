@@ -120,16 +120,20 @@ public sealed class SqlServerAppendOutcomeTests
             throw new InvalidOperationException("commit did not finish");
         };
 
+        var eventId = Guid.CreateVersion7();
+        var metadata = System.Text.Encoding.UTF8.GetBytes("{\"EventId\":\"" + eventId.ToString("D") + "\"}");
+        var one = new AppendEvent("OrderPlaced", "{}"u8.ToArray(), metadata);
         var stream = Stream();
-        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => store.AppendAsync(stream, [ContractEvent.Tick()]));
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => store.AppendAsync(stream, [one]));
         Assert.Equal("commit did not finish", ex.Message);
         Assert.Equal(1, attempts);
         Assert.Equal(0, await CountEventsAsync(store));
 
         store.CommitHook = null;
-        await store.AppendAsync(stream, [ContractEvent.Tick()]);
+        await store.AppendAsync(stream, [one]);
         Assert.Equal(1, await CountEventsAsync(store));
         Assert.Equal(1, attempts);
+        Assert.Equal(eventId, Assert.Single(await EventIdsAsync(store)));
     }
 
     [Fact]
@@ -147,7 +151,7 @@ public sealed class SqlServerAppendOutcomeTests
 
         var ex = await Assert.ThrowsAnyAsync<Exception>(() => store.AppendAsync(Stream(), [ContractEvent.Tick()]));
 
-        Assert.IsNotType<AppendOutcomeUnknownException>(ex);
+        Assert.IsType<SqlException>(ex);
         Assert.Equal(1, attempts);
         Assert.Equal(0, await CountEventsAsync(store));
     }
@@ -232,11 +236,11 @@ public sealed class SqlServerAppendOutcomeTests
     }
 
     [Fact]
-    public async Task KilledPooledSessions_FirstAppendStaysStoredOnce()
+    public async Task KilledPooledSessions_NextAppendThrowsSqlException_AndStoresNothing()
     {
         // Stopping the container left the next append unable to find the server.
-        // Killing the idle pooled sessions is the check that a dead connection
-        // cannot write the first append a second time.
+        // Killing the idle pooled sessions is the check. The next append throws,
+        // and the first append stays stored once.
         var store = await OpenAsync();
         var first = Stream();
         await store.AppendAsync(first, [ContractEvent.Tick()]);
@@ -253,14 +257,9 @@ public sealed class SqlServerAppendOutcomeTests
             error = ex;
         }
 
+        Assert.IsType<SqlException>(error);
         Assert.Equal(1, await CountStreamAsync(store, first));
-        if (error is null)
-            Assert.Equal(1, await CountStreamAsync(store, second));
-        else
-        {
-            Assert.IsType<SqlException>(error);
-            Assert.Equal(0, await CountStreamAsync(store, second));
-        }
+        Assert.Equal(0, await CountStreamAsync(store, second));
     }
 
     [Fact]
@@ -308,29 +307,40 @@ public sealed class SqlServerAppendOutcomeTests
             ALTER DATABASE [{database}] SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE;
             """);
         var builder = new SqlConnectionStringBuilder(_fixture.ConnectionString) { InitialCatalog = database };
-        var store = await OpenAsync(connectionString: builder.ConnectionString);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        store.BeforeAppendCommit = async token =>
+        try
         {
-            entered.TrySetResult();
-            await release.Task.WaitAsync(token);
-        };
+            var store = await OpenAsync(connectionString: builder.ConnectionString);
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            store.BeforeAppendCommit = async token =>
+            {
+                entered.TrySetResult();
+                await release.Task.WaitAsync(token);
+            };
 
-        var append = store.AppendAsync(Stream(), [ContractEvent.Tick()]);
-        await entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
-        var position = await ReservedPositionAsync(store);
-        var plain = await ScalarAsync<int>(
-            store,
-            "SELECT COUNT(*) FROM {events} WHERE global_position = " + position.ToString(System.Globalization.CultureInfo.InvariantCulture));
-        Assert.Equal(0, plain);
+            var append = store.AppendAsync(Stream(), [ContractEvent.Tick()]);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            var position = await ReservedPositionAsync(store);
+            var plain = await ScalarAsync<int>(
+                store,
+                "SELECT COUNT(*) FROM {events} WHERE global_position = " + position.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            Assert.Equal(0, plain);
 
-        var locking = LockingCountAsync(store, position);
-        await WaitUntilLockingAsync(store);
-        release.TrySetResult();
-        Assert.Equal(1, await locking.WaitAsync(TimeSpan.FromSeconds(15)));
-        await append;
-        Assert.Equal(1, await CountEventsAsync(store));
+            var locking = LockingCountAsync(store, position);
+            await WaitUntilLockingAsync(store);
+            release.TrySetResult();
+            Assert.Equal(1, await locking.WaitAsync(TimeSpan.FromSeconds(15)));
+            await append;
+            Assert.Equal(1, await CountEventsAsync(store));
+        }
+        finally
+        {
+            release.TrySetResult();
+            await ExecuteMasterAsync(_fixture.ConnectionString, $"""
+                ALTER DATABASE [{database}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+                DROP DATABASE [{database}];
+                """);
+        }
     }
 
     private async Task<SqlServerEventStore> OpenAsync(

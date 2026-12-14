@@ -301,7 +301,7 @@ Primary key `pk_projection_views`, clustered on (`projection_type`, `instance_id
 | `node_id` | `INT` | no | |
 | `last_position` | `BIGINT` | no | |
 | `last_updated` | `DATETIME2(7)` | no | |
-| `total_events` | `BIGINT` | no | Default 0. SQL Server names that default. |
+| `total_events` | `BIGINT` | no | Default 0, with a system-generated constraint name. |
 | `leader_epoch` | `BIGINT` | no | Default constraint `df_projection_checkpoints_leader_epoch`, `0`. |
 
 Primary key `pk_projection_checkpoints`, clustered on (`projection_type`, `node_id`).

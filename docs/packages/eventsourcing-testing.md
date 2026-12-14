@@ -139,7 +139,7 @@ to true, such as `PreservesExactJsonText` and `StreamIdPrefixCaseInsensitive`.
 
 ## Skipped tests by store
 
-A store skips a contract test when it does not have the capability that test needs. The reason in the table is the text the test reported. A class with no skipped test is one line. `python3 tools/check-contract-skips.py` fails when a row names a test that is not in the suite, or a reason that no `SkipUnless` call contains.
+A store skips a contract test when it does not have the capability that test needs. The reason in the table is the text the test reported. A class with no skipped test is one line. `python3 tools/check-contract-skips.py` fails when a row names a test that is not declared on that class, or a reason that no `SkipUnless` call contains.
 
 Regenerate the tables with these three runs:
 

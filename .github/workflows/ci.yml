@@ -171,6 +171,7 @@ jobs:
     - name: Test SQL Server 2019
       if: steps.filter.outputs.run == 'true'
       env:
+        # Must match MsSqlTestImage.Version2019.
         LAWNDART_MSSQL_IMAGE: mcr.microsoft.com/mssql/server:2019-CU32-GDR14-ubuntu-20.04
         LAWNDART_EXPECT_SQL_MAJOR_VERSION: "15"
       run: |

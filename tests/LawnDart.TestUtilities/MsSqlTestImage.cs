@@ -6,7 +6,10 @@ namespace LawnDart.TestUtilities;
 /// </summary>
 public static class MsSqlTestImage
 {
-    /// <summary>SQL Server 2025 CU9 GDR1 on Ubuntu 22.04. Used by every pull request.</summary>
+    /// <summary>
+    /// SQL Server 2025 CU9 GDR1 on Ubuntu 22.04. Used by every pull request.
+    /// The Ubuntu 22.04 base is pinned because the 24.04 base fails to start more often in CI.
+    /// </summary>
     public const string Version2025 = "mcr.microsoft.com/mssql/server:2025-CU9-GDR1-ubuntu-22.04";
 
     /// <summary>Oldest supported SQL Server. SQL Server 2019 CU32 GDR14 on Ubuntu 20.04.</summary>

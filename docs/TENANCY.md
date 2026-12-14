@@ -69,7 +69,7 @@ When `EnforceDcbTenantIsolation` is on and the query has no `tenant:{id}` tag, t
 
 Comparison of two tenant ids is ordinal, so it is case sensitive. `Acme` and `acme` are two tenants. SQL Server stores `tenant_id` with collation `Latin1_General_100_BIN2`. Postgres stores it as `text` with collation `C`. The in-memory store compares with `StringComparison.Ordinal`.
 
-`FixedTenantContextProvider` checks the id in the constructor. Pass `validateNames: false` when `ValidateNames` is false. `AmbientTenantContextProvider` reads `LawnDartOptions` when dependency injection constructs it. `SetTenant` checks the id. An `X-Tenant-Id` header that fails the check returns 400. A missing header is left unset. See [Metadata](METADATA.md).
+`FixedTenantContextProvider` checks the id in the constructor. Pass `validateNames: false` when `ValidateNames` is false. `AmbientTenantContextProvider` reads `LawnDartOptions` when dependency injection constructs it. `SetTenant` checks the id. A missing header is left unset. The command endpoints in `LawnDart.AspNetCore` return 400 when `X-Tenant-Id` fails that check. See [HTTP commands](HTTP_COMMANDS.md).
 
 ## SQL Server tenant_key
 
