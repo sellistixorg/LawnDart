@@ -28,6 +28,9 @@ jobs:
     - name: Build kit checks
       run: python3 tools/check-build-kit.py
 
+    - name: Contract skip doc
+      run: python3 tools/check-contract-skips.py
+
     - name: Build
       run: dotnet build LawnDart.sln --no-restore --configuration Release
 

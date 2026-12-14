@@ -3,6 +3,8 @@
 In-memory, SQL Server, and Postgres share one store contract. A few
 behaviors differ. The shared contract tests record those differences as
 capability flags, so a test shows the difference instead of hiding it.
+The tests each store skips, and why, are in
+[Skipped tests by store](packages/eventsourcing-testing.md#skipped-tests-by-store).
 
 Event ids are stored, not unique, on every store. The same event id on a second
 stream, a second tenant, or a second append is a second row. An append retried
