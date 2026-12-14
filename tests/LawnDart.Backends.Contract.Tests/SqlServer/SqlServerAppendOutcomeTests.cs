@@ -167,7 +167,7 @@ public sealed class SqlServerAppendOutcomeTests
 
         var ex = await Assert.ThrowsAsync<AppendOutcomeUnknownException>(() => store.AppendAsync(Stream(), [ContractEvent.Tick()]));
 
-        Assert.Contains("could not tell whether it was saved", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("run the append condition's query, before sending it again", ex.Message, StringComparison.Ordinal);
         Assert.IsType<InvalidOperationException>(ex.InnerException);
         Assert.Equal(1, attempts);
         Assert.Equal(1, await CountEventsAsync(store));

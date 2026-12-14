@@ -313,7 +313,7 @@ When every reserved position holds this append's event id and tenant, the call r
 
 When the read completes and a position is missing, the original exception reaches the caller. The caller may send the append again. `CommitThrowsBeforeCommit_RethrowsOriginal_AndALaterAppendIsStoredOnce` stores that later append once. Killing the session at commit does the same: the original exception, nothing stored, and the append is not sent again. `KillAtCommit_RethrowsOriginal_AndDoesNotRetry`.
 
-When the read itself fails, the call throws `AppendOutcomeUnknownException` in `LawnDart.EventStore`. The message says to read the stream before sending the append again. `LostReply_WhenReadBackFails_ThrowsUnknown_AndDoesNotRetry`.
+When the read itself fails, the call throws `AppendOutcomeUnknownException` in `LawnDart.EventStore`. The message says to read the stream, or to run the append condition's query, before sending the append again. `LostReply_WhenReadBackFails_ThrowsUnknown_AndDoesNotRetry`.
 
 A cancellation during the commit is read the same way. The call returns the landed append, or throws the original error, or throws `AppendOutcomeUnknownException`. It does not throw `OperationCanceledException`. A cancellation before the commit is attempted still throws `OperationCanceledException`.
 

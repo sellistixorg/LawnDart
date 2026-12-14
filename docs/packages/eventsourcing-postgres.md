@@ -193,8 +193,7 @@ version on the dynamic consistency boundary stream throws `ArgumentException`. A
 that statement has been read, the store does not send it again. A
 cancellation after that point is handled the same way. If a later read
 cannot tell whether the rows were saved, the call throws
-`AppendOutcomeUnknownException` in `LawnDart.EventStore`. Read the stream before sending the append
-again.
+`AppendOutcomeUnknownException` in `LawnDart.EventStore`. Read the stream, or run the append condition's query, before sending the append again.
 
 A closed connection is judged by what the store can see. When it can tell
 the append was not saved, it drops that connection and tries the append
@@ -202,8 +201,7 @@ once. It logs one warning. The try uses the same cancellation token. When
 it cannot tell, it reads the event ids on that stream. If every event
 is stored there under the same event name, the call returns them. If the
 read still cannot tell, the call throws
-`AppendOutcomeUnknownException` in `LawnDart.EventStore`. Read the stream before sending the append
-again. A version conflict, a condition failure, a constraint failure, and a
+`AppendOutcomeUnknownException` in `LawnDart.EventStore`. Read the stream, or run the append condition's query, before sending the append again. A version conflict, a condition failure, a constraint failure, and a
 rejected login are reported as those errors when the events are not stored.
 
 A normal append takes a shared lock per tag, plus one shared lock for the

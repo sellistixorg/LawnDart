@@ -78,7 +78,7 @@ public interface IEventLog : IStreamRegistry
     /// must then be <see langword="null"/>. Versions in that stream only increase.
     /// </remarks>
     /// <exception cref="ConcurrencyException">The expected version was not met.</exception>
-    /// <exception cref="AppendOutcomeUnknownException">The append was sent and the store could not tell whether it was saved. Read the stream before sending it again.</exception>
+    /// <exception cref="AppendOutcomeUnknownException">The append was sent and the store could not tell whether it was saved. Read the stream, or run the append condition's query, before sending it again.</exception>
     [System.Diagnostics.CodeAnalysis.SuppressMessage("ApiDesign", "RS0026:Do not add multiple public overloads with optional parameters", Justification = "The two appends take different required parameters (a stream id or an append condition), so a call always picks one.")]
     Task<AppendResult> AppendAsync(
         StreamId streamId,
@@ -88,7 +88,7 @@ public interface IEventLog : IStreamRegistry
 
     /// <summary>Appends records under a dynamic consistency boundary <see cref="AppendCondition"/>.</summary>
     /// <exception cref="ConcurrencyException">The append condition failed.</exception>
-    /// <exception cref="AppendOutcomeUnknownException">The append was sent and the store could not tell whether it was saved. Run the same query before sending it again.</exception>
+    /// <exception cref="AppendOutcomeUnknownException">The append was sent and the store could not tell whether it was saved. Read the stream, or run the append condition's query, before sending it again.</exception>
     Task<AppendResult> AppendAsync(
         IEnumerable<AppendEvent> events,
         AppendCondition condition,

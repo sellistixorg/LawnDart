@@ -563,7 +563,7 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
     }
 
     private static AppendOutcomeUnknownException UnknownOutcome(Exception inner)
-        => new(AppendOutcomeUnknownException.DefaultMessage, inner);
+        => new(inner);
 
     /// <summary>
     /// Refuses a format 7 schema made by an earlier build of this branch. The stamp

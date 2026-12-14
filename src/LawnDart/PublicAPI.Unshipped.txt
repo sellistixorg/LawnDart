@@ -2,7 +2,7 @@
 LawnDart.EventStore.AppendOutcomeUnknownException
 LawnDart.EventStore.AppendOutcomeUnknownException.AppendOutcomeUnknownException(string! message) -> void
 LawnDart.EventStore.AppendOutcomeUnknownException.AppendOutcomeUnknownException(string! message, System.Exception! inner) -> void
-const LawnDart.EventStore.AppendOutcomeUnknownException.DefaultMessage = "The append was sent and the store could not tell whether it was saved. Read the stream before sending it again." -> string!
+LawnDart.EventStore.AppendOutcomeUnknownException.AppendOutcomeUnknownException(System.Exception! inner) -> void
 LawnDart.EventStore.EventLogQueryResult.TypesResolved.get -> bool
 LawnDart.EventStore.EventLogQueryResult.TypesResolved.init -> void
 LawnDart.EventStore.EventSubscriptionFailedException

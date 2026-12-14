@@ -465,7 +465,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
                 case AppendReadBack.NotLanded:
                     throw new CommitUncertainException(ex);
                 default:
-                    throw new AppendOutcomeUnknownException(AppendOutcomeUnknownException.DefaultMessage, ex);
+                    throw new AppendOutcomeUnknownException(ex);
             }
         }
     }
