@@ -286,11 +286,11 @@ range needs Enterprise edition. Without it, that rebuild is offline. Parallel
 query on partitioned tables is limited on Standard and Express. Correctness
 does not depend on a parallel plan. The engine allows 15,000 partitions.
 
-A format 7 database created before these ranges, including one whose stamp
-says ranges are off and whose tables are not row compressed, is refused.
-Recreate the database. A database created with `PositionPartitioning` set to
-false after this layout exists is a supported layout: plain tables, row
-compression, and the procedure. Format stays 7.
+A store from 0.7.0-alpha.8 is events format 6. `InitializeSchemaAsync` throws
+`IncompatibleEventStoreSchemaException` and changes nothing. Recreate the
+database. A database created by this version with `PositionPartitioning` set
+to false stays supported: plain tables, row compression, and the procedure.
+Format stays 7.
 
 ## Changing the layout of an existing store
 
