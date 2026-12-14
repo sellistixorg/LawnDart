@@ -50,6 +50,7 @@ changes to the public API.
 - SQL Server event store indexes: added `ix_events_type` on (`event_type_id`, `global_position`) and, with `Tenancy.Shared`, `ix_events_tenant` on (`tenant_key`, `global_position`). Removed `IX_Events_Timestamp`, `IX_LastSequencePosition` and `IX_LastEventAt`. `GetStreamsUpdatedAfterAsync` reads the events table.
 - Breaking: the SQL Server event store keeps schema format 7 and changes the tag tables. `tags` stores each text once per tenant with a bigint `tag_id`. The same text in two tenants has two ids. `event_tags` and `stream_tags` store that id. `ix_event_tags_type` is on (`tag_id`, `event_type_id`, `global_position`). Initialize refuses a format 7 database with the earlier tag layout and asks you to recreate the database.
 - An across-tenant SQL Server tag read seeks each tenant's tag id on (`tag_id`, `global_position`).
+- The `events_readable` view columns are `event_json`, `event_type`, `event_type_id`, `schema_version`, and `codec_id`.
 
 ### Added
 
@@ -64,6 +65,7 @@ changes to the public API.
 - `PostgresEventStore.EnsurePartitionsAsync` creates the position ranges up to the newest position plus two empty ranges ahead. The store also does this by itself: `InitializeSchemaAsync` runs it, appends start it in the background as the newest position nears the last range, and an append that reaches past the last known range adds the range inside its own transaction. The work runs in the new `ensure_event_partitions` function, which runs as the schema owner and is safe to call from many nodes at once. `VerifySchemaAsync` checks the stamp, the function, and that the range holding the newest position exists and is attached. The function is granted to `PUBLIC` and needs `USAGE` on the schema; a role set up by hand needs no extra grant for it (see `POSITION_RANGES.md` for the grants an app role needs). It also works inside a repeatable read or serializable transaction. When the background work fails, the store logs one warning and pauses it for 30 seconds. It also pauses for 30 seconds when a run makes no progress, as when the newest position the store saw is above the sequence after a restore. An append whose insert misses a range another append attached a moment earlier is tried again in a new transaction.
 - `OutboxMessage.PublishedTo` records which publishers already published a row, one bit per publisher in registration order.
 - `EventSourcingOptions.OutboxSentRetention` (default 7 days) and `IOutboxWriter.DeleteSentAsync`. The outbox processor deletes sent rows on its own loop. `OutboxTelemetry` counts `outbox.deleted`.
+- SQL Server tables, columns, indexes, sequences, and the format stamp are listed in `docs/SQL_SERVER_TABLES.md`.
 
 ### Fixed
 

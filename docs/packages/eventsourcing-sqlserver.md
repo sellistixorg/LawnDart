@@ -15,6 +15,7 @@ Tables, columns, indexes and sequences have lower-case snake_case names:
 `events`, `event_tags`, `event_types`, `tags`, `streams`, `stream_tags`,
 `tenants`, `schema_info`, `append_fence`, and the sequences `event_position`
 and `stream_key_sequence`. A table or column name never needs quoting.
+Columns, keys, and indexes are in [SQL Server tables](../SQL_SERVER_TABLES.md).
 
 The default context keeps its store in the `lawndart` schema. Any other
 context uses its own name as the schema, so two contexts in one database do
@@ -271,13 +272,14 @@ the next committed row.
 A transaction that writes any `rowversion` in this database holds the
 horizon for every reader. Read-only work does not.
 
-SSMS: `{table}_readable` projects `CAST(payload AS VARCHAR(MAX)) AS EventJson`
+`{table}_readable` projects `CAST(payload AS VARCHAR(MAX)) AS event_json`
 alongside the scalar columns and the event name from `event_types`.
-Non-ASCII text needs a `_UTF8` collation on that cast (an operator
-choice). The store does not detect server capability.
+The columns are `event_json`, `event_type`, `event_type_id`,
+`schema_version`, and `codec_id`. Non-ASCII text needs a `_UTF8` collation
+on that cast (an operator choice). The store does not detect server capability.
 
 ```sql
-SELECT EventJson, EventType, EventTypeId, SchemaVersion, CodecId
+SELECT event_json, event_type, event_type_id, schema_version, codec_id
 FROM lawndart.events_readable;
 ```
 
@@ -414,6 +416,7 @@ table name defaults to `inbox`.
 ## Related
 
 - [Package map](README.md)
+- [SQL Server tables](../SQL_SERVER_TABLES.md)
 - [Schema initialization](../SCHEMA_INITIALIZATION.md)
 - [Backend selection](../BACKEND_SELECTION.md)
 - [Outbox](../OUTBOX_PATTERN.md)
