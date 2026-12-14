@@ -28,6 +28,9 @@ jobs:
     - name: Build kit checks
       run: python3 tools/check-build-kit.py
 
+    - name: Contract skip doc
+      run: python3 tools/check-contract-skips.py
+
     - name: Build
       run: dotnet build LawnDart.sln --no-restore --configuration Release
 
@@ -129,6 +132,59 @@ jobs:
         dotnet test tests/LawnDart.Backends.Contract.Tests
         --configuration Release --verbosity normal
         --filter "FullyQualifiedName~Postgres&Category!=Benchmark"
+
+  sql-server-2019:
+    name: SQL Server 2019
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        fetch-depth: 0
+
+    - name: Path filter
+      id: filter
+      run: |
+        if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          echo "run=true" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if [ "${{ github.event_name }}" = "pull_request" ]; then
+          git fetch origin "${{ github.base_ref }}" --depth=1
+          base="origin/${{ github.base_ref }}"
+        else
+          base="HEAD^"
+        fi
+        git diff --name-only "$base"...HEAD > /tmp/changed.txt || git diff --name-only "$base" HEAD > /tmp/changed.txt
+        if grep -Eq '^(src/LawnDart/|src/LawnDart\.EventSourcing/|src/LawnDart\.EventSourcing\.SqlServer/|src/LawnDart\.EventSourcing\.Testing/|src/LawnDart\.Messaging/|src/LawnDart\.Messaging\.SqlServer/|src/LawnDart\.Projections\.Lightweight/|src/LawnDart\.Projections\.Lightweight\.SqlServer/|tests/LawnDart\.TestUtilities/|tests/LawnDart\.Backends\.Contract\.Tests/|tests/LawnDart\.EventSourcing\.SqlServer\.Tests/|tests/LawnDart\.Messaging\.SqlServer\.Tests/|tests/LawnDart\.Projections\.Lightweight\.SqlServer\.Tests/|\.github/workflows/ci\.yml)' /tmp/changed.txt; then
+          echo "run=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "run=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Setup .NET
+      if: steps.filter.outputs.run == 'true'
+      uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
+      with:
+        dotnet-version: '10.0.x'
+
+    - name: Test SQL Server 2019
+      if: steps.filter.outputs.run == 'true'
+      env:
+        # Must match MsSqlTestImage.Version2019.
+        LAWNDART_MSSQL_IMAGE: mcr.microsoft.com/mssql/server:2019-CU32-GDR14-ubuntu-20.04
+        LAWNDART_EXPECT_SQL_MAJOR_VERSION: "15"
+      run: |
+        filter="(Category=Integration|Category=Contract)&Category!=Pooler&Category!=Benchmark"
+        for proj in \
+          tests/LawnDart.EventSourcing.SqlServer.Tests \
+          tests/LawnDart.Messaging.SqlServer.Tests \
+          tests/LawnDart.Projections.Lightweight.SqlServer.Tests
+        do
+          dotnet test "$proj" --configuration Release --verbosity normal --filter "$filter"
+        done
+        dotnet test tests/LawnDart.Backends.Contract.Tests --configuration Release --verbosity normal \
+          --filter "$filter&(FullyQualifiedName~Sql|FullyQualifiedName~InMemory)&FullyQualifiedName!~Postgres"
 
   sql-performance-check:
     name: SQL performance check

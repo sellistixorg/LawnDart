@@ -56,7 +56,7 @@ for the session; the log has `IEventLogSubscriptions`.
 - `ReadStreamEnumerableAsync(StreamId streamId, long fromVersion = 0, long? toVersion = null, DateTime? toTimestamp = null, CancellationToken cancellationToken = default)`. Same `toTimestamp` rule.
 - `ReadByQueryAsync(Query query, long? fromSequencePosition = null, int? limit = null, long? toSequencePosition = null, DateTime? toTimestamp = null, CancellationToken cancellationToken = default)`. Same `toTimestamp` rule.
 - `ReadByQueryStreamAsync(Query query, long? fromSequencePosition = null, long? toSequencePosition = null, DateTime? toTimestamp = null, CancellationToken cancellationToken = default)`. Same `toTimestamp` rule.
-- `AppendAsync(StreamId streamId, IEnumerable<TaggedEvent> events, long? expectedVersion = null, EventMetadata? metadata = null, CancellationToken cancellationToken = default)`. Each `TaggedEvent` is one event and its own tags.
+- `AppendAsync(StreamId streamId, IEnumerable<TaggedEvent> events, long? expectedVersion = null, EventMetadata? metadata = null, CancellationToken cancellationToken = default)`. Each `TaggedEvent` is one event and its own tags. An expected version on the dynamic consistency boundary stream throws `ArgumentException`. See [Versions and position](../DCB_PATTERNS.md#versions-and-position).
 - `AppendAsync(IEnumerable<TaggedEvent> events, AppendCondition condition, EventMetadata? metadata = null, CancellationToken cancellationToken = default)`
 - `GetCurrentSequenceAsync(CancellationToken cancellationToken = default)`
 - `GetMaxSequencePositionAsync(Query query, long? fromSequencePosition = null, long? toSequencePosition = null, DateTime? toTimestamp = null, CancellationToken cancellationToken = default)`. Same `toTimestamp` rule.

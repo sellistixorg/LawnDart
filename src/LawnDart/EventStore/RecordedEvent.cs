@@ -42,8 +42,8 @@ public sealed class RecordedEvent
 
     /// <summary>
     /// Stream-local version. For an event in the dynamic consistency boundary stream
-    /// (<see cref="StreamId.IsDcb"/>), versions only increase and are not contiguous; rely on
-    /// <see cref="SequencePosition"/> instead.
+    /// (<see cref="StreamId.IsDcb"/>), versions only increase. They are not a count and they have gaps.
+    /// Rely on <see cref="SequencePosition"/>.
     /// </summary>
     public long StreamVersion { get; }
 
@@ -68,7 +68,7 @@ public sealed class RecordedEvent
     /// <param name="eventType">Event name.</param>
     /// <param name="payload">Serialized payload. Copied on construct.</param>
     /// <param name="streamId">Stream identifier assigned or chosen by the store.</param>
-    /// <param name="streamVersion">Stream-local version. Only increasing for the dynamic consistency boundary stream.</param>
+    /// <param name="streamVersion">Stream-local version. For a dynamic consistency boundary event, versions only increase. They are not a count and they have gaps.</param>
     /// <param name="sequencePosition">Global sequence assigned by the store.</param>
     /// <param name="commitTimestamp">Store-assigned commit time.</param>
     /// <param name="metadata">UTF-8 JSON metadata bytes. Copied on construct.</param>

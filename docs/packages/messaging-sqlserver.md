@@ -8,6 +8,8 @@ RabbitMQ (`AddRabbitMqTransport`), or Azure Service Bus
 (`AddAzureServiceBusTransport`). This package replaces the inbox. The
 transport you registered stays.
 
+SQL Server 2019 or later. CI runs the SQL Server tests on SQL Server 2019 (the oldest supported release) and on the current release. Set `LAWNDART_MSSQL_IMAGE` to point the tests at another image.
+
 ## Registration
 
 ```csharp

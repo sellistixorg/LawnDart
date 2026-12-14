@@ -51,7 +51,7 @@ public abstract class InboxContractTests : BackendContractSuite
     public async Task PurgeExpired_RemovesOnlyExpiredRows()
     {
         SkipUnless(Cap.HasInboxStore, "This backend does not have an inbox yet.");
-        SkipUnless(Cap.CanPurgeExpiredInboxRows, "In-memory drops an expired mark on read and has no purge call.");
+        SkipUnless(Cap.CanPurgeExpiredInboxRows, "This backend drops an expired mark on read and has no purge call.");
         var inbox = await Backend.OpenInboxAsync(ContractStores.Isolated(inboxDeduplicationWindow: TimeSpan.FromHours(1)));
         await inbox.Store.MarkProcessedAsync("fresh", DateTimeOffset.UtcNow);
         await inbox.Store.MarkProcessedAsync("stale", DateTimeOffset.UtcNow - TimeSpan.FromHours(2));
@@ -67,7 +67,7 @@ public abstract class InboxContractTests : BackendContractSuite
         SkipUnless(Cap.HasInboxStore, "This backend does not have an inbox yet.");
         SkipUnless(
             Cap.InboxMarksSurviveASecondInstance,
-            "A second in-memory inbox does not see marks from the first.");
+            "A second inbox object on this backend does not see marks from the first.");
         var inbox = await Backend.OpenInboxAsync(ContractStores.Isolated());
         await inbox.Store.MarkProcessedAsync("durable", DateTimeOffset.UtcNow);
         var second = await inbox.OpenSecondInstanceAsync!(CancellationToken.None);
@@ -120,7 +120,7 @@ public abstract class InboxContractTests : BackendContractSuite
         SkipUnless(Cap.HasInboxStore, "This backend does not have an inbox yet.");
         SkipUnless(
             Cap.ExposesStoredInboxKey,
-            "In-memory does not expose the stored inbox key.");
+            "This backend does not expose the stored inbox key.");
         var inbox = await Backend.OpenInboxAsync(ContractStores.Isolated());
         var transport = new InMemoryMessageTransport(NullLogger<InMemoryMessageTransport>.Instance);
         var reactor = new CountingReactor();

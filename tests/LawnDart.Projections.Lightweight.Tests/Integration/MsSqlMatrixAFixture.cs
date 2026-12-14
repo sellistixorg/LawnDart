@@ -12,7 +12,7 @@ public sealed class MsSqlMatrixAFixture : IAsyncLifetime
     public async Task InitializeAsync()
     {
         _container = await MsSqlContainerStartup.StartAsync(() =>
-            new MsSqlBuilder(MsSqlTestImage.Server2025)
+            new MsSqlBuilder(MsSqlTestImage.Current)
                 .WithPassword("MatrixATest1!")
                 .Build());
         ConnectionString = _container.GetConnectionString();

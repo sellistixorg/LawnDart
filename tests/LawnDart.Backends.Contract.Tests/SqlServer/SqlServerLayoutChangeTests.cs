@@ -316,15 +316,34 @@ public sealed class SqlServerLayoutChangeTests
             return;
         }
 
+        // The append starts a background split of later position ranges. That split
+        // takes a schema lock on events while this lookup reads the same table.
+        // Wait until the split is idle. If the two still meet, this session keeps
+        // the locks and the split is the one that stops, then the lookup tries again.
+        await store.WaitForRangesAheadAsync();
         var range = (position - 1) / size;
-        await using var connection = await ConnectAsync();
         var function = store.PartitionFunctionName;
-        await using var command = new SqlCommand(
-            "SELECT $PARTITION." + Quote(function) + "([global_position]) FROM " + Quote(schema) + ".[events] WHERE [global_position] = @position",
-            connection);
-        command.Parameters.AddWithValue("@position", position);
-        var partition = Convert.ToInt32(await command.ExecuteScalarAsync(), System.Globalization.CultureInfo.InvariantCulture);
-        Assert.Equal(range + 2, partition);
+        var sql = "SET DEADLOCK_PRIORITY HIGH; SELECT $PARTITION."
+            + Quote(function)
+            + "([global_position]) FROM "
+            + Quote(schema)
+            + ".[events] WHERE [global_position] = @position";
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                await using var connection = await ConnectAsync();
+                await using var command = new SqlCommand(sql, connection);
+                command.Parameters.AddWithValue("@position", position);
+                var partition = Convert.ToInt32(await command.ExecuteScalarAsync(), System.Globalization.CultureInfo.InvariantCulture);
+                Assert.Equal(range + 2, partition);
+                return;
+            }
+            catch (SqlException ex) when (ex.Number == 1205 && attempt < 3)
+            {
+                await store.WaitForRangesAheadAsync();
+            }
+        }
     }
 
     private async Task<Opened> SeedAsync(Tenancy tenancy, bool ranges, long size, bool compress)

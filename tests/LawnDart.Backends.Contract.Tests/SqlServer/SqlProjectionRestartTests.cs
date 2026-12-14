@@ -16,7 +16,7 @@ public sealed class SqlProjectionRestartTests
     {
         var hostPort = FreeTcpPort();
         await using var container = await MsSqlContainerStartup.StartAsync(() =>
-            new MsSqlBuilder(MsSqlTestImage.Server2025)
+            new MsSqlBuilder(MsSqlTestImage.Current)
                 .WithPassword("Test123!")
                 .WithPortBinding(hostPort, 1433)
                 .Build());

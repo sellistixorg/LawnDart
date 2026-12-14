@@ -32,6 +32,7 @@ public sealed class InMemoryContractBackend : IFullContractBackend
         CanPauseBeforeCommit = false,
         CanDropCommitReply = false,
         CanFailCommit = false,
+        CanFailAppendReadBack = false,
         CanKillConnection = false,
         CanBreakLiveReads = false,
         CanCorruptDcbSnapshot = false,

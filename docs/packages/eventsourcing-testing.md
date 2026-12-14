@@ -137,6 +137,165 @@ can conflict. A test reads these values and checks the behavior your store
 says it has. Check each value against your store. Most default to false. A few default
 to true, such as `PreservesExactJsonText` and `StreamIdPrefixCaseInsensitive`.
 
+## Skipped tests by store
+
+A store skips a contract test when it does not have the capability that test needs. The reason in the table is the text the test reported. A class with no skipped test is one line. `python3 tools/check-contract-skips.py` fails when a row names a test that is not declared on that class, or a reason that no `SkipUnless` call contains.
+
+Regenerate the tables with these three runs:
+
+```bash
+dotnet test tests/LawnDart.Backends.Contract.Tests -c Release --filter "FullyQualifiedName~InMemory&(Category=Contract|Category=Integration)&Category!=Benchmark&Category!=Pooler" --logger "trx;LogFileName=inmemory.trx" --results-directory /tmp/skips
+dotnet test tests/LawnDart.Backends.Contract.Tests -c Release --filter "FullyQualifiedName~Sql&(Category=Contract|Category=Integration)&Category!=Benchmark&Category!=Pooler&FullyQualifiedName!~Postgres" --logger "trx;LogFileName=sql.trx" --results-directory /tmp/skips
+dotnet test tests/LawnDart.Backends.Contract.Tests -c Release --filter "FullyQualifiedName~Postgres&(Category=Contract|Category=Integration)&Category!=Benchmark&Category!=Pooler" --logger "trx;LogFileName=postgres.trx" --results-directory /tmp/skips
+```
+
+### In-memory
+
+| Test | Capability | Reason |
+|---|---|---|
+| InMemoryDcbAppendRaceContractTests.PausedAppend_AboveTagLockLimit_HoldsUpEveryAppend | CanPauseBeforeCommit && AppendLocksPerTag | This backend cannot pause before commit, or its appends do not lock one tag at a time. |
+| InMemoryDcbAppendRaceContractTests.PausedAppend_DoesNotHoldUpAppendOnOtherTags | CanPauseBeforeCommit && AppendLocksPerTag | This backend cannot pause before commit, or its appends do not lock one tag at a time. |
+| InMemoryDcbAppendRaceContractTests.PausedAppend_HoldsUpTypesOnlyChecker_ThenCheckerSeesIt | CanPauseBeforeCommit && AppendLocksPerTag | This backend cannot pause before commit, or its appends do not lock one tag at a time. |
+| InMemoryEventStoreContractTests.AppendAsync_ParallelAppendsToOneStream_DuplicateKeyIsConcurrencyException | ParallelAppendCanConflict | This backend runs one append to a stream at a time, so a parallel append does not hit a duplicate version. |
+| InMemoryEventStoreContractTests.StaleTypeCache_RefreshesAndSeesTheNewToken | SecondInstanceSeesCommittedEvents | This backend keeps events in the store instance, so a second instance does not see them and there is no event-name cache to refresh. |
+| InMemoryInboxContractTests.A_new_store_instance_sees_prior_marks | InboxMarksSurviveASecondInstance | A second inbox object on this backend does not see marks from the first. |
+| InMemoryInboxContractTests.PurgeExpired_RemovesOnlyExpiredRows | CanPurgeExpiredInboxRows | This backend drops an expired mark on read and has no purge call. |
+| InMemoryInboxContractTests.Reactor_stores_the_scoped_consumer_key | ExposesStoredInboxKey | This backend does not expose the stored inbox key. |
+| InMemoryReadHorizonContractTests.CommitAttemptedThenFailed_IsNotRetried | CanFailCommit | This backend cannot fail a commit, because its append has no separate commit step. |
+| InMemoryReadHorizonContractTests.CommitFailed_ThenTheSameAppend_IsStoredOnce | CanFailCommit | This backend cannot fail a commit, because its append has no separate commit step. |
+| InMemoryReadHorizonContractTests.HeldAppend_LongerThanGrace_IsSkippedWithAWarning_SnapshotOff | HasReadHorizon && CanPauseBeforeCommit | This backend's append commits in the same call and has no read horizon. |
+| InMemoryReadHorizonContractTests.HeldAppend_LongerThanGrace_IsSkippedWithAWarning_SnapshotOn | HasReadHorizon && CanPauseBeforeCommit | This backend's append commits in the same call and has no read horizon. |
+| InMemoryReadHorizonContractTests.HeldAppend_ShorterThanGrace_IsReadInOrder | HasReadHorizon && CanPauseBeforeCommit | This backend's append commits in the same call and has no read horizon. |
+| InMemoryReadHorizonContractTests.HeldAppend_WaitForever_IsReadInOrder | HasReadHorizon && CanPauseBeforeCommit | This backend's append commits in the same call and has no read horizon. |
+| InMemoryReadHorizonContractTests.LostCommitReply_ReturnsTheLandedAppend_AndDoesNotRetry | CanDropCommitReply | This backend cannot drop a commit reply, because its append has no separate commit step. |
+| InMemoryReadHorizonContractTests.LostReply_WhenReadBackFails_ThrowsUnknown_AndStoresOne | CanFailAppendReadBack | This backend cannot fail the read that follows a commit, because its append has no separate commit step. |
+| InMemoryReadHorizonContractTests.OpenAppend_DoesNotLetALaterCommitSkipIt_SnapshotOff | HasReadHorizon && CanPauseBeforeCommit | This backend's append commits in the same call and has no read horizon. |
+| InMemoryReadHorizonContractTests.OpenAppend_DoesNotLetALaterCommitSkipIt_SnapshotOn | HasReadHorizon && CanPauseBeforeCommit | This backend's append commits in the same call and has no read horizon. |
+| InMemoryReadHorizonContractTests.PausedAppend_KillConnection_NextAppendStillCommits | CanPauseBeforeCommit && CanKillConnection | This backend cannot kill a connection, because its append does not hold one. |
+| InMemoryReadHorizonContractTests.UnknownThenExpectedVersion_ThrowsConcurrencyException_AndStoresOne | CanFailAppendReadBack | This backend cannot fail the read that follows a commit, because its append has no separate commit step. |
+| InMemoryReadHorizonContractTests.UnknownThenNoVersionAndNoCondition_IsStoredAgain | CanFailAppendReadBack | This backend cannot fail the read that follows a commit, because its append has no separate commit step. |
+| InMemoryReadHorizonContractTests.UnknownThenOwnTagCondition_ThrowsConcurrencyException_AndStoresOne | CanFailAppendReadBack | This backend cannot fail the read that follows a commit, because its append has no separate commit step. |
+| InMemorySnapshotContractTests.CorruptSnapshot_FallsBackToFullReplay | CanCorruptDcbSnapshot | This backend does not expose the stored snapshot bytes to replace. |
+| InMemorySubscriptionContractTests.FailedSubscription_CompletesWithSubscriptionFailedException | CanBreakLiveReads | This backend has no table to rename while a subscription is reading. |
+| InMemorySubscriptionContractTests.Signal_IsRaisedOnlyAfterCommit | CanPauseBeforeCommit | This backend's append commits before the call returns, so there is no moment to pause before commit. |
+
+InMemoryAggregateEventTagContractTests skips nothing.
+InMemoryBackendSwapContractTests skips nothing.
+InMemoryCheckpointStoreContractTests skips nothing.
+InMemoryDcbContractTests skips nothing.
+InMemoryDcbDecisionQueryContractTests skips nothing.
+InMemoryDcbEntityTagContractTests skips nothing.
+InMemoryDcbStreamContractTests skips nothing.
+InMemoryEventIdContractTests skips nothing.
+InMemoryEventLogContractTests skips nothing.
+InMemoryOutboxContractTests skips nothing.
+InMemoryOutboxPublicationContractTests skips nothing.
+InMemoryPerEventTagContractTests skips nothing.
+InMemoryProjectionHostContractTests skips nothing.
+InMemoryReactorOutboxDeliveryContractTests skips nothing.
+InMemoryRepeatedTagContractTests skips nothing.
+InMemoryRepositoryTenantContractTests skips nothing.
+InMemoryStreamListContractTests skips nothing.
+InMemoryStreamRegistryContractTests skips nothing.
+InMemoryTagContractTests skips nothing.
+InMemoryTenancyContractTests skips nothing.
+InMemoryViewStoreContractTests skips nothing.
+
+### SQL Server
+
+| Test | Capability | Reason |
+|---|---|---|
+| SqlServerEventStoreContractTests.AppendAsync_ParallelAppendsToOneStream_DuplicateKeyIsConcurrencyException | ParallelAppendCanConflict | This backend runs one append to a stream at a time, so a parallel append does not hit a duplicate version. |
+
+SqlLibraryHostTests skips nothing.
+SqlProjectionLeaderTests skips nothing.
+SqlProjectionRestartTests skips nothing.
+SqlServerAggregateEventTagContractTests skips nothing.
+SqlServerAppendOutcomeTests skips nothing.
+SqlServerBackendSwapContractTests skips nothing.
+SqlServerCheckpointStoreContractTests skips nothing.
+SqlServerDcbAppendRaceContractTests skips nothing.
+SqlServerDcbContractTests skips nothing.
+SqlServerDcbDecisionQueryContractTests skips nothing.
+SqlServerDcbEntityTagContractTests skips nothing.
+SqlServerDcbStreamContractTests skips nothing.
+SqlServerEventIdContractTests skips nothing.
+SqlServerEventLogContractTests skips nothing.
+SqlServerEventNameTableContractTests skips nothing.
+SqlServerInboxContractTests skips nothing.
+SqlServerLayoutChangeTests skips nothing.
+SqlServerOutboxContractTests skips nothing.
+SqlServerOutboxLayoutChangeTests skips nothing.
+SqlServerOutboxPublicationContractTests skips nothing.
+SqlServerPerEventTagContractTests skips nothing.
+SqlServerPositionRangeTests skips nothing.
+SqlServerProjectionHostContractTests skips nothing.
+SqlServerReactorOutboxDeliveryContractTests skips nothing.
+SqlServerReadHorizonContractTests skips nothing.
+SqlServerRepeatedTagContractTests skips nothing.
+SqlServerRepositoryTenantContractTests skips nothing.
+SqlServerSchemaCheckTests skips nothing.
+SqlServerSnapshotContractTests skips nothing.
+SqlServerStreamListContractTests skips nothing.
+SqlServerStreamRegistryContractTests skips nothing.
+SqlServerStreamTagTableContractTests skips nothing.
+SqlServerSubscriptionContractTests skips nothing.
+SqlServerTagContractTests skips nothing.
+SqlServerTenancyContractTests skips nothing.
+SqlServerViewStoreContractTests skips nothing.
+
+### Postgres
+
+PostgresAggregateEventTagContractTests skips nothing.
+PostgresAppendClosureTests skips nothing.
+PostgresBackendSwapContractTests skips nothing.
+PostgresCheckpointStoreContractTests skips nothing.
+PostgresDcbAppendRaceContractTests skips nothing.
+PostgresDcbContractTests skips nothing.
+PostgresDcbDecisionQueryContractTests skips nothing.
+PostgresDcbEntityTagContractTests skips nothing.
+PostgresDcbStreamContractTests skips nothing.
+PostgresEventIdContractTests skips nothing.
+PostgresEventLogContractTests skips nothing.
+PostgresEventNameTableContractTests skips nothing.
+PostgresEventStoreContractTests skips nothing.
+PostgresInboxContractTests skips nothing.
+PostgresKeyTests skips nothing.
+PostgresLayoutChangeTests skips nothing.
+PostgresLibraryHostTests skips nothing.
+PostgresOutboxContractTests skips nothing.
+PostgresOutboxInboxTests skips nothing.
+PostgresOutboxLayoutChangeTests skips nothing.
+PostgresOutboxPublicationContractTests skips nothing.
+PostgresPerEventTagContractTests skips nothing.
+PostgresPhase1Tests skips nothing.
+PostgresPollOnlySubscriptionContractTests skips nothing.
+PostgresPositionRangeTests skips nothing.
+PostgresProjectionHostContractTests skips nothing.
+PostgresProjectionPhase3Tests skips nothing.
+PostgresProjectionRecoveryTests skips nothing.
+PostgresProjectionRestartTests skips nothing.
+PostgresProjectionRunnerRestartTests skips nothing.
+PostgresReactorOutboxDeliveryContractTests skips nothing.
+PostgresReadHorizonContractTests skips nothing.
+PostgresRepeatedAppendTests skips nothing.
+PostgresRepeatedTagContractTests skips nothing.
+PostgresRepositoryTenantContractTests skips nothing.
+PostgresSchemaCheckTests skips nothing.
+PostgresSnapshotContractTests skips nothing.
+PostgresSnapshotKeyTests skips nothing.
+PostgresStreamListContractTests skips nothing.
+PostgresStreamRegistryContractTests skips nothing.
+PostgresStreamTagTableContractTests skips nothing.
+PostgresStreamTagTests skips nothing.
+PostgresSubscriptionContractTests skips nothing.
+PostgresSubscriptionTests skips nothing.
+PostgresTagContractTests skips nothing.
+PostgresTagIdTests skips nothing.
+PostgresTenancyContractTests skips nothing.
+PostgresViewStoreContractTests skips nothing.
+
+
 ## Related
 
 - [Package map](README.md)

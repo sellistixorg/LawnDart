@@ -9,12 +9,15 @@ serializes on append and reads them back into objects.
 Take it when InMemory is no longer enough. Keep the same bounded-context
 name so projections and HTTP mapping stay pointed at the same stack.
 
+SQL Server 2019 or later. CI runs the SQL Server tests on SQL Server 2019 (the oldest supported release) and on the current release. Set `LAWNDART_MSSQL_IMAGE` to point the tests at another image.
+
 ## Names and schema
 
 Tables, columns, indexes and sequences have lower-case snake_case names:
 `events`, `event_tags`, `event_types`, `tags`, `streams`, `stream_tags`,
 `tenants`, `schema_info`, `append_fence`, and the sequences `event_position`
 and `stream_key_sequence`. A table or column name never needs quoting.
+Columns, keys, and indexes are in [SQL Server tables](../SQL_SERVER_TABLES.md).
 
 The default context keeps its store in the `lawndart` schema. Any other
 context uses its own name as the schema, so two contexts in one database do
@@ -98,10 +101,8 @@ copies that same id. The outbox primary key is the position, so a repeated
 id is two outbox rows. Earlier releases threw
 `EventAlreadyAppendedException`. That type is removed.
 
-The store does not retry an append after `Commit` has been attempted. When
-the commit reply is lost, it reads back the rows at the reserved global positions and
-compares their event ids and tenant. If they match, the
-append result is the row that landed.
+The store does not send an append again after `Commit` has been attempted.
+See [Appends with an unknown outcome](#appends-with-an-unknown-outcome).
 
 Every append takes named SQL Server locks (`sp_getapplock`, owned by the
 transaction) before it reads or writes anything, and holds them until it
@@ -271,13 +272,14 @@ the next committed row.
 A transaction that writes any `rowversion` in this database holds the
 horizon for every reader. Read-only work does not.
 
-SSMS: `{table}_readable` projects `CAST(payload AS VARCHAR(MAX)) AS EventJson`
+`{table}_readable` projects `CAST(payload AS VARCHAR(MAX)) AS event_json`
 alongside the scalar columns and the event name from `event_types`.
-Non-ASCII text needs a `_UTF8` collation on that cast (an operator
-choice). The store does not detect server capability.
+The columns are `event_json`, `event_type`, `event_type_id`,
+`schema_version`, and `codec_id`. Non-ASCII text needs a `_UTF8` collation
+on that cast (an operator choice). The store does not detect server capability.
 
 ```sql
-SELECT EventJson, EventType, EventTypeId, SchemaVersion, CodecId
+SELECT event_json, event_type, event_type_id, schema_version, codec_id
 FROM lawndart.events_readable;
 ```
 
@@ -302,6 +304,28 @@ publish attempts is dead-lettered. `ResetDeadLetteredAsync` and
 `ResetAllDeadLetteredAsync` clear that state on this context's table so
 the processor publishes the row again. See
 [Outbox pattern](../OUTBOX_PATTERN.md#dead-letters).
+
+## Appends with an unknown outcome
+
+The store sends an append once. After the commit is attempted, it reads the reserved positions with `READCOMMITTEDLOCK` and does not send the append again. A commit that is still arriving is visible when that read finishes. Under read committed snapshot, a plain read of an open append sees no row. The locking read waits until that transaction ends.
+
+When every reserved position holds this append's event id and tenant, the call returns that append. One copy is stored, including one outbox row when the append writes an outbox row.
+
+When the read completes and a position is missing, the original exception reaches the caller. The caller may send the append again. That includes a commit that throws before it finishes, and a session killed at commit: nothing is stored, and the same append sent again is stored once.
+
+When the read itself fails, or the positions cannot be compared to the event ids, the call throws `AppendOutcomeUnknownException` in `LawnDart.EventStore`. Before sending the append again, read the stream. For a conditional dynamic consistency boundary append, run the condition's query. A direct read of that stream throws `ArgumentException`.
+
+A cancellation during the commit is read the same way. The call returns the landed append, throws the original error, or throws `AppendOutcomeUnknownException`. The original error can be `OperationCanceledException` when the read completes and nothing was saved. A cancellation before the commit is attempted still throws `OperationCanceledException`. The read ignores the caller's token, so a cancelled call waits until that read finishes. The wait stops at the connection timeout, at `LOCK_TIMEOUT` 30000, or at `CommandTimeout` 60.
+
+A later send after `AppendOutcomeUnknownException`:
+
+- An expected version throws `ConcurrencyException` and leaves one copy.
+- A dynamic consistency boundary condition that matches its own tags throws `ConcurrencyException` and leaves one copy.
+- No expected version and no condition stores the append again, including the same event id. Event ids are stored, not unique. See [Backend differences](../BACKEND_DIFFERENCES.md).
+
+A transient error before the commit is attempted is retried within `MaxRetryCount`. One copy is stored. A transient error after the commit was attempted is not retried.
+
+Killing idle pooled connections leaves the first append stored once. The next append throws `SqlException` or stores one row.
 
 ## Registration
 
@@ -414,6 +438,7 @@ table name defaults to `inbox`.
 ## Related
 
 - [Package map](README.md)
+- [SQL Server tables](../SQL_SERVER_TABLES.md)
 - [Schema initialization](../SCHEMA_INITIALIZATION.md)
 - [Backend selection](../BACKEND_SELECTION.md)
 - [Outbox](../OUTBOX_PATTERN.md)

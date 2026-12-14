@@ -32,8 +32,12 @@
   href: POSTGRES_HOSTING.md
 - name: Position ranges
   href: POSITION_RANGES.md
+- name: SQL Server tables
+  href: SQL_SERVER_TABLES.md
 - name: Stream IDs
   href: STREAM_IDS.md
+- name: Tenancy
+  href: TENANCY.md
 - name: Tagging
   href: TAGGING.md
 - name: DCB

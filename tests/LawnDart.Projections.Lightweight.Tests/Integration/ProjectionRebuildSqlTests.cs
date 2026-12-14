@@ -30,7 +30,7 @@ public sealed class ProjectionRebuildSqlTests : IAsyncLifetime
     public async Task InitializeAsync()
     {
         _container = await MsSqlContainerStartup.StartAsync(() =>
-            new MsSqlBuilder(MsSqlTestImage.Server2025)
+            new MsSqlBuilder(MsSqlTestImage.Current)
                 .WithPassword("RebuildTest1!")
                 .Build());
         _cs = _container.GetConnectionString();

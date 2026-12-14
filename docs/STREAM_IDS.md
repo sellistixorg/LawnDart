@@ -65,9 +65,8 @@ Every dynamic consistency boundary append lands in one fixed stream per tenant:
   `ReadStreamEnumerableAsync`, and `EventSubscriptionFilter.ForStream` throw
   `ArgumentException` for the DCB stream. Subscribe with
   `EventSubscriptionFilter.ForQuery` instead.
-- Versions in the DCB stream only increase. They are not a count and have gaps
-  (LawnDart stores use the global position). Use `SequencePosition`, for example
-  as `AppendCondition.After`.
+- Versions in the DCB stream only increase. They are not a count and have gaps.
+  Use `SequencePosition`. See [Versions and position](DCB_PATTERNS.md#versions-and-position).
 - `AppendAsync(StreamId.Dcb(tenantId), events)` is a DCB append with no
   condition. An expected version for it throws `ArgumentException`; use an
   `AppendCondition` for concurrency.
@@ -98,7 +97,7 @@ A tenant id uses the same character rule. `default` in any casing is reserved fo
 
 `FixedTenantContextProvider` takes `validateNames` for the same flag. `AmbientTenantContextProvider` reads `LawnDartOptions` when dependency injection constructs it. `SetTenant` checks the id. An invalid `X-Tenant-Id` header returns 400. See [HTTP commands](HTTP_COMMANDS.md).
 
-`HandleCommandAsync` and every store (`InMemoryEventStore`, `SqlServerEventStore`, `PostgresEventStore`) enforce `Tenancy`, which defaults to `Tenancy.Shared` on `LawnDartOptions` and all three store options. In `Shared` mode, a missing tenant id throws, and queries require `Query.ForTenant(...)` or `Query.ForAllTenants(...)`. Set `Tenancy = Tenancy.Single` (with optional `SingleTenantId`) to run a single-tenant store. `Tenancy.Isolated` is refused at startup. `UseInMemory`, `UsePostgres`, and `UseSqlServer` copy `Tenancy`, `SingleTenantId`, and `ValidateNames` onto the store options before the store callback runs. An append whose stream id and event metadata name two different tenant ids throws in every mode. The obsolete `RequireTenantId` property remains as an alias (`true` maps to `Shared`, `false` to `Single`).
+Stores enforce `Tenancy`. Modes, query scope, and how the option is copied are in [Tenancy](TENANCY.md). `RequireTenantId` remains an obsolete alias: `true` maps to `Shared`, and `false` maps to `Single`.
 
 ## Stream pages
 

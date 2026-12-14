@@ -557,7 +557,7 @@ public sealed class PostgresPhase1Tests
         store.FailAppendReadBack = true;
         var ex = await Assert.ThrowsAsync<AppendOutcomeUnknownException>(() =>
             store.AppendAsync(StreamId.Parse("Order:" + Guid.NewGuid().ToString("N")), [ContractEvent.Tick()]));
-        Assert.Contains("could not tell whether it was saved", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("run the append condition's query, before sending it again", ex.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -576,7 +576,7 @@ public sealed class PostgresPhase1Tests
         var ex = await Assert.ThrowsAsync<AppendOutcomeUnknownException>(() =>
             store.AppendAsync(StreamId.Parse("Order:" + Guid.NewGuid().ToString("N")), [ContractEvent.Tick()]));
         Assert.Equal(1, attempts);
-        Assert.Contains("could not tell whether it was saved", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("run the append condition's query, before sending it again", ex.Message, StringComparison.Ordinal);
 
         var calls = 0;
         store.AfterAppendStatement = null;
@@ -588,7 +588,7 @@ public sealed class PostgresPhase1Tests
         var ex2 = await Assert.ThrowsAsync<AppendOutcomeUnknownException>(() =>
             store.AppendAsync(StreamId.Parse("Order:" + Guid.NewGuid().ToString("N")), [ContractEvent.Tick()]));
         Assert.Equal(1, calls);
-        Assert.Contains("could not tell whether it was saved", ex2.Message, StringComparison.Ordinal);
+        Assert.Contains("run the append condition's query, before sending it again", ex2.Message, StringComparison.Ordinal);
     }
 
     [Fact]

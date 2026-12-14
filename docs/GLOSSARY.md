@@ -24,8 +24,10 @@ A class extending `AggregateRoot<TState>` that handles commands, applies events,
 rebuilds state. The Command → Event pattern.
 
 **AppendCondition**  
-A write-time fence for DCB appends. If any later event matches the condition's
-query, the append fails with `ConcurrencyException`.
+A write-time fence for DCB appends. `FailIfMatches` fails the append when an
+event matches the query. `After` ignores events at or before that sequence
+position. A null `After` checks every event. A match throws `ConcurrencyException`.
+See [Versions and position](DCB_PATTERNS.md#versions-and-position).
 
 **AuthorizationContext**  
 User roles, permission claims, and entitlements used by `AuthorizationService`.
@@ -220,6 +222,13 @@ sequence, and commit timestamp. Tags as stored.
 
 ## S
 
+**Sequence position**  
+The store-assigned global position of an event (`RecordedEvent.SequencePosition`,
+`SequencedEvent.SequencePosition`). It orders events, fences a DCB append
+(`AppendCondition.After`), and resumes a read or a subscription. On a dynamic
+consistency boundary event, rely on this value. The stream version only
+increases, is not a count, and has gaps.
+
 **SchemaVersion**  
 Integer on the stored record (`AppendEvent` / `RecordedEvent` / SQL column).
 Identifies which .NET type for an event name to deserialize. The typed session
@@ -259,4 +268,13 @@ Optional `ITenantContextProvider` for metadata on events and stream IDs.
 A tenant id uses the character rule in `LawnDartNames`. `default` in any casing is reserved.
 An empty string is rejected. A colon is rejected even when `LawnDartOptions.ValidateNames` is false.
 Set `ValidateNames` to false to keep an existing tenant id of `default`.
-See [Metadata](METADATA.md).
+See [Metadata](METADATA.md) and [Tenancy](TENANCY.md).
+
+## V
+
+**Version**  
+`RecordedEvent.StreamVersion` and `SequencedEvent.Version`. On an ordinary
+stream it is the stream's own count, starting at 1. On the dynamic consistency
+boundary stream, versions only increase. They are not a count and they have
+gaps. The stores currently set that version to the event's sequence position.
+See [Versions and position](DCB_PATTERNS.md#versions-and-position).

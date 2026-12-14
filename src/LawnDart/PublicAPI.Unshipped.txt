@@ -1,4 +1,8 @@
 #nullable enable
+LawnDart.EventStore.AppendOutcomeUnknownException
+LawnDart.EventStore.AppendOutcomeUnknownException.AppendOutcomeUnknownException(string! message) -> void
+LawnDart.EventStore.AppendOutcomeUnknownException.AppendOutcomeUnknownException(string! message, System.Exception! inner) -> void
+LawnDart.EventStore.AppendOutcomeUnknownException.AppendOutcomeUnknownException(System.Exception! inner) -> void
 LawnDart.EventStore.EventLogQueryResult.TypesResolved.get -> bool
 LawnDart.EventStore.EventLogQueryResult.TypesResolved.init -> void
 LawnDart.EventStore.EventSubscriptionFailedException

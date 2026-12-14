@@ -36,7 +36,7 @@ public sealed class PostgresBenchmarkTests
                 "-c", "synchronous_commit=on",
                 "-c", "full_page_writes=on")
             .Build();
-        var sql = new MsSqlBuilder(MsSqlTestImage.Server2025)
+        var sql = new MsSqlBuilder(MsSqlTestImage.Current)
             .WithPassword("Test123!")
             .Build();
         await Task.WhenAll(postgres.StartAsync(), sql.StartAsync());

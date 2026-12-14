@@ -563,10 +563,7 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
     }
 
     private static AppendOutcomeUnknownException UnknownOutcome(Exception inner)
-        => new(
-            "The append was sent and the store could not tell whether it was saved. " +
-            "Read the stream before sending it again.",
-            inner);
+        => new(inner);
 
     /// <summary>
     /// Refuses a format 7 schema made by an earlier build of this branch. The stamp

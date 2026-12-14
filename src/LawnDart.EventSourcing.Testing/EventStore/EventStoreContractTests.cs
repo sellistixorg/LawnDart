@@ -58,8 +58,7 @@ public abstract class EventStoreContractTests : ContractSuite
     {
         SkipUnless(
             Cap.ParallelAppendCanConflict,
-            "This backend runs one append to a stream at a time, so a parallel append does not hit a duplicate version. "
-            + "Same expected version is covered by AppendAsync_SameExpectedVersion_WaiterConflicts.");
+            "This backend runs one append to a stream at a time, so a parallel append does not hit a duplicate version.");
 
         var store = (await Backend.OpenEventStoreAsync(ContractStores.Isolated(tenancy: Tenancy.Shared))).Store;
         var streamId = Stream();
@@ -403,7 +402,7 @@ public abstract class EventStoreContractTests : ContractSuite
     {
         SkipUnless(
             Cap.SecondInstanceSeesCommittedEvents,
-            "In-memory keeps events in the store instance. A second instance does not see them, and there is no event-name cache to refresh.");
+            "This backend keeps events in the store instance, so a second instance does not see them and there is no event-name cache to refresh.");
 
         var schema = "c" + Guid.NewGuid().ToString("N");
         var options = new ContractStoreOptions { SchemaName = schema, Tenancy = Tenancy.Single };
