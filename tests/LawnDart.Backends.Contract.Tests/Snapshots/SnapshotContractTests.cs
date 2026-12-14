@@ -59,7 +59,7 @@ public abstract class SnapshotContractTests : BackendContractSuite
         SkipUnless(Cap.HasSnapshotStore, "This backend does not have snapshot tables yet.");
         SkipUnless(
             Cap.CanCorruptDcbSnapshot,
-            "In-memory does not expose the stored snapshot bytes to replace.");
+            "This backend does not expose the stored snapshot bytes to replace.");
         var opened = await Backend.OpenSnapshotsAsync(ContractStores.Isolated());
         var tags = new[] { "product:sku-corrupt" };
         var dcbId = DcbSnapshotId.FromQuery(Query.FromItems(QueryItem.ByTags(tags.Select(Tag.Parse).ToArray())));

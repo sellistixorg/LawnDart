@@ -54,6 +54,7 @@ changes to the public API.
 - A SQL Server projection runner that catches `ProjectionLeadershipLostException` drops that term and tries to lead again after `LeadershipRetryDelay` (default 1 second, doubling up to `LeadershipRetryMaxDelay`, default 30 seconds). The checkpoint save rolls back.
 - A dynamic consistency boundary event's version only increases. It is not a count and it has gaps. The stores currently set that version to the event's global position. An earlier note that a Postgres dynamic consistency boundary stream starts at version 0 was wrong.
 - SQL Server 2019 is the stated minimum. CI runs the SQL Server tests on it and on the current release. `LAWNDART_MSSQL_IMAGE` points the tests at another image.
+- `ContractSkip.Unless` throws `ArgumentException` when the reason is blank, so a custom backend author sees it.
 
 ### Added
 

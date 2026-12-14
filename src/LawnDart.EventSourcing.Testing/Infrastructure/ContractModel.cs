@@ -46,6 +46,7 @@ public sealed class ContractCapabilities
     /// </summary>
     public Func<Exception, bool>? IsDatabaseDuplicateKeyError { get; init; }
 
+    /// <summary>The test can pause an append after the batch is sent and before commit.</summary>
     public bool CanPauseBeforeCommit { get; init; }
 
     /// <summary>
@@ -54,14 +55,19 @@ public sealed class ContractCapabilities
     /// </summary>
     public bool AppendLocksPerTag { get; init; }
 
+    /// <summary>The test can commit an append and then drop the reply, so the store has to read the rows back.</summary>
     public bool CanDropCommitReply { get; init; }
 
+    /// <summary>The test can throw from the commit step before the transaction commits.</summary>
     public bool CanFailCommit { get; init; }
 
+    /// <summary>The test can kill the connection that holds an open append.</summary>
     public bool CanKillConnection { get; init; }
 
+    /// <summary>The test can make a live subscription read fail.</summary>
     public bool CanBreakLiveReads { get; init; }
 
+    /// <summary>The test can replace the stored snapshot bytes so a load falls back to replay.</summary>
     public bool CanCorruptDcbSnapshot { get; init; }
 
     /// <summary>An open append holds the caught-up sequence below a later commit.</summary>

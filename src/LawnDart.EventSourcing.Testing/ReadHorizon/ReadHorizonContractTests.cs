@@ -27,7 +27,7 @@ public abstract class ReadHorizonContractTests : ContractSuite
     {
         SkipUnless(
             Cap.HasReadHorizon && Cap.CanPauseBeforeCommit,
-            "In-memory appends commit in the same call and have no read horizon.");
+            "This backend's append commits in the same call and has no read horizon.");
 
         var opened = await Backend.OpenEventStoreAsync(ContractStores.Isolated(readCommittedSnapshot: readCommittedSnapshot));
         await opened.Store.AppendAsync(StreamId.Parse("test:s1"), [ContractEvent.Tick()]);
@@ -67,7 +67,7 @@ public abstract class ReadHorizonContractTests : ContractSuite
     {
         SkipUnless(
             Cap.HasReadHorizon && Cap.CanPauseBeforeCommit,
-            "In-memory appends commit in the same call and have no read horizon.");
+            "This backend's append commits in the same call and has no read horizon.");
 
         var opened = await Backend.OpenEventStoreAsync(ContractStores.Isolated(
             readHorizonGracePeriod: TimeSpan.FromMilliseconds(250),
@@ -114,7 +114,7 @@ public abstract class ReadHorizonContractTests : ContractSuite
     {
         SkipUnless(
             Cap.HasReadHorizon && Cap.CanPauseBeforeCommit,
-            "In-memory appends commit in the same call and have no read horizon.");
+            "This backend's append commits in the same call and has no read horizon.");
 
         var grace = waitForever ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(10);
         var opened = await Backend.OpenEventStoreAsync(ContractStores.Isolated(readHorizonGracePeriod: grace));
@@ -145,7 +145,7 @@ public abstract class ReadHorizonContractTests : ContractSuite
     [ContractFact]
     public async Task LostCommitReply_ReturnsTheLandedAppend_AndDoesNotRetry()
     {
-        SkipUnless(Cap.CanDropCommitReply, "In-memory append does not have a commit reply that can be dropped.");
+        SkipUnless(Cap.CanDropCommitReply, "This backend cannot drop a commit reply, because its append has no separate commit step.");
         var opened = await Backend.OpenEventStoreAsync(ContractStores.Isolated());
         opened.Hooks.DropNextCommitReply();
         var result = await opened.Store.AppendAsync(StreamId.Parse("test:s1"), [ContractEvent.Tick()]);
@@ -157,7 +157,7 @@ public abstract class ReadHorizonContractTests : ContractSuite
     [ContractFact]
     public async Task CommitAttemptedThenFailed_IsNotRetried()
     {
-        SkipUnless(Cap.CanFailCommit, "In-memory append does not attempt a separate commit that can fail.");
+        SkipUnless(Cap.CanFailCommit, "This backend cannot fail a commit, because its append has no separate commit step.");
         var opened = await Backend.OpenEventStoreAsync(ContractStores.Isolated());
         await opened.Store.AppendAsync(StreamId.Parse("test:s1"), [ContractEvent.Tick()]);
         opened.Hooks.FailNextCommit();
@@ -167,11 +167,28 @@ public abstract class ReadHorizonContractTests : ContractSuite
     }
 
     [ContractFact]
+    public async Task CommitFailed_ThenTheSameAppend_IsStoredOnce()
+    {
+        SkipUnless(Cap.CanFailCommit, "This backend cannot fail a commit, because its append has no separate commit step.");
+        var options = ContractStores.Isolated();
+        var opened = await Backend.OpenEventStoreAsync(options);
+        var stream = StreamId.Parse("test:s1");
+        opened.Hooks.FailNextCommit();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => opened.Store.AppendAsync(stream, [ContractEvent.Tick()]));
+        Assert.Equal(1, opened.Hooks.CommitAttempts);
+        Assert.Empty(await opened.Store.ReadStreamAsync(stream));
+
+        var again = await Backend.OpenEventStoreAsync(options);
+        await again.Store.AppendAsync(stream, [ContractEvent.Tick()]);
+        Assert.Single(await again.Store.ReadStreamAsync(stream));
+    }
+
+    [ContractFact]
     public async Task PausedAppend_KillConnection_NextAppendStillCommits()
     {
         SkipUnless(
             Cap.CanPauseBeforeCommit && Cap.CanKillConnection,
-            "In-memory has no connection to kill.");
+            "This backend cannot kill a connection, because its append does not hold one.");
         var opened = await Backend.OpenEventStoreAsync(ContractStores.Isolated());
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

@@ -201,7 +201,7 @@ public abstract class SubscriptionContractTests : ContractSuite
         SkipUnless(Cap.RunsLiveSubscriptionTests, "This backend does not run the live subscription suite yet.");
         SkipUnless(
             Cap.CanPauseBeforeCommit,
-            "In-memory append commits before AppendAsync returns, so there is no moment to pause before commit.");
+            "This backend's append commits before the call returns, so there is no moment to pause before commit.");
         var opened = await Backend.OpenEventStoreAsync(ContractStores.Isolated());
         var signal = SignalsOf(opened).NewEvents;
         var counters = opened.SignalCounters;
@@ -261,7 +261,7 @@ public abstract class SubscriptionContractTests : ContractSuite
         SkipUnless(Cap.RunsLiveSubscriptionTests, "This backend does not run the live subscription suite yet.");
         SkipUnless(
             Cap.CanBreakLiveReads,
-            "In-memory has no table to rename while a subscription is reading.");
+            "This backend has no table to rename while a subscription is reading.");
         var opened = await Backend.OpenEventStoreAsync(ContractStores.Isolated());
         await opened.Store.AppendAsync(StreamId.Parse("test:s1"), [ContractEvent.Tick()]);
         await using var handle = SubscriptionsOf(opened).Subscribe("failsub", fromSequence: 1);
