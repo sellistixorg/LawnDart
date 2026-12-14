@@ -52,6 +52,8 @@ dotnet test --filter "Category!=Integration&Category!=Benchmark"
 dotnet test --filter "Category!=Benchmark"
 ```
 
+SQL Server tests use `MsSqlTestImage.Current` (`mcr.microsoft.com/mssql/server:2025-CU9-GDR1-ubuntu-22.04`). `LAWNDART_MSSQL_IMAGE` overrides that image. `LAWNDART_EXPECT_SQL_MAJOR_VERSION` makes `SqlServerVersionTests` require that major version. `15` is SQL Server 2019 (`MsSqlTestImage.Version2019`). CI sets both for the SQL Server 2019 job.
+
 ### Running the Academy demo
 
 ```bash

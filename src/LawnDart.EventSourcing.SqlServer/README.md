@@ -3,6 +3,8 @@
 SQL Server persistence provider for `LawnDart.EventSourcing`. InMemory remains
 the zero-infra default.
 
+SQL Server 2019 or later. CI runs the SQL Server tests on SQL Server 2019 (the oldest supported release) and on the current release. Set `LAWNDART_MSSQL_IMAGE` to point the tests at another image.
+
 ## What's included
 
 - **`SqlServerEventStore`**: `IEventStore` + portable subscriptions

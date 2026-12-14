@@ -9,6 +9,9 @@ public static class MsSqlTestImage
     /// <summary>SQL Server 2025 CU9 GDR1 on Ubuntu 22.04. Used by every pull request.</summary>
     public const string Version2025 = "mcr.microsoft.com/mssql/server:2025-CU9-GDR1-ubuntu-22.04";
 
+    /// <summary>Oldest supported SQL Server. SQL Server 2019 CU32 GDR14 on Ubuntu 20.04.</summary>
+    public const string Version2019 = "mcr.microsoft.com/mssql/server:2019-CU32-GDR14-ubuntu-20.04";
+
     /// <summary>
     /// Image for this process. <c>LAWNDART_MSSQL_IMAGE</c> overrides the default.
     /// </summary>

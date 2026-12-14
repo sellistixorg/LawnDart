@@ -7,6 +7,8 @@ restart. One copy runs each projection for each node number.
 Add this package when read models run on SQL Server. The projection host
 stays in `LawnDart.Projections.Lightweight`.
 
+SQL Server 2019 or later. CI runs the SQL Server tests on SQL Server 2019 (the oldest supported release) and on the current release. Set `LAWNDART_MSSQL_IMAGE` to point the tests at another image.
+
 ## Registration
 
 ```csharp
