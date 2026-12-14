@@ -52,6 +52,8 @@ dotnet test --filter "Category!=Integration&Category!=Benchmark"
 dotnet test --filter "Category!=Benchmark"
 ```
 
+SQL Server tests use `MsSqlTestImage.Current` (`mcr.microsoft.com/mssql/server:2025-CU9-GDR1-ubuntu-22.04`). `LAWNDART_MSSQL_IMAGE` overrides that image. `LAWNDART_EXPECT_SQL_MAJOR_VERSION` makes `SqlServerVersionTests` require that major version. `15` is SQL Server 2019 (`MsSqlTestImage.Version2019`). CI sets both for the SQL Server 2019 job.
+
 ### Running the Academy demo
 
 ```bash
@@ -120,6 +122,20 @@ generated diffs that the author cannot walk through will be closed.
 | Demo | User-facing features are reachable from Academy when relevant |
 | Docs | A `docs/` guide is created or updated |
 | Changelog | A line is added under `## [Unreleased]` in `CHANGELOG.md` |
+| Build kit | When a public API, option, or schema name used in `skills/` changes, update the skill in the same change and run `python3 tools/check-build-kit.py` |
+
+## Check the kit
+
+Run this when you change a skill, a slice, or a public API a skill names.
+
+1. `python3 tools/check-build-kit.py`
+2. `dotnet test samples/Library.Domain.Tests`
+3. `dotnet test samples/Library.Dcb.Domain.Tests`
+4. With Docker: the SQL Server and Postgres library host tests in `tests/LawnDart.Backends.Contract.Tests`.
+
+Hand `skills/BUILD_KIT.md`, the contract, the slice spec, and the skills to an agent in an empty folder. Ask it to implement `build-kit/library-slice.json` and `build-kit/library-dcb-slice.json`. Compare the result to `samples/Library.Domain` and `samples/Library.Dcb.Domain`. Fix skill wording if the agent is confused. Fix the slice if the agent is wrong. Do not commit the throwaway folder.
+
+`build-kit/REGRESSION_PROOF.md` records one manual check: if a public API the sample host uses is removed, the samples stop compiling, and CI builds the samples, so the break is caught. It is not a CI job. The `Targets LawnDart X.Y` line in `skills/BUILD_KIT.md` must stay on the same major.minor as `MinVerMinimumMajorMinor`.
 
 ## Coding standards
 

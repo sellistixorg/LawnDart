@@ -13,9 +13,6 @@ namespace LawnDart.EventSourcing.Testing;
 /// </summary>
 public sealed class ContractCapabilities
 {
-    /// <summary>The same event id is rejected on a second tenant in the same store.</summary>
-    public bool EnforcesEventIdAcrossTenants { get; init; }
-
     /// <summary>Stream id <c>Order</c> and <c>order</c> are the same stream.</summary>
     public bool StreamIdsCaseInsensitive { get; init; }
 
@@ -49,6 +46,7 @@ public sealed class ContractCapabilities
     /// </summary>
     public Func<Exception, bool>? IsDatabaseDuplicateKeyError { get; init; }
 
+    /// <summary>The test can pause an append after the batch is sent and before commit.</summary>
     public bool CanPauseBeforeCommit { get; init; }
 
     /// <summary>
@@ -57,14 +55,22 @@ public sealed class ContractCapabilities
     /// </summary>
     public bool AppendLocksPerTag { get; init; }
 
+    /// <summary>The test can commit an append and then drop the reply, so the store has to read the rows back.</summary>
     public bool CanDropCommitReply { get; init; }
 
+    /// <summary>The test can throw from the commit step before the transaction commits.</summary>
     public bool CanFailCommit { get; init; }
 
+    /// <summary>The test can make the read after a commit attempt fail, so the caller sees an unknown outcome.</summary>
+    public bool CanFailAppendReadBack { get; init; }
+
+    /// <summary>The test can kill the connection that holds an open append.</summary>
     public bool CanKillConnection { get; init; }
 
+    /// <summary>The test can make a live subscription read fail.</summary>
     public bool CanBreakLiveReads { get; init; }
 
+    /// <summary>The test can replace the stored snapshot bytes so a load falls back to replay.</summary>
     public bool CanCorruptDcbSnapshot { get; init; }
 
     /// <summary>An open append holds the caught-up sequence below a later commit.</summary>
@@ -128,7 +134,16 @@ public sealed class ContractStoreOptions
 {
     public string SchemaName { get; init; } = "dbo";
 
-    public bool RequireTenantId { get; init; }
+    public Tenancy Tenancy { get; init; } = Tenancy.Single;
+
+    public string? SingleTenantId { get; init; }
+
+    [Obsolete("Use Tenancy instead. RequireTenantId = true maps to Tenancy.Shared; false maps to Tenancy.Single.")]
+    public bool RequireTenantId
+    {
+        get => Tenancy != Tenancy.Single;
+        init => Tenancy = value ? Tenancy.Shared : Tenancy.Single;
+    }
 
     public bool ValidateNames { get; init; } = true;
 
@@ -155,6 +170,9 @@ public sealed class ContractStoreOptions
     public bool? ReadCommittedSnapshot { get; init; }
 
     public TimeSpan? OutboxClaimLease { get; init; }
+
+    /// <summary>Sent-row retention for the outbox writer. Null uses the writer default of 7 days.</summary>
+    public TimeSpan? OutboxSentRetention { get; init; }
 
     public TimeSpan? InboxClaimLease { get; init; }
 
@@ -223,6 +241,9 @@ public interface IContractHooks
 
     bool CanFailCommit { get; }
 
+    /// <summary>The test can make the read after a commit attempt fail.</summary>
+    bool CanFailAppendReadBack { get; }
+
     bool CanKillConnection { get; }
 
     bool CanBreakLiveReads { get; }
@@ -234,6 +255,9 @@ public interface IContractHooks
     void DropNextCommitReply();
 
     void FailNextCommit();
+
+    /// <summary>The next append's read after commit throws, so the caller sees an unknown outcome.</summary>
+    void FailNextReadBack();
 
     Task KillOpenConnectionAsync(CancellationToken cancellationToken = default);
 
@@ -267,6 +291,12 @@ public sealed class ContractEventStore
 
     /// <summary>Fault hooks. The default can do none of them.</summary>
     public IContractHooks Hooks { get; init; } = UnavailableHooks.Instance;
+
+    /// <summary>
+    /// Reads the event id the store wrote for each event, in position order. There is no
+    /// public call for this, so the backend supplies it. Null skips the event id tests.
+    /// </summary>
+    public Func<CancellationToken, Task<IReadOnlyList<Guid>>>? ReadStoredEventIdsAsync { get; init; }
 
     /// <summary>The outbox written with appends, when the store has one.</summary>
     public IOutboxWriter? Outbox { get; init; }
@@ -307,6 +337,8 @@ public static class ContractStores
 {
     public static ContractStoreOptions Isolated(
         bool requireTenantId = false,
+        Tenancy? tenancy = null,
+        string? singleTenantId = null,
         bool enableOutbox = false,
         bool includeOutboxReader = false,
         TimeSpan? readHorizonGracePeriod = null,
@@ -317,6 +349,7 @@ public static class ContractStores
         bool? readCommittedSnapshot = null,
         bool validateNames = true,
         TimeSpan? outboxClaimLease = null,
+        TimeSpan? outboxSentRetention = null,
         TimeSpan? inboxClaimLease = null,
         TimeSpan? inboxDeduplicationWindow = null,
         IReadOnlyList<Type>? eventTypes = null,
@@ -324,7 +357,8 @@ public static class ContractStores
         => new()
         {
             SchemaName = "c" + Guid.NewGuid().ToString("N"),
-            RequireTenantId = requireTenantId,
+            Tenancy = tenancy ?? (requireTenantId ? Tenancy.Shared : Tenancy.Single),
+            SingleTenantId = singleTenantId,
             ValidateNames = validateNames,
             EnableOutbox = enableOutbox,
             IncludeOutboxReader = includeOutboxReader || enableOutbox,
@@ -335,6 +369,7 @@ public static class ContractStores
             PublishNewEventsSignal = publishNewEventsSignal,
             ReadCommittedSnapshot = readCommittedSnapshot,
             OutboxClaimLease = outboxClaimLease,
+            OutboxSentRetention = outboxSentRetention,
             InboxClaimLease = inboxClaimLease,
             InboxDeduplicationWindow = inboxDeduplicationWindow,
             EventTypes = eventTypes,
@@ -382,6 +417,8 @@ public sealed class UnavailableHooks : IContractHooks
 
     public bool CanFailCommit => false;
 
+    public bool CanFailAppendReadBack => false;
+
     public bool CanKillConnection => false;
 
     public bool CanBreakLiveReads => false;
@@ -396,6 +433,9 @@ public sealed class UnavailableHooks : IContractHooks
 
     public void FailNextCommit()
         => throw new InvalidOperationException("This backend cannot fail a commit after it was attempted.");
+
+    public void FailNextReadBack()
+        => throw new InvalidOperationException("This backend cannot fail the read after a commit.");
 
     public Task KillOpenConnectionAsync(CancellationToken cancellationToken = default)
         => throw new InvalidOperationException("This backend cannot kill the append connection.");

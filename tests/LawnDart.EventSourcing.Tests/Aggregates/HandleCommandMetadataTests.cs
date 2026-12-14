@@ -14,19 +14,19 @@ public class HandleCommandMetadataTests
 {
     private static AggregateRepository CreateRepository(InMemoryEventStore store) =>
         new(store, new DefaultMetadataProvider(), new TestTenantContextProvider(),
-            Options.Create(new LawnDartOptions { RequireTenantId = false }));
+            Options.Create(new LawnDartOptions { Tenancy = Tenancy.Single }));
 
     [Fact]
     public async Task HandleCommandAsync_SetsCausationIdToCommandId_WhenUnset()
     {
-        var store = new InMemoryEventStore();
+        var store = new InMemoryEventStore(options: new InMemoryEventStoreOptions { Tenancy = Tenancy.Single });
         var repository = CreateRepository(store);
         var aggregate = await repository.GetOrCreateAsync<TwoTickAggregate>(Guid.NewGuid());
         var command = new TwoTickCommand(Guid.NewGuid());
 
         await repository.HandleCommandAsync(aggregate, command);
 
-        var events = await store.ReadStreamAsync(aggregate.StreamId);
+        var events = await store.ReadStreamAsync(StreamId.Parse(aggregate.StreamId));
         Assert.Equal(2, events.Count);
         Assert.All(events, e => Assert.Equal(command.Id.ToString(), e.Metadata.CausationId));
     }
@@ -34,7 +34,7 @@ public class HandleCommandMetadataTests
     [Fact]
     public async Task HandleCommandAsync_KeepsCallerCausationId()
     {
-        var store = new InMemoryEventStore();
+        var store = new InMemoryEventStore(options: new InMemoryEventStoreOptions { Tenancy = Tenancy.Single });
         var repository = CreateRepository(store);
         var aggregate = await repository.GetOrCreateAsync<TwoTickAggregate>(Guid.NewGuid());
         var command = new TwoTickCommand(Guid.NewGuid());
@@ -45,7 +45,7 @@ public class HandleCommandMetadataTests
             CausationId = "already-set"
         });
 
-        var events = await store.ReadStreamAsync(aggregate.StreamId);
+        var events = await store.ReadStreamAsync(StreamId.Parse(aggregate.StreamId));
         Assert.All(events, e => Assert.Equal("already-set", e.Metadata.CausationId));
         Assert.All(events, e => Assert.Equal("keep-corr", e.Metadata.CorrelationId));
     }
@@ -53,13 +53,13 @@ public class HandleCommandMetadataTests
     [Fact]
     public async Task HandleCommandAsync_CorrelationId_IsStableAcrossEvents()
     {
-        var store = new InMemoryEventStore();
+        var store = new InMemoryEventStore(options: new InMemoryEventStoreOptions { Tenancy = Tenancy.Single });
         var repository = CreateRepository(store);
         var aggregate = await repository.GetOrCreateAsync<TwoTickAggregate>(Guid.NewGuid());
 
         await repository.HandleCommandAsync(aggregate, new TwoTickCommand(Guid.NewGuid()));
 
-        var events = await store.ReadStreamAsync(aggregate.StreamId);
+        var events = await store.ReadStreamAsync(StreamId.Parse(aggregate.StreamId));
         Assert.Equal(2, events.Count);
         Assert.False(string.IsNullOrWhiteSpace(events[0].Metadata.CorrelationId));
         Assert.Equal(events[0].Metadata.CorrelationId, events[1].Metadata.CorrelationId);
@@ -69,14 +69,14 @@ public class HandleCommandMetadataTests
     [Fact]
     public async Task HandleCommandAsync_StoresCatalogToken_NotFullName()
     {
-        var store = new InMemoryEventStore();
+        var store = new InMemoryEventStore(options: new InMemoryEventStoreOptions { Tenancy = Tenancy.Single });
         var repository = CreateRepository(store);
         var aggregate = await repository.GetOrCreateAsync<TwoTickAggregate>(Guid.NewGuid());
         var business = new DateTime(2018, 4, 1, 8, 0, 0, DateTimeKind.Utc);
 
         await repository.HandleCommandAsync(aggregate, new DatedTickCommand(Guid.NewGuid(), business));
 
-        var stored = Assert.Single(await store.ReadStreamAsync(aggregate.StreamId));
+        var stored = Assert.Single(await store.ReadStreamAsync(StreamId.Parse(aggregate.StreamId)));
         Assert.Equal("handle-command-metadata-tests.dated-tick-applied", stored.Metadata.SchemaName);
         Assert.NotEqual(typeof(DatedTickApplied).FullName, stored.Metadata.SchemaName);
         Assert.Equal(business, stored.Metadata.Timestamp);

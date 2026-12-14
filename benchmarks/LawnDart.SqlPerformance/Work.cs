@@ -91,28 +91,52 @@ internal sealed class OperationLog
     }
 }
 
+internal enum WorkloadSet
+{
+    All,
+    EntityReads,
+    Outbox,
+    Ci
+}
+
+internal static class WorkloadSets
+{
+    public static WorkloadSet Parse(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text) || text.Equals("all", StringComparison.OrdinalIgnoreCase))
+            return WorkloadSet.All;
+        if (text.Equals("entity-reads", StringComparison.OrdinalIgnoreCase))
+            return WorkloadSet.EntityReads;
+        if (text.Equals("outbox", StringComparison.OrdinalIgnoreCase))
+            return WorkloadSet.Outbox;
+        if (text.Equals("ci", StringComparison.OrdinalIgnoreCase))
+            return WorkloadSet.Ci;
+        throw new ArgumentException("Cases must be all, entity-reads, outbox, or ci.");
+    }
+}
+
 internal static class Workloads
 {
     private static readonly byte[] Payload = PayloadFactory.Make("order-placed", 1, 400);
-    private static readonly int[] Writers = [1, 8, 16, 32, 128];
 
     public static async Task<List<CaseResult>> RunAsync(
         EngineEndpoint endpoint,
         DatasetCatalog catalog,
         int samples,
         bool fullCatchUp,
+        WorkloadSet workloads,
         CancellationToken cancellationToken)
     {
         if (endpoint.Kind == DatabaseKind.Postgres)
         {
             var store = await StoreFactory.OpenPgAsync(endpoint.DatabaseConnectionString, cancellationToken).ConfigureAwait(false);
             var snapshots = new PostgresSnapshotStore(StoreFactory.PgOptions(endpoint.DatabaseConnectionString));
-            return await RunOnStoreAsync(endpoint, store, snapshots, catalog, samples, fullCatchUp, cancellationToken).ConfigureAwait(false);
+            return await RunOnStoreAsync(endpoint, store, snapshots, catalog, samples, fullCatchUp, workloads, cancellationToken).ConfigureAwait(false);
         }
 
         var sql = await StoreFactory.OpenSqlAsync(endpoint.DatabaseConnectionString, cancellationToken).ConfigureAwait(false);
         var sqlSnapshots = new SqlServerSnapshotStore(StoreFactory.SqlOptions(endpoint.DatabaseConnectionString));
-        return await RunOnStoreAsync(endpoint, sql, sqlSnapshots, catalog, samples, fullCatchUp, cancellationToken).ConfigureAwait(false);
+        return await RunOnStoreAsync(endpoint, sql, sqlSnapshots, catalog, samples, fullCatchUp, workloads, cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task<List<CaseResult>> RunOnStoreAsync(
@@ -122,30 +146,151 @@ internal static class Workloads
         DatasetCatalog catalog,
         int samples,
         bool fullCatchUp,
+        WorkloadSet workloads,
         CancellationToken cancellationToken)
     {
         if (log is not IEventLogSubscriptions subscriptions)
             throw new InvalidOperationException("The store does not support subscriptions.");
 
         var results = new List<CaseResult>();
+        if (workloads == WorkloadSet.EntityReads)
+        {
+            results.AddRange(await EntityReadsAsync(endpoint, log, catalog, samples, cancellationToken).ConfigureAwait(false));
+            return results;
+        }
+
+        if (workloads == WorkloadSet.Outbox)
+            return await OutboxWork.RunAsync(endpoint, samples, cancellationToken).ConfigureAwait(false);
+
         var streams = catalog.Streams.Where(stream => stream.Id != catalog.HotStreamId).ToList();
         var loadStreams = streams.Where(stream => stream.SnapshotVersion > 0 && stream.SnapshotVersion < stream.Version).ToList();
-        if (loadStreams.Count < 1 || streams.Count < Writers[^1])
+        if (loadStreams.Count < 1 || streams.Count < WriteSelection.StreamWriterCounts[^1])
             throw new InvalidOperationException("Not enough loaded streams for the append and read workloads.");
         results.AddRange(await StreamLoadsAsync(log, snapshots, endpoint, loadStreams, samples, cancellationToken).ConfigureAwait(false));
+        results.Add(await FirstReadAfterRestartAsync(endpoint, catalog, samples, cancellationToken).ConfigureAwait(false));
         results.AddRange(await AppendStreamsAsync(endpoint, log, streams, samples, cancellationToken).ConfigureAwait(false));
         results.Add(await HotStreamAsync(log, catalog, samples, cancellationToken).ConfigureAwait(false));
         results.Add(await DcbAppendsAsync(log, catalog, samples, recentAfter: true, "dcb append recent after", cancellationToken).ConfigureAwait(false));
-        results.Add(await QueryAsync(log, Query.FromItems(QueryItem.ByTags(catalog.QueryTag)), samples, "queries", "tag", cancellationToken).ConfigureAwait(false));
-        results.Add(await QueryAsync(log, Query.FromItems(QueryItem.ByTypeAndTags([catalog.QueryType], [catalog.QueryTag])), samples, "queries", "tag and type", cancellationToken).ConfigureAwait(false));
-        results.Add(await QueryAsync(log, Query.FromItems(QueryItem.ByTags(catalog.MultiTagA, catalog.MultiTagB)), samples, "queries", "two tags", cancellationToken).ConfigureAwait(false));
+        results.Add(await DcbHeavyAsync(log, catalog, samples, cancellationToken).ConfigureAwait(false));
+        results.Add(await QueryAsync(log, Query.ForAllTenants(QueryItem.ByTags(Tag.Parse(catalog.QueryTag))), samples, "queries", "tag", cancellationToken).ConfigureAwait(false));
+        results.Add(await QueryAsync(log, Query.ForAllTenants(QueryItem.ByTypeAndTags([catalog.QueryType], [Tag.Parse(catalog.QueryTag)])), samples, "queries", "tag and type", cancellationToken).ConfigureAwait(false));
+        results.Add(await QueryAsync(log, Query.ForAllTenants(QueryItem.ByTypeAndTags([catalog.RareType], [Tag.Parse(catalog.QueryTag)])), samples, "queries", "rare type and tag", cancellationToken).ConfigureAwait(false));
+        results.Add(await QueryAsync(log, Query.ForAllTenants(QueryItem.ByTags(Tag.Parse(catalog.MultiTagA), Tag.Parse(catalog.MultiTagB))), samples, "queries", "two tags", cancellationToken).ConfigureAwait(false));
+        results.Add(await QueryAsync(log, Query.ForAllTenants(QueryItem.ByTags(catalog.ManyTags.Select(Tag.Parse).ToArray())), samples, "queries", "many tags", cancellationToken).ConfigureAwait(false));
         results.Add(await ConditionReadAsync(log, catalog, samples, recentAfter: true, "condition recent after", cancellationToken).ConfigureAwait(false));
         results.Add(await ConditionReadAsync(log, catalog, samples, recentAfter: false, "condition empty after", cancellationToken).ConfigureAwait(false));
         results.Add(await CatchUpAsync(log, 1000, fullCatchUp ? int.MaxValue : 2, cancellationToken).ConfigureAwait(false));
         results.Add(await CatchUpAsync(log, 5000, fullCatchUp ? int.MaxValue : 2, cancellationToken).ConfigureAwait(false));
         var trials = fullCatchUp ? Math.Max(1, samples) : 1;
         results.Add(await PollAsync(endpoint, log, subscriptions, trials, cancellationToken).ConfigureAwait(false));
+        results.AddRange(await EntityReadsAsync(endpoint, log, catalog, samples, cancellationToken).ConfigureAwait(false));
+        results.AddRange(await OutboxWork.RunAsync(
+            endpoint,
+            samples,
+            cancellationToken,
+            includeRecorded: workloads != WorkloadSet.Ci).ConfigureAwait(false));
         return results;
+    }
+
+    /// <summary>
+    /// Usual one-tenant entity loads: one aggregate tag, every matching event,
+    /// no limit, at lengths 5, 102, and 200, plus the first of those reads
+    /// after opening a new store. Existing cases are left in their original
+    /// order; these run after them, or alone when only this set is selected.
+    /// </summary>
+    private static async Task<List<CaseResult>> EntityReadsAsync(
+        EngineEndpoint endpoint,
+        IEventLog log,
+        DatasetCatalog catalog,
+        int samples,
+        CancellationToken cancellationToken)
+    {
+        var results = new List<CaseResult>();
+        results.Add(await EntityReadAsync(log, catalog.EntityReads5, samples, "entity 5", cancellationToken).ConfigureAwait(false));
+        results.Add(await EntityReadAsync(log, catalog.EntityReads102, samples, "entity 102", cancellationToken).ConfigureAwait(false));
+        results.Add(await EntityReadAsync(log, catalog.EntityReads200, samples, "entity 200", cancellationToken).ConfigureAwait(false));
+        results.Add(await FirstEntityReadAfterOpenAsync(endpoint, catalog, samples, cancellationToken).ConfigureAwait(false));
+        return results;
+    }
+
+    private static async Task<CaseResult> EntityReadAsync(
+        IEventLog log,
+        IReadOnlyList<EntityReadSample> entities,
+        int samples,
+        string name,
+        CancellationToken cancellationToken)
+    {
+        if (entities.Count < 1)
+            throw new InvalidOperationException("The catalog has no stream for " + name + ".");
+
+        var operations = new OperationLog();
+        operations.Start();
+        var rounds = Math.Max(1, samples);
+        for (var round = 0; round < rounds; round++)
+        {
+            var sample = entities[round % entities.Count];
+            var query = Query.FromItems(QueryItem.ByTags(Tag.Parse(sample.Tag))).ForTenant(sample.Tenant);
+            var began = Stopwatch.GetTimestamp();
+            var page = await log.ReadByQueryAsync(query, limit: null, cancellationToken: cancellationToken).ConfigureAwait(false);
+            operations.Add(began, Stopwatch.GetTimestamp(), page.Events.Count);
+            if (page.Events.Count != sample.EventCount)
+            {
+                throw new InvalidOperationException(
+                    name + " returned " + page.Events.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                    + " events for " + sample.StreamId + ", expected "
+                    + sample.EventCount.ToString(System.Globalization.CultureInfo.InvariantCulture) + ".");
+            }
+
+            if (!page.TypesResolved)
+                throw new InvalidOperationException("An entity-read query type was not stored.");
+        }
+
+        return operations.Freeze("entity reads", name);
+    }
+
+    private static async Task<CaseResult> FirstEntityReadAfterOpenAsync(
+        EngineEndpoint endpoint,
+        DatasetCatalog catalog,
+        int samples,
+        CancellationToken cancellationToken)
+    {
+        if (catalog.EntityReads102.Count < 1)
+            throw new InvalidOperationException("The catalog has no stream for first entity read after open.");
+
+        var sample = catalog.EntityReads102[0];
+        var query = Query.FromItems(QueryItem.ByTags(Tag.Parse(sample.Tag))).ForTenant(sample.Tenant);
+        var operations = new OperationLog();
+        operations.Start();
+        var rounds = Math.Min(Math.Max(1, samples), 5);
+        for (var round = 0; round < rounds; round++)
+        {
+            IEventLog freshLog = endpoint.Kind == DatabaseKind.Postgres
+                ? await StoreFactory.OpenPgAsync(endpoint.DatabaseConnectionString, cancellationToken).ConfigureAwait(false)
+                : await StoreFactory.OpenSqlAsync(endpoint.DatabaseConnectionString, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                var began = Stopwatch.GetTimestamp();
+                var page = await freshLog.ReadByQueryAsync(query, limit: null, cancellationToken: cancellationToken).ConfigureAwait(false);
+                operations.Add(began, Stopwatch.GetTimestamp(), page.Events.Count);
+                if (page.Events.Count != sample.EventCount)
+                {
+                    throw new InvalidOperationException(
+                        "first entity read after open returned "
+                        + page.Events.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                        + " events for " + sample.StreamId + ", expected "
+                        + sample.EventCount.ToString(System.Globalization.CultureInfo.InvariantCulture) + ".");
+                }
+
+                if (!page.TypesResolved)
+                    throw new InvalidOperationException("A first entity-read query type was not stored.");
+            }
+            finally
+            {
+                await DisposeStoreAsync(freshLog).ConfigureAwait(false);
+            }
+        }
+
+        return operations.Freeze("entity reads", "first entity read after open", throughputFromSamples: true);
     }
 
     private static async Task<List<CaseResult>> AppendStreamsAsync(
@@ -162,7 +307,7 @@ internal static class Workloads
         // for plan compilation and for the pages the append path keeps hot.
         // Write those before the clock starts.
         versions[streams[0].Id] = await WarmAppendPathAsync(log, streams[0], cancellationToken).ConfigureAwait(false);
-        foreach (var writers in Writers)
+        foreach (var writers in WriteSelection.StreamWriterCounts)
         {
             if (streams.Count < writers)
                 throw new InvalidOperationException("Not enough loaded streams for the append writers.");
@@ -204,8 +349,8 @@ internal static class Workloads
         for (var i = 0; i < 32; i++)
         {
             var result = await log.AppendAsync(
-                sample.Id,
-                [new AppendEvent("order-placed", Payload, metadata, tags: sample.Tags)],
+                StreamId.Parse(sample.Id),
+                [new AppendEvent("order-placed", Payload, metadata, tags: sample.Tags.Select(Tag.Parse).ToArray())],
                 version,
                 cancellationToken).ConfigureAwait(false);
             if (result.SequencePositions.Count < 1)
@@ -229,8 +374,8 @@ internal static class Workloads
         {
             var began = Stopwatch.GetTimestamp();
             var result = await log.AppendAsync(
-                sample.Id,
-                [new AppendEvent("order-placed", Payload, metadata, tags: sample.Tags)],
+                StreamId.Parse(sample.Id),
+                [new AppendEvent("order-placed", Payload, metadata, tags: sample.Tags.Select(Tag.Parse).ToArray())],
                 version,
                 cancellationToken).ConfigureAwait(false);
             operations.Add(began, Stopwatch.GetTimestamp(), 1);
@@ -255,8 +400,8 @@ internal static class Workloads
         {
             var began = Stopwatch.GetTimestamp();
             var result = await log.AppendAsync(
-                catalog.HotStreamId,
-                [new AppendEvent("order-shipped", Payload, metadata, tags: catalog.HotTags)],
+                StreamId.Parse(catalog.HotStreamId),
+                [new AppendEvent("order-shipped", Payload, metadata, tags: catalog.HotTags.Select(Tag.Parse).ToArray())],
                 version,
                 cancellationToken).ConfigureAwait(false);
             operations.Add(began, Stopwatch.GetTimestamp(), 1);
@@ -284,11 +429,11 @@ internal static class Workloads
             var tenant = "t" + (round % Math.Max(1, catalog.Tenants)).ToString(System.Globalization.CultureInfo.InvariantCulture);
             var metadata = Encoding.UTF8.GetBytes("{\"TenantId\":\"" + tenant + "\"}");
             var condition = AppendCondition.FailIfMatches(
-                Query.FromItems(QueryItem.ByTags("bench-absent")),
+                Query.FromItems(QueryItem.ByTags(Tag.Parse("bench:absent"))).ForTenant(tenant),
                 recentAfter ? catalog.MaxPosition : null);
             var began = Stopwatch.GetTimestamp();
             var result = await log.AppendAsync(
-                [new AppendEvent("note-added", Payload, metadata, tags: ["tenant:" + tenant])],
+                [new AppendEvent("note-added", Payload, metadata, tags: [Tag.Create("tenant", tenant)])],
                 condition,
                 cancellationToken).ConfigureAwait(false);
             operations.Add(began, Stopwatch.GetTimestamp(), 1);
@@ -297,6 +442,95 @@ internal static class Workloads
         }
 
         return operations.Freeze("appends", name);
+    }
+
+    private static async Task<CaseResult> FirstReadAfterRestartAsync(
+        EngineEndpoint endpoint,
+        DatasetCatalog catalog,
+        int samples,
+        CancellationToken cancellationToken)
+    {
+        var operations = new OperationLog();
+        operations.Start();
+        var rounds = Math.Min(Math.Max(1, samples), 5);
+        var query = Query.ForAllTenants(QueryItem.ByTags(Tag.Parse(catalog.QueryTag)));
+        for (var round = 0; round < rounds; round++)
+        {
+            IEventLog freshLog = endpoint.Kind == DatabaseKind.Postgres
+                ? await StoreFactory.OpenPgAsync(endpoint.DatabaseConnectionString, cancellationToken).ConfigureAwait(false)
+                : await StoreFactory.OpenSqlAsync(endpoint.DatabaseConnectionString, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                var began = Stopwatch.GetTimestamp();
+                var page = await freshLog.ReadByQueryAsync(query, limit: 50, cancellationToken: cancellationToken).ConfigureAwait(false);
+                operations.Add(began, Stopwatch.GetTimestamp(), page.Events.Count);
+                if (!page.TypesResolved)
+                    throw new InvalidOperationException("A first-read query type was not stored.");
+            }
+            finally
+            {
+                await DisposeStoreAsync(freshLog).ConfigureAwait(false);
+            }
+        }
+
+        return operations.Freeze("queries", "first read after restart", throughputFromSamples: true);
+    }
+
+    private static async ValueTask DisposeStoreAsync(IEventLog log)
+    {
+        if (log is IAsyncDisposable asyncDisposable)
+            await asyncDisposable.DisposeAsync().ConfigureAwait(false);
+        else if (log is IDisposable disposable)
+            disposable.Dispose();
+    }
+
+    private static async Task<CaseResult> DcbHeavyAsync(
+        IEventLog log,
+        DatasetCatalog catalog,
+        int samples,
+        CancellationToken cancellationToken)
+    {
+        const int writers = 16;
+        var rounds = Math.Max(1, ((samples * 4) + writers - 1) / writers);
+        var operations = new OperationLog();
+        operations.Start();
+        var tasks = new Task[writers];
+        for (var writer = 0; writer < writers; writer++)
+        {
+            var writerIndex = writer;
+            tasks[writer] = DcbHeavyWriterAsync(log, catalog, writerIndex, rounds, operations, cancellationToken);
+        }
+
+        await Task.WhenAll(tasks).ConfigureAwait(false);
+        return operations.Freeze("appends", "dcb heavy write");
+    }
+
+    private static async Task DcbHeavyWriterAsync(
+        IEventLog log,
+        DatasetCatalog catalog,
+        int writer,
+        int rounds,
+        OperationLog operations,
+        CancellationToken cancellationToken)
+    {
+        var tenantCount = Math.Max(1, catalog.Tenants);
+        var conditionQuery = Query.FromItems(QueryItem.ByTags(Tag.Create("dcb-absent", writer.ToString(System.Globalization.CultureInfo.InvariantCulture))));
+        for (var round = 0; round < rounds; round++)
+        {
+            var tenant = "t" + ((writer + round) % tenantCount).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            var condition = AppendCondition.FailIfMatches(conditionQuery.ForTenant(tenant), catalog.MaxPosition);
+            var metadata = Encoding.UTF8.GetBytes("{\"TenantId\":\"" + tenant + "\"}");
+            var skuTag = TagPicker.Rank((writer * 7 + round) % TagPicker.Vocabulary);
+            var writerTag = "dcb-writer:" + writer.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            var began = Stopwatch.GetTimestamp();
+            var result = await log.AppendAsync(
+                [new AppendEvent("note-added", Payload, metadata, tags: [Tag.Create("tenant", tenant), Tag.Parse(writerTag), Tag.Parse(skuTag)])],
+                condition,
+                cancellationToken).ConfigureAwait(false);
+            operations.Add(began, Stopwatch.GetTimestamp(), 1);
+            if (result.SequencePositions.Count < 1)
+                throw new InvalidOperationException("A heavy dynamic consistency boundary append returned no position.");
+        }
     }
 
     private static async Task<CaseResult> ConditionReadAsync(
@@ -309,7 +543,7 @@ internal static class Workloads
     {
         var operations = new OperationLog();
         operations.Start();
-        var query = Query.FromItems(QueryItem.ByTags("bench-absent"));
+        var query = Query.ForAllTenants(QueryItem.ByTags(Tag.Parse("bench:absent")));
         // The append condition ignores positions at or before After. This read is inclusive, so start one past the loaded head.
         long? from = recentAfter ? catalog.MaxPosition + 1 : null;
         var rounds = Math.Max(1, samples);
@@ -407,7 +641,7 @@ internal static class Workloads
         var loaded = await snapshots.LoadSnapshotAsync<BenchState>(sample.Id, cancellationToken).ConfigureAwait(false);
         if (loaded.Info is null || loaded.Info.Version != sample.SnapshotVersion)
             throw new InvalidOperationException("A snapshot load did not return the stored version.");
-        var tail = await log.ReadStreamAsync(sample.Id, sample.SnapshotVersion + 1, cancellationToken: cancellationToken).ConfigureAwait(false);
+        var tail = await log.ReadStreamAsync(StreamId.Parse(sample.Id), sample.SnapshotVersion + 1, cancellationToken: cancellationToken).ConfigureAwait(false);
         if (tail.Count != sample.Version - sample.SnapshotVersion)
             throw new InvalidOperationException("A stream tail length changed.");
         return tail.Count + 1;
@@ -426,7 +660,7 @@ internal static class Workloads
         while (batches < maxBatches)
         {
             var began = Stopwatch.GetTimestamp();
-            var page = await log.ReadByQueryAsync(Query.All(), from, batchSize, cancellationToken: cancellationToken).ConfigureAwait(false);
+            var page = await log.ReadByQueryAsync(Query.ForAllTenants(), from, batchSize, cancellationToken: cancellationToken).ConfigureAwait(false);
             operations.Add(began, Stopwatch.GetTimestamp(), page.Events.Count);
             batches++;
             if (page.Events.Count == 0)
@@ -456,8 +690,8 @@ internal static class Workloads
             await using var writer = await OpenWriterAsync(endpoint, cancellationToken).ConfigureAwait(false);
             var metadata = Encoding.UTF8.GetBytes("{\"TenantId\":\"t0\"}");
             var appended = await log.AppendAsync(
-                [new AppendEvent("note-added", Payload, metadata, tags: ["tenant:t0"])],
-                AppendCondition.FailIfMatches(Query.FromItems(QueryItem.ByTags("bench-absent")), head),
+                [new AppendEvent("note-added", Payload, metadata, tags: [Tag.Parse("tenant:t0")])],
+                AppendCondition.FailIfMatches(Query.FromItems(QueryItem.ByTags(Tag.Parse("bench:absent"))).ForTenant("t0"), head),
                 cancellationToken).ConfigureAwait(false);
             if (appended.SequencePositions.Count < 1)
                 throw new InvalidOperationException("The polling append returned no position.");
@@ -609,7 +843,7 @@ internal static class Workloads
         var sql = new SqlConnection(endpoint.DatabaseConnectionString);
         await sql.OpenAsync(cancellationToken).ConfigureAwait(false);
         var sqlTransaction = (SqlTransaction)await sql.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        await using (var insert = new SqlCommand("INSERT INTO dbo.AppendFence DEFAULT VALUES", sql, sqlTransaction))
+        await using (var insert = new SqlCommand("INSERT INTO dbo.append_fence DEFAULT VALUES", sql, sqlTransaction))
             await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         return new HeldConnection(async () =>
         {

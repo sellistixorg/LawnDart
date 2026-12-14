@@ -23,7 +23,7 @@ public sealed class SqlServerEventStoreCorrectnessTests : IAsyncLifetime
     public async Task InitializeAsync()
     {
         _container = await MsSqlContainerStartup.StartAsync(() =>
-            new MsSqlBuilder(MsSqlTestImage.Server2025)
+            new MsSqlBuilder(MsSqlTestImage.Current)
                 .WithPassword("Test123!")
                 .Build());
         _connectionString = _container.GetConnectionString();
@@ -48,14 +48,14 @@ public sealed class SqlServerEventStoreCorrectnessTests : IAsyncLifetime
         var logger = new ListLogger();
         var store = CreateStore(_connectionString, "gaproll", TimeSpan.FromMilliseconds(200), logger);
         await store.InitializeSchemaAsync();
-        await store.AppendAsync("s1", [Evt()]);
+        await store.AppendAsync(StreamId.Parse("test:s1"), [Evt()]);
 
         await using (var connection = new SqlConnection(_connectionString))
         {
             await connection.OpenAsync();
             await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
             await using (var fence = new SqlCommand(
-                "INSERT INTO [gaproll].[AppendFence] OUTPUT INSERTED.[Id] DEFAULT VALUES",
+                "INSERT INTO [gaproll].[append_fence] OUTPUT INSERTED.[id] DEFAULT VALUES",
                 connection,
                 transaction))
             {
@@ -63,7 +63,7 @@ public sealed class SqlServerEventStoreCorrectnessTests : IAsyncLifetime
             }
 
             await using (var next = new SqlCommand(
-                "SELECT NEXT VALUE FOR [gaproll].[EventSequencePosition]",
+                "SELECT NEXT VALUE FOR [gaproll].[event_position]",
                 connection,
                 transaction))
             {
@@ -73,7 +73,7 @@ public sealed class SqlServerEventStoreCorrectnessTests : IAsyncLifetime
             await transaction.RollbackAsync();
         }
 
-        var fast = await store.AppendAsync("s2", [Evt()]);
+        var fast = await store.AppendAsync(StreamId.Parse("test:s2"), [Evt()]);
         Assert.Equal(fast.SequencePositions[0], await store.GetCurrentSequenceAsync());
         Assert.DoesNotContain(
             logger.Entries,
@@ -131,10 +131,10 @@ public sealed class SqlServerEventStoreCorrectnessTests : IAsyncLifetime
     {
         var options = new SqlServerEventStoreOptions
         {
-            RequireTenantId = false,
+            Tenancy = Tenancy.Single,
             SchemaName = schema,
             ContextName = schema,
-            SqlSubscriptionPollInterval = TimeSpan.FromMilliseconds(50)
+            SubscriptionPollInterval = TimeSpan.FromMilliseconds(50)
         };
         if (readHorizonGracePeriod is { } grace)
             options.ReadHorizonGracePeriod = grace;
@@ -142,9 +142,8 @@ public sealed class SqlServerEventStoreCorrectnessTests : IAsyncLifetime
         return new SqlServerEventStore(
             connectionString,
             serializer: null,
-            tableName: "Events",
-            registryTableName: "Streams",
-            enableRegistry: true,
+            tableName: "events",
+            registryTableName: "streams",
             options: options,
             outboxWriter: null,
             logger: logger);

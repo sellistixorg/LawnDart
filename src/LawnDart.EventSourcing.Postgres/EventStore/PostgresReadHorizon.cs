@@ -537,10 +537,17 @@ internal sealed class PostgresReadHorizon
         CancellationToken cancellationToken)
     {
         var sql = $"""
-            SELECT global_position, stream_id
-            FROM {_names.Events}
-            WHERE global_position > @after AND global_position < @before
-            ORDER BY global_position
+            SELECT e.global_position,
+                   CASE
+                       WHEN e.stream_key = 0 AND (tn.tenant_id IS NULL OR tn.tenant_id = '{TenantKey.DefaultTenant}') THEN 'dcb'
+                       WHEN e.stream_key = 0 THEN tn.tenant_id || ':dcb'
+                       ELSE s.stream_id
+                   END
+            FROM {_names.Events} e
+            LEFT JOIN {_names.Streams} s ON s.stream_key = e.stream_key
+            LEFT JOIN {_names.Tenants} tn ON tn.tenant_key = e.tenant_key
+            WHERE e.global_position > @after AND e.global_position < @before
+            ORDER BY e.global_position
             """;
         var command = new NpgsqlCommand(sql, connection);
         await using var commandDisposal = command.ConfigureAwait(false);
@@ -550,7 +557,7 @@ internal sealed class PostgresReadHorizon
         var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         await using var readerDisposal = reader.ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            rows.Add((reader.GetInt64(0), reader.GetString(1)));
+            rows.Add((reader.GetInt64(0), reader.IsDBNull(1) ? "dcb" : reader.GetString(1)));
         return rows;
     }
 

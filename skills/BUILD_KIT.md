@@ -1,22 +1,32 @@
 # LawnDart build kit
 
-This file is the **only entry point** an agent needs. Clone the repo (or check
-out the git tag that matches the LawnDart packages you consume), open this
-file, and follow the reading order. Do not invent types that are not in a
-skill's frozen surface.
+This file is the entry point for a person and for an agent. Clone the repo at the git tag that matches the LawnDart packages you consume, or run `lawndart kit init` from the `LawnDart.Cli` tool. Then follow the reading order. Do not invent types that are not in a skill.
 
-The kit lives in this repository. Its version **is the git tag**. There is no
-NuGet package and no `dotnet new` template.
+The kit lives in this repository. Its version is the git tag, and it is the same version as `LawnDart.Cli`. The tool embeds these files at build time.
 
-Targets LawnDart 0.7
+The kit has 11 skills.
 
-CI fails when MinVer's `major.minor` is not `0.7`. Height-suffixed versions
-such as `0.7.0-alpha.1.1` and `0.7.1-alpha.0.8` still match. A `0.8` tag does
-not. Update this line when the kit is reviewed for that minor.
+Targets LawnDart 0.8
+
+This line is the kit minor. A maintainer updates it in the same change as `MinVerMinimumMajorMinor`. See [CONTRIBUTING.md](../CONTRIBUTING.md).
+
+## Who it is for
+
+A person reads [build-kit/GETTING_STARTED.md](../build-kit/GETTING_STARTED.md) and the docs page [docs/BUILD_KIT.md](../docs/BUILD_KIT.md).
+
+An agent reads this file, [build-kit/AGENT_CONTRACT.md](../build-kit/AGENT_CONTRACT.md), and [build-kit/SLICE_SPEC.md](../build-kit/SLICE_SPEC.md), then the skills in the order below. The contract names the projects, the file names, and the checks.
+
+## Quick start
+
+Person: install the tool, or clone the tag, and follow [build-kit/GETTING_STARTED.md](../build-kit/GETTING_STARTED.md).
+
+Agent: read this file and the contract. Implement the slice you were given. Stop and list questions when the slice is ambiguous.
+
+`lawndart kit init` writes the skills and the slice files into an application repo. `lawndart kit update` rewrites the files the tool owns. Flags and exit codes are on [docs/BUILD_KIT.md](../docs/BUILD_KIT.md).
 
 ## Generic slice spec
 
-The kit is written against a **modelling-tool-neutral** slice:
+The kit is written against a modelling-tool-neutral slice:
 
 | Concept | Meaning |
 |---|---|
@@ -28,40 +38,45 @@ The kit is written against a **modelling-tool-neutral** slice:
 | GWT | Given / when / then proof that the slice behaves. |
 | Vertical slice | One named bounded context that hosts the above. |
 
-Skills teach how those concepts become LawnDart types. They never name a
-modelling tool.
+Every key is defined in [build-kit/SLICE_SPEC.md](../build-kit/SLICE_SPEC.md). The JSON Schema is [build-kit/slice.schema.json](../build-kit/slice.schema.json).
 
-A modelling tool is an **adapter** that maps its export onto this spec:
+Skills teach how those concepts become LawnDart types. They never name a modelling tool.
+
+A modelling tool is an adapter that maps its export onto this spec:
 
 | Adapter | Input | Doc |
 |---|---|---|
 | Eventhesis (first) | Slice-based JSON event model | [docs/EVENTHESIS.md](../docs/EVENTHESIS.md) |
 
-Adding prooph board, eventmodelers.ai, or another canvas is one new adapter
-doc and **zero skill changes**.
+Another modelling tool is one new adapter page. Skills stay as they are.
 
 ## Reading order
 
 1. This file.
-2. The adapter for the model you were given (Eventhesis → `docs/EVENTHESIS.md`).
-   Skip if the input is already the generic spec.
-3. Skills, in this order:
+2. [build-kit/AGENT_CONTRACT.md](../build-kit/AGENT_CONTRACT.md) and [build-kit/SLICE_SPEC.md](../build-kit/SLICE_SPEC.md).
+3. The adapter for the model you were given (Eventhesis, [docs/EVENTHESIS.md](../docs/EVENTHESIS.md)). Skip if the input is already the generic spec.
+4. Skills, in this order:
    1. [`lawndart-host-setup`](lawndart-host-setup/SKILL.md): hub, packages, registration order
-   2. [`lawndart-event-store`](lawndart-event-store/SKILL.md): `UseInMemory` / `UseSqlServer`
-   3. [`lawndart-bounded-context`](lawndart-bounded-context/SKILL.md): named contexts, handlers
-   4. [`lawndart-domain-model`](lawndart-domain-model/SKILL.md): commands, events, aggregates, DCB
-   5. [`lawndart-testing`](lawndart-testing/SKILL.md): `AggregateSpec` / `DcbSpec`
-   6. [`lawndart-reactions`](lawndart-reactions/SKILL.md): `IReactor`, `AddInMemoryMessaging`, `AddRabbitMqTransport`, `AddAzureServiceBusTransport`
-   7. [`lawndart-lightweight-projections`](lawndart-lightweight-projections/SKILL.md): host the read model
-   8. [`lawndart-projection-authoring`](lawndart-projection-authoring/SKILL.md): projection classes
-   9. [`lawndart-aspnet-hosting`](lawndart-aspnet-hosting/SKILL.md): HTTP commands and auth
-4. Required docs:
+   2. [`lawndart-tenancy`](lawndart-tenancy/SKILL.md): `Tenancy.Single` and `Tenancy.Shared`
+   3. [`lawndart-event-store`](lawndart-event-store/SKILL.md): `UseInMemory` / `UseSqlServer` / `UsePostgres`
+   4. [`lawndart-schema-setup`](lawndart-schema-setup/SKILL.md): `Initialize*Async` from a deploy or admin step
+   5. [`lawndart-bounded-context`](lawndart-bounded-context/SKILL.md): named contexts, handlers
+   6. [`lawndart-domain-model`](lawndart-domain-model/SKILL.md): commands, events, aggregates, DCB
+   7. [`lawndart-testing`](lawndart-testing/SKILL.md): `AggregateSpec` / `DcbSpec`
+   8. [`lawndart-reactions`](lawndart-reactions/SKILL.md): `IReactor`, inbox, transports
+   9. [`lawndart-lightweight-projections`](lawndart-lightweight-projections/SKILL.md): host the read model
+   10. [`lawndart-projection-authoring`](lawndart-projection-authoring/SKILL.md): projection classes
+   11. [`lawndart-aspnet-hosting`](lawndart-aspnet-hosting/SKILL.md): HTTP commands and auth
+5. Required docs:
    - [docs/DI_GRAMMAR.md](../docs/DI_GRAMMAR.md)
    - [docs/HTTP_COMMANDS.md](../docs/HTTP_COMMANDS.md)
    - [docs/testing/BDD_TESTING.md](../docs/testing/BDD_TESTING.md)
    - [docs/DCB_PATTERNS.md](../docs/DCB_PATTERNS.md)
+   - [docs/STREAM_IDS.md](../docs/STREAM_IDS.md)
+   - [docs/TAGGING.md](../docs/TAGGING.md)
+   - [docs/SCHEMA_INITIALIZATION.md](../docs/SCHEMA_INITIALIZATION.md)
    - [docs/learning-path/06-reactions.md](../docs/learning-path/06-reactions.md)
-5. Canonical demo input: [`build-kit/library-slice.json`](../build-kit/library-slice.json).
+6. Canonical demo input: [`build-kit/library-slice.json`](../build-kit/library-slice.json).
    Reference implementation: [`samples/Library.Domain`](../samples/Library.Domain),
    [`samples/Library.Host`](../samples/Library.Host), and
    [`samples/Library.Domain.Tests`](../samples/Library.Domain.Tests).
@@ -81,31 +96,11 @@ Supporting material (not required to implement a slice): the
 - Register handlers with `WithCommandHandlers<TMarker>()` on the bounded
   context. `AddLawnDartHttpCommands` only maps routes.
 - Aggregates and DCB entities declare closed `Handle(TCommand)`. Persist with
-  `HandleCommandAsync`. Do not implement Delegation, Downstream Activity,
-  Event Generator, or State Transformation. Those cells are not hosted.
+  `HandleCommandAsync`. Do not implement the four cells [docs/CES_MATRIX.md](../docs/CES_MATRIX.md) marks as planned: Delegation, Downstream Activity, Event Generator, and State Transformation. Those cells have no public type.
+- Tenancy and schema setup have their own skills. Link those skills. Do not copy their rules into another skill.
+- The default tenancy is `Tenancy.Shared`. It requires a tenant id on every write. The reference hosts pass `Tenancy.Single`. See [`lawndart-tenancy`](lawndart-tenancy/SKILL.md).
+- Schema initialization is a deploy or admin step. The running app does not call it. See [`lawndart-schema-setup`](lawndart-schema-setup/SKILL.md).
 - Every code block in `skills/` is excerpted from the reference slice
   (`samples/Library.Domain`, `samples/Library.Host`,
-  `samples/Library.Domain.Tests`). DCB blocks are excerpted from
-  `samples/Library.Dcb.Domain`, `samples/Library.Dcb.Host`, and
-  `samples/Library.Dcb.Domain.Tests` only.
-- Consume the LawnDart package version that matches the tag you cloned.
-  Patterns pins `LawnDartPackageVersion`; generating from `main` against an
-  older pin is the drift this `Targets` line exists to catch.
-
-## Pre-demo rehearsal
-
-Do this by hand before any live demo. It is not a CI job.
-
-1. Check out the git tag that matches the LawnDart packages the demo consumes.
-2. Open this file and `build-kit/library-slice.json`. Do not invent types.
-3. Run `dotnet test samples/Library.Domain.Tests` and
-   `dotnet test samples/Library.Dcb.Domain.Tests`.
-4. Hand the kit (this file, the spec, the nine skills) to an agent and ask
-   it to implement the slice in a throwaway folder. Compare the result to
-   `samples/Library.Domain`. Fix skill wording if the agent is confused;
-   fix the slice if the agent is wrong.
-5. Restore the throwaway folder. Do not commit it.
-
-The one-time “does a breaking API change fail?” proof is recorded in
-[`build-kit/REGRESSION_PROOF.md`](../build-kit/REGRESSION_PROOF.md). Do not
-turn it into a CI job.
+  `samples/Library.Domain.Tests`, and the DCB projects).
+- Consume the LawnDart package version that matches the tag you cloned, or the package version your project pins. Generating from a newer commit against an older pin is the drift this `Targets` line exists to catch.

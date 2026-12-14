@@ -20,32 +20,35 @@ public sealed class PostgresPhase1Tests
     public PostgresPhase1Tests(PostgresContractFixture fixture) => _fixture = fixture;
 
     [Fact]
-    public async Task Schema_HasHashBuckets_AndUniqueIndexesIncludeTenant()
+    public async Task Schema_HasPositionRanges_AndOnlyPositionIsUnique()
     {
         var opened = await OpenAsync();
         await opened.Store.AppendAsync(Stream("acme"), [ContractEvent.Tick()]);
         await using var connection = await ConnectAsync();
         var tables = await NamesAsync(connection, opened.SchemaName, "events%");
-        Assert.Contains("events_shared", tables);
-        for (var i = 0; i < 8; i++)
-            Assert.Contains("events_shared_h" + i, tables);
+        Assert.Contains("events_p0", tables);
+        Assert.Contains("events_p1", tables);
+        Assert.Contains("events_p2", tables);
+        Assert.DoesNotContain("events_shared", tables);
 
         await using var indexes = new NpgsqlCommand(
             """
-            SELECT pg_get_indexdef(i.indexrelid)
+            SELECT pg_get_indexdef(i.indexrelid), i.indisunique
             FROM pg_index i
             JOIN pg_class c ON c.oid = i.indrelid
             JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE n.nspname = @schema AND c.relname = 'events' AND i.indisunique
+            WHERE n.nspname = @schema AND c.relname IN ('events', 'event_tags')
             """,
             connection);
         indexes.Parameters.AddWithValue("schema", opened.SchemaName);
         await using var reader = await indexes.ExecuteReaderAsync();
-        var defs = new List<string>();
+        var defs = new List<(string Def, bool Unique)>();
         while (await reader.ReadAsync())
-            defs.Add(reader.GetString(0));
+            defs.Add((reader.GetString(0), reader.GetBoolean(1)));
         Assert.NotEmpty(defs);
-        Assert.All(defs, def => Assert.Contains("tenant_id", def, StringComparison.Ordinal));
+        // Event ids are not unique and have no index of their own.
+        Assert.All(defs, def => Assert.DoesNotContain("event_id", def.Def, StringComparison.Ordinal));
+        Assert.All(defs.Where(def => def.Unique), def => Assert.Contains("global_position", def.Def, StringComparison.Ordinal));
     }
 
     [Fact]
@@ -70,7 +73,7 @@ public sealed class PostgresPhase1Tests
     }
 
     [Fact]
-    public async Task PartitionCount_Change_IsRefused()
+    public async Task PartitionSize_Change_IsRefused()
     {
         var opened = await OpenAsync();
         var again = new PostgresEventStore(
@@ -79,29 +82,68 @@ public sealed class PostgresPhase1Tests
             {
                 ConnectionString = _fixture.ConnectionString,
                 SchemaName = opened.SchemaName,
-                PartitionCount = 4
+                PartitionSize = PostgresContractBackend.TestPartitionSize + 1,
+                AllowTinyPartitionsForTests = true
             });
         var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => again.InitializeSchemaAsync());
-        Assert.Contains("hash buckets", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("position ranges", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("POSITION_RANGES.md", ex.Message, StringComparison.Ordinal);
+        var sizeCheck = await again.VerifySchemaAsync();
+        Assert.Contains(sizeCheck.Missing, item => item.Contains("POSITION_RANGES.md", StringComparison.Ordinal));
+
+        var off = new PostgresEventStore(
+            _fixture.ConnectionString,
+            options: new PostgresEventStoreOptions
+            {
+                ConnectionString = _fixture.ConnectionString,
+                SchemaName = opened.SchemaName,
+                PartitionSize = PostgresContractBackend.TestPartitionSize,
+                AllowTinyPartitionsForTests = true,
+                PositionPartitioning = false
+            });
+        ex = await Assert.ThrowsAsync<InvalidOperationException>(() => off.InitializeSchemaAsync());
+        Assert.Contains("position ranges", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("POSITION_RANGES.md", ex.Message, StringComparison.Ordinal);
+        var offCheck = await off.VerifySchemaAsync();
+        Assert.Contains(offCheck.Missing, item => item.Contains("POSITION_RANGES.md", StringComparison.Ordinal));
     }
 
     [Fact]
     public async Task MissingTenant_StoresDefault_AndPrefixStoresThePrefix()
     {
-        var opened = await OpenAsync(requireTenantId: false);
+        var single = await OpenAsync(Tenancy.Single);
+        var shared = await OpenAsync(Tenancy.Shared);
         var bare = "Order:" + Guid.NewGuid().ToString("N");
         var prefixed = "acme:Order:" + Guid.NewGuid().ToString("N");
         var emptyPrefix = ":order:" + Guid.NewGuid().ToString("N");
-        await opened.Store.AppendAsync(bare, [ContractEvent.Tick()]);
-        await opened.Store.AppendAsync(prefixed, [ContractEvent.Tick()]);
-        await opened.Store.AppendAsync(emptyPrefix, [ContractEvent.Tick()]);
+        await single.Store.AppendAsync(StreamId.Parse(bare), [ContractEvent.Tick()]);
+        await shared.Store.AppendAsync(StreamId.Parse(prefixed), [ContractEvent.Tick()]);
 
-        Assert.Equal("default", await TenantOfAsync(opened.SchemaName, bare));
-        Assert.Equal("acme", await TenantOfAsync(opened.SchemaName, prefixed));
-        Assert.Equal("default", await TenantOfAsync(opened.SchemaName, emptyPrefix));
+        Assert.Equal("default", await TenantOfAsync(single.SchemaName, bare));
+        Assert.Equal("acme", await TenantOfAsync(shared.SchemaName, prefixed));
+        Assert.False(StreamId.TryParse(emptyPrefix, out _));
 
-        var bareMeta = await opened.Store.GetStreamAsync(bare);
+        var bareMeta = await single.Store.GetStreamAsync(StreamId.Parse(bare));
         Assert.Null(bareMeta!.TenantId);
+    }
+
+    [Fact]
+    public async Task DcbReservedStreamId_StoresTenantInTenantColumn()
+    {
+        var shared = await OpenAsync(Tenancy.Shared);
+        var single = await OpenAsync(Tenancy.Single);
+        var withTenant = StreamId.Dcb("acme");
+        var withoutTenant = StreamId.Dcb();
+
+        await shared.Store.AppendAsync(withTenant, [ContractEvent.Tick()]);
+        await single.Store.AppendAsync(withoutTenant, [ContractEvent.Tick()]);
+
+        Assert.Equal("acme", await TenantOfAsync(shared.SchemaName, withTenant.ToString()));
+        Assert.Equal("default", await TenantOfAsync(single.SchemaName, withoutTenant.ToString()));
+
+        // The dynamic consistency boundary stream has no registry row.
+        Assert.Null(await shared.Store.GetStreamAsync(withTenant));
+        Assert.Null(await single.Store.GetStreamAsync(withoutTenant));
     }
 
     [Fact]
@@ -110,12 +152,7 @@ public sealed class PostgresPhase1Tests
         var opened = await OpenAsync();
         await using var connection = await ConnectAsync();
         var sql = $"""
-            INSERT INTO {Quote(opened.SchemaName)}.event_types (token) VALUES ('empty-tenant-probe') ON CONFLICT DO NOTHING;
-            INSERT INTO {Quote(opened.SchemaName)}.events (
-                tenant_id, stream_id, version, global_position, event_id, event_type_id,
-                schema_version, codec_id, data, partition_hash, recorded_at)
-            SELECT '', 'x', 1, 1, gen_random_uuid(), id, 1, 1, to_jsonb(1), 1, now()
-            FROM {Quote(opened.SchemaName)}.event_types WHERE token = 'empty-tenant-probe'
+            INSERT INTO {Quote(opened.SchemaName)}.tenants (tenant_id) VALUES ('');
             """;
         var ex = await Assert.ThrowsAsync<PostgresException>(async () =>
         {
@@ -126,9 +163,9 @@ public sealed class PostgresPhase1Tests
     }
 
     [Fact]
-    public async Task StreamRead_PlanTouchesOneHashBucket_AndGlobalReadIsOrdered()
+    public async Task StreamRead_UsesAnIndexInEveryRange_AndGlobalReadIsOrdered()
     {
-        var opened = await OpenAsync(requireTenantId: false);
+        var opened = await OpenAsync(Tenancy.Shared);
         var streams = new[]
         {
             "aa:Order:" + Guid.NewGuid().ToString("N"),
@@ -136,13 +173,17 @@ public sealed class PostgresPhase1Tests
             "cc:Order:" + Guid.NewGuid().ToString("N")
         };
         foreach (var stream in streams)
-            await opened.Store.AppendAsync(stream, [ContractEvent.Tick()]);
+            await opened.Store.AppendAsync(StreamId.Parse(stream), [ContractEvent.Tick()]);
 
         await using var connection = await ConnectAsync();
+        await using (var off = new NpgsqlCommand("SET enable_seqscan = off", connection))
+            await off.ExecuteNonQueryAsync();
         var explain = $"""
             EXPLAIN (FORMAT TEXT)
-            SELECT version FROM {Quote(opened.SchemaName)}.events
-            WHERE tenant_id = 'aa' AND stream_id = @stream AND version >= 0
+            SELECT e.version FROM {Quote(opened.SchemaName)}.events e
+            JOIN {Quote(opened.SchemaName)}.streams s ON s.stream_key = e.stream_key
+            WHERE s.tenant_key = (SELECT tenant_key FROM {Quote(opened.SchemaName)}.tenants WHERE tenant_id = 'aa')
+              AND s.stream_id = @stream AND e.version >= 0
             """;
         await using var command = new NpgsqlCommand(explain, connection);
         command.Parameters.AddWithValue("stream", streams[0]);
@@ -153,16 +194,10 @@ public sealed class PostgresPhase1Tests
                 plan.AppendLine(reader.GetString(0));
         }
 
-        var hits = 0;
-        for (var i = 0; i < 8; i++)
-        {
-            if (plan.ToString().Contains("events_shared_h" + i, StringComparison.Ordinal))
-                hits++;
-        }
+        Assert.DoesNotContain("Seq Scan", plan.ToString(), StringComparison.Ordinal);
+        Assert.Contains("Index", plan.ToString(), StringComparison.Ordinal);
 
-        Assert.Equal(1, hits);
-
-        var read = await opened.Log.ReadByQueryAsync(Query.All());
+        var read = await opened.Log.ReadByQueryAsync(Query.ForAllTenants());
         var positions = read.Events.Select(e => e.SequencePosition).ToList();
         Assert.Equal(positions.Order(), positions);
     }
@@ -170,26 +205,26 @@ public sealed class PostgresPhase1Tests
     [Fact]
     public async Task LosingAppend_DoesNotTakeASequenceNumber()
     {
-        var opened = await OpenAsync(requireTenantId: false);
+        var opened = await OpenAsync(Tenancy.Single);
         var stream = "Order:" + Guid.NewGuid().ToString("N");
-        await opened.Store.AppendAsync(stream, [ContractEvent.Tick()]);
+        await opened.Store.AppendAsync(StreamId.Parse(stream), [ContractEvent.Tick()]);
         var before = await SequenceValueAsync(opened.SchemaName);
         await Assert.ThrowsAsync<ConcurrencyException>(() =>
-            opened.Store.AppendAsync(stream, [ContractEvent.Tick()], expectedVersion: 0));
+            opened.Store.AppendAsync(StreamId.Parse(stream), [ContractEvent.Tick()], expectedVersion: 0));
         Assert.Equal(before, await SequenceValueAsync(opened.SchemaName));
     }
 
     [Fact]
     public async Task KilledWriter_ReleasesTheReadHorizon()
     {
-        var opened = await OpenAsync(requireTenantId: false);
-        await opened.Store.AppendAsync("s1", [ContractEvent.Tick()]);
+        var opened = await OpenAsync(Tenancy.Single);
+        await opened.Store.AppendAsync(StreamId.Parse("test:s1"), [ContractEvent.Tick()]);
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         opened.Hooks.PauseNextAppendBeforeCommit(entered, release);
-        var slow = opened.Store.AppendAsync("slow", [ContractEvent.Tick()]);
+        var slow = opened.Store.AppendAsync(StreamId.Parse("test:slow"), [ContractEvent.Tick()]);
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
-        var fast = await opened.Store.AppendAsync("fast", [ContractEvent.Tick()]);
+        var fast = await opened.Store.AppendAsync(StreamId.Parse("test:fast"), [ContractEvent.Tick()]);
         Assert.Equal(1, await opened.Store.GetCurrentSequenceAsync());
         await opened.Hooks.KillOpenConnectionAsync();
         release.TrySetResult();
@@ -201,9 +236,9 @@ public sealed class PostgresPhase1Tests
     [Fact]
     public async Task SequenceJump_IsPassedWhenNoWriterIsOpen()
     {
-        var opened = await OpenAsync(requireTenantId: false);
+        var opened = await OpenAsync(Tenancy.Single);
         var stream = "Order:" + Guid.NewGuid().ToString("N");
-        await opened.Store.AppendAsync(stream, [ContractEvent.Tick()]);
+        await opened.Store.AppendAsync(StreamId.Parse(stream), [ContractEvent.Tick()]);
         await using var connection = await ConnectAsync();
         await using (var setval = new NpgsqlCommand(
             "SELECT setval(format('%I.event_position', @schema), 50)",
@@ -213,7 +248,7 @@ public sealed class PostgresPhase1Tests
             await setval.ExecuteScalarAsync();
         }
 
-        var second = await opened.Store.AppendAsync(stream, [ContractEvent.Tick()]);
+        var second = await opened.Store.AppendAsync(StreamId.Parse(stream), [ContractEvent.Tick()]);
         Assert.Equal(51, second.SequencePositions[0]);
         var head = await WaitForHeadAsync(opened.Store, 51, TimeSpan.FromSeconds(5));
         Assert.Equal(51, head);
@@ -224,13 +259,13 @@ public sealed class PostgresPhase1Tests
     [Fact]
     public async Task UnrelatedOpenWrite_HoldsTheHorizonUntilGrace_ThenALateRowIsLogged()
     {
-        var opened = await OpenAsync(requireTenantId: false, grace: TimeSpan.FromMilliseconds(300));
+        var opened = await OpenAsync(Tenancy.Single, grace: TimeSpan.FromMilliseconds(300));
         await using var holder = await ConnectAsync();
         await using var hold = await holder.BeginTransactionAsync();
         await using (var xid = new NpgsqlCommand("SELECT pg_current_xact_id()", holder, hold))
             await xid.ExecuteScalarAsync();
 
-        await opened.Store.AppendAsync("first", [ContractEvent.Tick()]);
+        await opened.Store.AppendAsync(StreamId.Parse("test:first"), [ContractEvent.Tick()]);
         await using (var connection = await ConnectAsync())
         await using (var setval = new NpgsqlCommand(
             "SELECT setval(format('%I.event_position', @schema), 20)",
@@ -240,7 +275,7 @@ public sealed class PostgresPhase1Tests
             await setval.ExecuteScalarAsync();
         }
 
-        var later = await opened.Store.AppendAsync("later", [ContractEvent.Tick()]);
+        var later = await opened.Store.AppendAsync(StreamId.Parse("test:later"), [ContractEvent.Tick()]);
         var head = await WaitForHeadAsync(opened.Store, later.SequencePositions[0], TimeSpan.FromSeconds(5));
         Assert.Equal(later.SequencePositions[0], head);
         Assert.Contains(opened.ReadLogEntries(), e => e.Level == LogLevel.Warning && e.Message.Contains("Read horizon advanced", StringComparison.Ordinal));
@@ -248,16 +283,22 @@ public sealed class PostgresPhase1Tests
         await using var connection2 = await ConnectAsync();
         await using (var insert = new NpgsqlCommand(
             $"""
+            INSERT INTO {Quote(opened.SchemaName)}.streams (
+                tenant_key, stream_id, aggregate_type, current_version, last_global_position,
+                created_at, last_event_at, event_count, status)
+            VALUES (0, 'late', 'test', 1, 10, now(), now(), 1, 'Active');
             INSERT INTO {Quote(opened.SchemaName)}.events (
-                tenant_id, stream_id, version, global_position, event_id, event_type_id,
-                schema_version, codec_id, bdata, partition_hash, recorded_at)
-            SELECT 'default', 'late', 1, 10, gen_random_uuid(), id, 1, 2, E'\\x01'::bytea, 1, now()
-            FROM {Quote(opened.SchemaName)}.event_types
+                stream_key, version, global_position, event_id, event_type_id,
+                schema_version, codec_id, bdata, partition_hash, recorded_at, tenant_key)
+            SELECT s.stream_key, 1, 10, gen_random_uuid(), typ.id, 1, 2, E'\\x01'::bytea, 1, now(), 0
+            FROM {Quote(opened.SchemaName)}.streams s
+            CROSS JOIN {Quote(opened.SchemaName)}.event_types typ
+            WHERE s.stream_id = 'late'
             LIMIT 1
             """,
             connection2))
         {
-            Assert.Equal(1, await insert.ExecuteNonQueryAsync());
+            Assert.True(await insert.ExecuteNonQueryAsync() >= 1);
         }
 
         await opened.Store.GetCurrentSequenceAsync();
@@ -270,12 +311,12 @@ public sealed class PostgresPhase1Tests
     [Fact]
     public async Task DcbCheck_SeesTheAppendThatHeldTheTagLock()
     {
-        var opened = await OpenAsync(requireTenantId: false);
-        var tag = "tag-" + Guid.NewGuid().ToString("N");
+        var opened = await OpenAsync(Tenancy.Single);
+        var tag = LawnDart.EventStore.Tag.Parse("tag:" + Guid.NewGuid().ToString("N"));
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         opened.Hooks.PauseNextAppendBeforeCommit(entered, release);
-        var normal = opened.Store.AppendAsync("held", [new TaggedEvent(ContractEvent.Tick(), [tag])]);
+        var normal = opened.Store.AppendAsync(StreamId.Parse("test:held"), [new TaggedEvent(ContractEvent.Tick(), [tag])]);
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
         var dcb = opened.Store.AppendAsync(
             [new TaggedEvent(ContractEvent.Tick(), [tag])],
@@ -290,8 +331,8 @@ public sealed class PostgresPhase1Tests
     [Fact]
     public async Task TypesOnlyCondition_BlocksOtherAppends()
     {
-        var opened = await OpenAsync(requireTenantId: false);
-        await opened.Store.AppendAsync("seed", [new ContractAnotherEvent(Guid.NewGuid(), DateTime.UtcNow)]);
+        var opened = await OpenAsync(Tenancy.Single);
+        await opened.Store.AppendAsync(StreamId.Parse("test:seed"), [new ContractAnotherEvent(Guid.NewGuid(), DateTime.UtcNow)]);
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         opened.Hooks.PauseNextAppendBeforeCommit(entered, release);
@@ -299,7 +340,7 @@ public sealed class PostgresPhase1Tests
             [ContractEvent.Tick()],
             AppendCondition.FailIfMatches(Query.FromItems(QueryItem.ByType("no.such.type.for.lock"))));
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
-        var blocked = opened.Store.AppendAsync("other", [ContractEvent.Tick()]);
+        var blocked = opened.Store.AppendAsync(StreamId.Parse("test:other"), [ContractEvent.Tick()]);
         await Task.Delay(250);
         Assert.False(blocked.IsCompleted);
         release.TrySetResult();
@@ -310,15 +351,15 @@ public sealed class PostgresPhase1Tests
     [Fact]
     public async Task Payloads_RoundTripBinaryJsonAndReorderedKeys()
     {
-        var opened = await OpenAsync(requireTenantId: false);
+        var opened = await OpenAsync(Tenancy.Single);
         var nul = Encoding.UTF8.GetBytes("{\"note\":\"a\\u0000b\"}");
         var binary = new byte[] { 1, 2, 0, 3 };
         var stream = "Order:" + Guid.NewGuid().ToString("N");
-        await opened.Log.AppendAsync(stream, [
+        await opened.Log.AppendAsync(StreamId.Parse(stream), [
             new AppendEvent("payload.nul", nul),
             new AppendEvent("payload.bin", binary, codecId: EventCodec.MemoryPack)
         ]);
-        var rows = await opened.Log.ReadStreamAsync(stream);
+        var rows = await opened.Log.ReadStreamAsync(StreamId.Parse(stream));
         Assert.Equal(nul, rows[0].Payload.ToArray());
         Assert.Equal(EventCodec.Json, rows[0].CodecId);
         Assert.Equal(binary, rows[1].Payload.ToArray());
@@ -326,8 +367,8 @@ public sealed class PostgresPhase1Tests
 
         var typed = "Order:" + Guid.NewGuid().ToString("N");
         var tick = new ContractEventWithProperties(Guid.NewGuid(), DateTime.UtcNow, "sku", 4);
-        await opened.Store.AppendAsync(typed, [tick]);
-        var read = Assert.IsType<ContractEventWithProperties>(Assert.Single(await opened.Store.ReadStreamAsync(typed)).Event);
+        await opened.Store.AppendAsync(StreamId.Parse(typed), [tick]);
+        var read = Assert.IsType<ContractEventWithProperties>(Assert.Single(await opened.Store.ReadStreamAsync(StreamId.Parse(typed))).Event);
         Assert.Equal("sku", read.ProductId);
         Assert.Equal(4, read.Quantity);
     }
@@ -354,18 +395,18 @@ public sealed class PostgresPhase1Tests
     [Fact]
     public async Task CaseSensitiveStreamIds_StaySeparate()
     {
-        var opened = await OpenAsync(requireTenantId: false);
+        var opened = await OpenAsync(Tenancy.Shared);
         var id = Guid.NewGuid().ToString("N");
-        await opened.Store.AppendAsync($"acme:Order:{id}", [ContractEvent.Tick()]);
-        await opened.Store.AppendAsync($"acme:order:{id}", [ContractEvent.Tick()]);
-        Assert.Single(await opened.Store.ReadStreamAsync($"acme:Order:{id}"));
-        Assert.Single(await opened.Store.ReadStreamAsync($"acme:order:{id}"));
+        await opened.Store.AppendAsync(StreamId.Parse($"acme:Order:{id}"), [ContractEvent.Tick()]);
+        await opened.Store.AppendAsync(StreamId.Parse($"acme:order:{id}"), [ContractEvent.Tick()]);
+        Assert.Single(await opened.Store.ReadStreamAsync(StreamId.Parse($"acme:Order:{id}")));
+        Assert.Single(await opened.Store.ReadStreamAsync(StreamId.Parse($"acme:order:{id}")));
     }
 
     [Fact]
     public async Task Stress_CommittedEventsAreSeenOnceInOrder()
     {
-        var opened = await OpenAsync(requireTenantId: false);
+        var opened = await OpenAsync(Tenancy.Shared);
         var duration = string.Equals(Environment.GetEnvironmentVariable("LAWNDART_PG_STRESS"), "long", StringComparison.OrdinalIgnoreCase)
             ? TimeSpan.FromSeconds(15)
             : TimeSpan.FromSeconds(2);
@@ -375,7 +416,7 @@ public sealed class PostgresPhase1Tests
         {
             while (!stop.IsCancellationRequested)
             {
-                var stream = "w" + worker + ":" + Guid.NewGuid().ToString("N");
+                var stream = "test:w" + worker + ":" + Guid.NewGuid().ToString("N");
                 if (Random.Shared.Next(5) == 0)
                 {
                     await ((PostgresEventStore)opened.Store).AppendAndRollbackAsync(
@@ -385,7 +426,7 @@ public sealed class PostgresPhase1Tests
                 }
                 else
                 {
-                    var result = await opened.Store.AppendAsync(stream, [ContractEvent.Tick()], cancellationToken: CancellationToken.None);
+                    var result = await opened.Store.AppendAsync(StreamId.Parse(stream), [ContractEvent.Tick()], cancellationToken: CancellationToken.None);
                     committed.TryAdd(result.SequencePositions[0], 0);
                 }
                 await Task.Delay(Random.Shared.Next(0, 5));
@@ -408,7 +449,7 @@ public sealed class PostgresPhase1Tests
     [Fact]
     public async Task LostReply_AfterTheStatementIsSent_ReturnsTheLandedAppend()
     {
-        var opened = await OpenAsync(requireTenantId: false);
+        var opened = await OpenAsync(Tenancy.Single);
         var store = (PostgresEventStore)opened.Store;
         var attempts = 0;
         store.AfterAppendStatement = _ =>
@@ -418,33 +459,33 @@ public sealed class PostgresPhase1Tests
         };
 
         var stream = "Order:" + Guid.NewGuid().ToString("N");
-        var result = await store.AppendAsync(stream, [ContractEvent.Tick()]);
+        var result = await store.AppendAsync(StreamId.Parse(stream), [ContractEvent.Tick()]);
         Assert.Equal(1, attempts);
-        Assert.Single(await store.ReadStreamAsync(stream));
-        Assert.Equal(result.SequencePositions[0], (await store.ReadStreamAsync(stream))[0].SequencePosition);
+        Assert.Single(await store.ReadStreamAsync(StreamId.Parse(stream)));
+        Assert.Equal(result.SequencePositions[0], (await store.ReadStreamAsync(StreamId.Parse(stream)))[0].SequencePosition);
     }
 
     [Fact]
     public async Task DcbAppends_CrossMatchingTags_OneWins()
     {
-        var opened = await OpenAsync(requireTenantId: false);
+        var opened = await OpenAsync(Tenancy.Single);
         await HoldCrossTagsAsync(
             opened,
-            writeTag: "left-" + Guid.NewGuid().ToString("N"),
-            checkTag: "right-" + Guid.NewGuid().ToString("N"));
+            writeTag: "left:" + Guid.NewGuid().ToString("N"),
+            checkTag: "right:" + Guid.NewGuid().ToString("N"));
         await HoldCrossTagsAsync(
             opened,
-            writeTag: "right-" + Guid.NewGuid().ToString("N"),
-            checkTag: "left-" + Guid.NewGuid().ToString("N"));
+            writeTag: "right:" + Guid.NewGuid().ToString("N"),
+            checkTag: "left:" + Guid.NewGuid().ToString("N"));
     }
 
     [Fact]
     public async Task TagConditionDcb_AndTypesOnlyDcb_OneWins()
     {
-        var opened = await OpenAsync(requireTenantId: false);
+        var opened = await OpenAsync(Tenancy.Single);
         var typeName = "backend-contract.test-event";
-        var writtenByTypesOnly = "types-" + Guid.NewGuid().ToString("N");
-        var checkedByTagCondition = "tag-" + Guid.NewGuid().ToString("N");
+        var writtenByTypesOnly = LawnDart.EventStore.Tag.Parse("types:" + Guid.NewGuid().ToString("N"));
+        var checkedByTagCondition = "tag:" + Guid.NewGuid().ToString("N");
 
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -467,7 +508,7 @@ public sealed class PostgresPhase1Tests
         opened.Hooks.PauseNextAppendBeforeCommit(entered, release);
         tagged = opened.Store.AppendAsync(
             [ContractEvent.Tick()],
-            AppendCondition.FailIfMatches(Query.FromItems(QueryItem.ByTags(checkedByTagCondition))));
+            AppendCondition.FailIfMatches(Query.FromItems(QueryItem.ByTags(Tag.Parse(checkedByTagCondition)))));
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
         typesOnly = opened.Store.AppendAsync(
             [ContractEvent.Tick()],
@@ -482,12 +523,12 @@ public sealed class PostgresPhase1Tests
     [Fact]
     public async Task MixedCondition_TypeItemPlusTag_WaitsForAnOpenAppend()
     {
-        var opened = await OpenAsync(requireTenantId: false);
-        var tag = "mix-" + Guid.NewGuid().ToString("N");
+        var opened = await OpenAsync(Tenancy.Single);
+        var tag = LawnDart.EventStore.Tag.Parse("mix:" + Guid.NewGuid().ToString("N"));
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         opened.Hooks.PauseNextAppendBeforeCommit(entered, release);
-        var normal = opened.Store.AppendAsync("held", [ContractEvent.Tick()]);
+        var normal = opened.Store.AppendAsync(StreamId.Parse("test:held"), [ContractEvent.Tick()]);
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
         var dcb = opened.Store.AppendAsync(
             [new TaggedEvent(ContractEvent.Tick(), [tag])],
@@ -504,25 +545,25 @@ public sealed class PostgresPhase1Tests
     [Fact]
     public async Task LostReply_WhenCancelledAfterSend_DoesNotSurfaceCancellation()
     {
-        var opened = await OpenAsync(requireTenantId: false);
+        var opened = await OpenAsync(Tenancy.Single);
         var store = (PostgresEventStore)opened.Store;
         store.AfterAppendStatement = _ =>
             throw new OperationCanceledException("cancelled after the statement was sent");
 
         var stream = "Order:" + Guid.NewGuid().ToString("N");
-        var result = await store.AppendAsync(stream, [ContractEvent.Tick()]);
-        Assert.Equal(result.SequencePositions[0], (await store.ReadStreamAsync(stream))[0].SequencePosition);
+        var result = await store.AppendAsync(StreamId.Parse(stream), [ContractEvent.Tick()]);
+        Assert.Equal(result.SequencePositions[0], (await store.ReadStreamAsync(StreamId.Parse(stream)))[0].SequencePosition);
 
         store.FailAppendReadBack = true;
         var ex = await Assert.ThrowsAsync<AppendOutcomeUnknownException>(() =>
-            store.AppendAsync("Order:" + Guid.NewGuid().ToString("N"), [ContractEvent.Tick()]));
-        Assert.Contains("could not tell whether it was saved", ex.Message, StringComparison.Ordinal);
+            store.AppendAsync(StreamId.Parse("Order:" + Guid.NewGuid().ToString("N")), [ContractEvent.Tick()]));
+        Assert.Contains("run the append condition's query, before sending it again", ex.Message, StringComparison.Ordinal);
     }
 
     [Fact]
     public async Task LostReply_WhenReadBackFails_ThrowsUnknown_AndDoesNotRetry()
     {
-        var opened = await OpenAsync(requireTenantId: false);
+        var opened = await OpenAsync(Tenancy.Single);
         var store = (PostgresEventStore)opened.Store;
         var attempts = 0;
         store.FailAppendReadBack = true;
@@ -533,9 +574,9 @@ public sealed class PostgresPhase1Tests
         };
 
         var ex = await Assert.ThrowsAsync<AppendOutcomeUnknownException>(() =>
-            store.AppendAsync("Order:" + Guid.NewGuid().ToString("N"), [ContractEvent.Tick()]));
+            store.AppendAsync(StreamId.Parse("Order:" + Guid.NewGuid().ToString("N")), [ContractEvent.Tick()]));
         Assert.Equal(1, attempts);
-        Assert.Contains("could not tell whether it was saved", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("run the append condition's query, before sending it again", ex.Message, StringComparison.Ordinal);
 
         var calls = 0;
         store.AfterAppendStatement = null;
@@ -545,15 +586,15 @@ public sealed class PostgresPhase1Tests
             throw new NpgsqlException("commit connection reset");
         };
         var ex2 = await Assert.ThrowsAsync<AppendOutcomeUnknownException>(() =>
-            store.AppendAsync("Order:" + Guid.NewGuid().ToString("N"), [ContractEvent.Tick()]));
+            store.AppendAsync(StreamId.Parse("Order:" + Guid.NewGuid().ToString("N")), [ContractEvent.Tick()]));
         Assert.Equal(1, calls);
-        Assert.Contains("could not tell whether it was saved", ex2.Message, StringComparison.Ordinal);
+        Assert.Contains("run the append condition's query, before sending it again", ex2.Message, StringComparison.Ordinal);
     }
 
     [Fact]
     public async Task AppRole_CannotCreateTables_AndCanReadTheGapFunctions()
     {
-        var opened = await OpenAsync(requireTenantId: false);
+        var opened = await OpenAsync(Tenancy.Single);
         await using var app = await ConnectAsync();
         var ex = await Assert.ThrowsAsync<PostgresException>(async () =>
         {
@@ -580,12 +621,13 @@ public sealed class PostgresPhase1Tests
     [Fact]
     public async Task StreamId_LongerThan255_Throws()
     {
-        var opened = await OpenAsync(requireTenantId: false);
-        var ok = new string('a', 255);
+        var opened = await OpenAsync(Tenancy.Single);
+        var ok = StreamId.Parse("a:" + new string('a', 253));
+        Assert.Equal(255, ok.ToString().Length);
         await opened.Store.AppendAsync(ok, [ContractEvent.Tick()]);
         Assert.Single(await opened.Store.ReadStreamAsync(ok));
-        var tooLong = new string('b', 256);
-        var ex = await Assert.ThrowsAsync<ArgumentException>(() => opened.Store.AppendAsync(tooLong, [ContractEvent.Tick()]));
+        var tooLong = "b:" + new string('b', 254);
+        var ex = Assert.Throws<FormatException>(() => StreamId.Parse(tooLong));
         Assert.Contains("255", ex.Message, StringComparison.Ordinal);
     }
 
@@ -593,7 +635,7 @@ public sealed class PostgresPhase1Tests
     public async Task TwoContexts_GetSeparateSchemas()
     {
         var services = new ServiceCollection();
-        services.AddLawnDart(o => o.RequireTenantId = false);
+        services.AddLawnDart(o => o.Tenancy = Tenancy.Shared);
         services.AddBoundedContext("ordering")
             .UsePostgres(o => o.ConnectionString = _fixture.AdminConnectionString)
             .WithEventTypes<ContractTick>();
@@ -609,9 +651,9 @@ public sealed class PostgresPhase1Tests
         await ordering.InitializeSchemaAsync();
         await catalog.InitializeSchemaAsync();
         var stream = "ordering:Order:" + Guid.NewGuid().ToString("N");
-        await ordering.AppendAsync(stream, [ContractEvent.Tick()], metadata: new LawnDart.Metadata.EventMetadata { TenantId = "ordering" });
-        Assert.Single(await ordering.ReadStreamAsync(stream));
-        Assert.Empty(await catalog.ReadStreamAsync(stream));
+        await ordering.AppendAsync(StreamId.Parse(stream), [ContractEvent.Tick()], metadata: new LawnDart.Metadata.EventMetadata { TenantId = "ordering" });
+        Assert.Single(await ordering.ReadStreamAsync(StreamId.Parse(stream)));
+        Assert.Empty(await catalog.ReadStreamAsync(StreamId.Parse(stream)));
 
         await using var connection = new NpgsqlConnection(_fixture.AdminConnectionString);
         await connection.OpenAsync();
@@ -634,7 +676,7 @@ public sealed class PostgresPhase1Tests
     {
         var context = "p" + Guid.NewGuid().ToString("N");
         var services = new ServiceCollection();
-        services.AddLawnDart(o => o.RequireTenantId = false);
+        services.AddLawnDart(o => o.Tenancy = Tenancy.Shared);
         services.AddBoundedContext(context)
             .WithEventTypes(typeof(CounterCreated))
             .PublishEvents(events => events.Translate<CounterCreated, BrokenPostgresNotice>(_ =>
@@ -642,7 +684,7 @@ public sealed class PostgresPhase1Tests
             .UsePostgres(o =>
             {
                 o.ConnectionString = _fixture.AdminConnectionString;
-                o.RequireTenantId = false;
+                o.Tenancy = Tenancy.Shared;
             });
         await using var provider = services.BuildServiceProvider();
         var store = (PostgresEventStore)provider.GetRequiredKeyedService<IEventStore>(context);
@@ -661,7 +703,7 @@ public sealed class PostgresPhase1Tests
     [Fact]
     public async Task FirstRead_StartsFromCommittedHead_WithoutScanningFromZero()
     {
-        var opened = await OpenAsync(requireTenantId: false);
+        var opened = await OpenAsync(Tenancy.Shared);
         var stream = Stream("acme");
         var batch = Enumerable.Range(0, 200).Select(_ => ContractEvent.Tick()).ToArray();
         await opened.Store.AppendAsync(stream, batch);
@@ -691,7 +733,7 @@ public sealed class PostgresPhase1Tests
             {
                 ConnectionString = _fixture.ConnectionString,
                 SchemaName = opened.SchemaName,
-                RequireTenantId = false
+                Tenancy = Tenancy.Shared
             });
         var sampledMarks = new List<long>();
         fresh.Horizon.OnSampleRead = sampledMarks.Add;
@@ -701,7 +743,7 @@ public sealed class PostgresPhase1Tests
         Assert.Equal(expectedHead, fresh.Horizon.Mark);
         Assert.DoesNotContain(0L, sampledMarks);
 
-        var read = await ((IEventLog)fresh).ReadByQueryAsync(Query.All());
+        var read = await ((IEventLog)fresh).ReadByQueryAsync(Query.ForAllTenants());
         Assert.Equal(220, read.Events.Count);
         Assert.Equal(expectedHead, read.Events[^1].SequencePosition);
     }
@@ -709,8 +751,8 @@ public sealed class PostgresPhase1Tests
     [Fact]
     public async Task FirstRead_DoesNotSkipPausedConcurrentAppend_AndResumesInOrder()
     {
-        var opened = await OpenAsync(requireTenantId: false, grace: TimeSpan.FromSeconds(10));
-        await opened.Store.AppendAsync("seed", [ContractEvent.Tick(), ContractEvent.Tick(), ContractEvent.Tick()]);
+        var opened = await OpenAsync(Tenancy.Single, grace: TimeSpan.FromSeconds(10));
+        await opened.Store.AppendAsync(StreamId.Parse("test:seed"), [ContractEvent.Tick(), ContractEvent.Tick(), ContractEvent.Tick()]);
         await using (var connection = await ConnectAsync())
         await using (var setval = new NpgsqlCommand(
             "SELECT setval(format('%I.event_position', @schema), 1050)",
@@ -720,14 +762,14 @@ public sealed class PostgresPhase1Tests
             await setval.ExecuteScalarAsync();
         }
 
-        var tailSeed = await opened.Store.AppendAsync("seed-tail", [ContractEvent.Tick()]);
+        var tailSeed = await opened.Store.AppendAsync(StreamId.Parse("test:seed-tail"), [ContractEvent.Tick()]);
 
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         opened.Hooks.PauseNextAppendBeforeCommit(entered, release);
-        var slow = opened.Store.AppendAsync("slow", [ContractEvent.Tick()]);
+        var slow = opened.Store.AppendAsync(StreamId.Parse("test:slow"), [ContractEvent.Tick()]);
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
-        var fast = await opened.Store.AppendAsync("fast", [ContractEvent.Tick()]);
+        var fast = await opened.Store.AppendAsync(StreamId.Parse("test:fast"), [ContractEvent.Tick()]);
 
         var fresh = new PostgresEventStore(
             _fixture.ConnectionString,
@@ -735,7 +777,7 @@ public sealed class PostgresPhase1Tests
             {
                 ConnectionString = _fixture.ConnectionString,
                 SchemaName = opened.SchemaName,
-                RequireTenantId = false,
+                Tenancy = Tenancy.Single,
                 ReadHorizonGracePeriod = TimeSpan.FromSeconds(10)
             });
         var sampledMarks = new List<long>();
@@ -762,9 +804,9 @@ public sealed class PostgresPhase1Tests
     [Fact]
     public async Task FirstRead_WithActiveConcurrentWriters_NeverSkipsCommittedEvents()
     {
-        var opened = await OpenAsync(requireTenantId: false, grace: TimeSpan.FromSeconds(10));
+        var opened = await OpenAsync(Tenancy.Single, grace: TimeSpan.FromSeconds(10));
         for (var i = 0; i < 50; i++)
-            await opened.Store.AppendAsync("seed-" + i, [ContractEvent.Tick()]);
+            await opened.Store.AppendAsync(StreamId.Parse("seed:" + i), [ContractEvent.Tick()]);
 
         var committed = new System.Collections.Concurrent.ConcurrentDictionary<long, byte>();
         for (long pos = 1; pos <= 50; pos++)
@@ -773,10 +815,10 @@ public sealed class PostgresPhase1Tests
         using var stop = new CancellationTokenSource();
         var writerTasks = Enumerable.Range(0, 8).Select(worker => Task.Run(async () =>
         {
-            var stream = $"w-{worker}-{Guid.NewGuid():N}";
+            var stream = $"w:{worker}-{Guid.NewGuid():N}";
             while (!stop.IsCancellationRequested)
             {
-                var result = await opened.Store.AppendAsync(stream, [ContractEvent.Tick()], cancellationToken: CancellationToken.None);
+                var result = await opened.Store.AppendAsync(StreamId.Parse(stream), [ContractEvent.Tick()], cancellationToken: CancellationToken.None);
                 committed[result.SequencePositions[0]] = 0;
             }
         })).ToArray();
@@ -790,7 +832,7 @@ public sealed class PostgresPhase1Tests
                 {
                     ConnectionString = _fixture.ConnectionString,
                     SchemaName = opened.SchemaName,
-                    RequireTenantId = false,
+                    Tenancy = Tenancy.Single,
                     ReadHorizonGracePeriod = TimeSpan.FromSeconds(10)
                 });
             var head = await fresh.GetCurrentSequenceAsync();
@@ -812,7 +854,7 @@ public sealed class PostgresPhase1Tests
             {
                 ConnectionString = _fixture.ConnectionString,
                 SchemaName = opened.SchemaName,
-                RequireTenantId = false
+                Tenancy = Tenancy.Single
             });
         var finalHead = await finalReader.GetCurrentSequenceAsync();
         var maxCommitted = committed.Keys.Max();
@@ -824,15 +866,15 @@ public sealed class PostgresPhase1Tests
     [Fact]
     public async Task FirstRead_HeldPastGrace_AdvancesWithWarning_AndLogsLateRow()
     {
-        var opened = await OpenAsync(requireTenantId: false, grace: TimeSpan.FromMilliseconds(250));
-        await opened.Store.AppendAsync("seed", [ContractEvent.Tick(), ContractEvent.Tick()]);
+        var opened = await OpenAsync(Tenancy.Single, grace: TimeSpan.FromMilliseconds(250));
+        await opened.Store.AppendAsync(StreamId.Parse("test:seed"), [ContractEvent.Tick(), ContractEvent.Tick()]);
 
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         opened.Hooks.PauseNextAppendBeforeCommit(entered, release);
-        var slow = opened.Store.AppendAsync("slow", [ContractEvent.Tick()]);
+        var slow = opened.Store.AppendAsync(StreamId.Parse("test:slow"), [ContractEvent.Tick()]);
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
-        var fast = await opened.Store.AppendAsync("fast", [ContractEvent.Tick()]);
+        var fast = await opened.Store.AppendAsync(StreamId.Parse("test:fast"), [ContractEvent.Tick()]);
 
         var logger = new ListLogger<PostgresEventStore>();
         var fresh = new PostgresEventStore(
@@ -841,7 +883,7 @@ public sealed class PostgresPhase1Tests
             {
                 ConnectionString = _fixture.ConnectionString,
                 SchemaName = opened.SchemaName,
-                RequireTenantId = false,
+                Tenancy = Tenancy.Single,
                 ReadHorizonGracePeriod = TimeSpan.FromMilliseconds(250)
             },
             logger: logger);
@@ -861,8 +903,8 @@ public sealed class PostgresPhase1Tests
     [Fact]
     public async Task FirstRead_Subscription_DeliversHiddenCommitWithoutBackupPoll()
     {
-        var opened = await OpenAsync(requireTenantId: false);
-        await opened.Store.AppendAsync("seed", [ContractEvent.Tick()]);
+        var opened = await OpenAsync(Tenancy.Single);
+        await opened.Store.AppendAsync(StreamId.Parse("test:seed"), [ContractEvent.Tick()]);
         await using (var connection = await ConnectAsync())
         await using (var setval = new NpgsqlCommand(
             "SELECT setval(format('%I.event_position', @schema), 1050)",
@@ -872,7 +914,7 @@ public sealed class PostgresPhase1Tests
             await setval.ExecuteScalarAsync();
         }
 
-        var tailSeed = await opened.Store.AppendAsync("seed-tail", [ContractEvent.Tick()]);
+        var tailSeed = await opened.Store.AppendAsync(StreamId.Parse("test:seed-tail"), [ContractEvent.Tick()]);
 
         await using var holder = await ConnectAsync();
         await using var transaction = await holder.BeginTransactionAsync();
@@ -882,14 +924,14 @@ public sealed class PostgresPhase1Tests
             $"SELECT nextval('{Quote(opened.SchemaName)}.event_position')", holder, transaction))
             await next.ExecuteScalarAsync();
 
-        var appended = await opened.Store.AppendAsync("fast", [ContractEvent.Tick()]);
+        var appended = await opened.Store.AppendAsync(StreamId.Parse("test:fast"), [ContractEvent.Tick()]);
         var fresh = new PostgresEventStore(
             _fixture.ConnectionString,
             options: new PostgresEventStoreOptions
             {
                 ConnectionString = _fixture.ConnectionString,
                 SchemaName = opened.SchemaName,
-                RequireTenantId = false,
+                Tenancy = Tenancy.Single,
                 BackupPollInterval = TimeSpan.FromSeconds(30),
                 PollOnlyInterval = TimeSpan.FromSeconds(30),
                 ReadHorizonGracePeriod = TimeSpan.FromMinutes(5)
@@ -964,7 +1006,7 @@ public sealed class PostgresPhase1Tests
     {
         var head = await opened.Store.GetCurrentSequenceAsync();
         var expected = committed.Keys.Where(position => position <= head).Order().ToArray();
-        var read = await opened.Log.ReadByQueryAsync(Query.All(), toSequencePosition: head);
+        var read = await opened.Log.ReadByQueryAsync(Query.ForAllTenants(), toSequencePosition: head);
         var positions = read.Events.Select(e => e.SequencePosition).ToArray();
         Assert.Equal(positions.Order(), positions);
         Assert.Equal(positions.Length, positions.Distinct().Count());
@@ -978,12 +1020,12 @@ public sealed class PostgresPhase1Tests
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         opened.Hooks.PauseNextAppendBeforeCommit(entered, release);
         var held = opened.Store.AppendAsync(
-            [new TaggedEvent(ContractEvent.Tick(), [writeTag])],
-            AppendCondition.FailIfMatches(Query.FromItems(QueryItem.ByTags(checkTag))));
+            [new TaggedEvent(ContractEvent.Tick(), [Tag.Parse(writeTag)])],
+            AppendCondition.FailIfMatches(Query.FromItems(QueryItem.ByTags(Tag.Parse(checkTag)))));
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
         var waiter = opened.Store.AppendAsync(
-            [new TaggedEvent(ContractEvent.Tick(), [checkTag])],
-            AppendCondition.FailIfMatches(Query.FromItems(QueryItem.ByTags(writeTag))));
+            [new TaggedEvent(ContractEvent.Tick(), [Tag.Parse(checkTag)])],
+            AppendCondition.FailIfMatches(Query.FromItems(QueryItem.ByTags(Tag.Parse(writeTag)))));
         await Task.Delay(200);
         Assert.False(waiter.IsCompleted);
         release.TrySetResult();
@@ -991,9 +1033,9 @@ public sealed class PostgresPhase1Tests
         await Assert.ThrowsAsync<ConcurrencyException>(() => waiter.WaitAsync(TimeSpan.FromSeconds(15)));
     }
 
-    private async Task<ContractEventStore> OpenAsync(bool requireTenantId = false, TimeSpan? grace = null)
+    private async Task<ContractEventStore> OpenAsync(Tenancy tenancy = Tenancy.Shared, TimeSpan? grace = null)
         => await _fixture.Backend.OpenEventStoreAsync(ContractStores.Isolated(
-            requireTenantId: requireTenantId,
+            tenancy: tenancy,
             readHorizonGracePeriod: grace));
 
     private async Task<NpgsqlConnection> ConnectAsync()
@@ -1007,9 +1049,19 @@ public sealed class PostgresPhase1Tests
     {
         await using var connection = await ConnectAsync();
         await using var command = new NpgsqlCommand(
-            $"SELECT tenant_id FROM {Quote(schema)}.events WHERE stream_id = @id",
+            $"""
+            SELECT t.tenant_id
+            FROM {Quote(schema)}.events e
+            JOIN {Quote(schema)}.tenants t ON t.tenant_key = e.tenant_key
+            LEFT JOIN {Quote(schema)}.streams s ON s.stream_key = e.stream_key
+            WHERE s.stream_id = @id
+               OR (e.stream_key = {PostgresSchema.DcbStreamKey} AND (
+                    @id = 'dcb' OR t.tenant_id || ':dcb' = @id))
+            ORDER BY e.global_position
+            LIMIT 1
+            """,
             connection);
-        command.Parameters.AddWithValue("id", streamId);
+        command.Parameters.AddWithValue("id", streamId.ToString());
         return (string)(await command.ExecuteScalarAsync())!;
     }
 
@@ -1051,7 +1103,7 @@ public sealed class PostgresPhase1Tests
         return head;
     }
 
-    private static string Stream(string tenant) => tenant + ":Order:" + Guid.NewGuid().ToString("N");
+    private static StreamId Stream(string tenant) => StreamId.For(tenant, "Order", Guid.NewGuid().ToString("N"));
 
     private static string Quote(string name) => "\"" + name.Replace("\"", "\"\"", StringComparison.Ordinal) + "\"";
 }
@@ -1079,7 +1131,7 @@ public sealed class PostgresRegistrationTests
     public void UsePostgres_NamedContext_UsesThatNameAsTheSchema()
     {
         var services = new ServiceCollection();
-        services.AddLawnDart(o => o.RequireTenantId = false);
+        services.AddLawnDart(o => o.Tenancy = Tenancy.Shared);
         services.AddBoundedContext("ordering").UsePostgres(o =>
             o.ConnectionString = "Host=localhost;Username=u;Password=p;Database=lawndart");
         services.AddBoundedContext("default").UsePostgres(o =>

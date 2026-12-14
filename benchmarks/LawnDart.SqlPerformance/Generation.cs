@@ -13,6 +13,16 @@ internal sealed class DatasetPlan
     public const long TenMillion = 10_000_000;
     public const long OneHundredMillion = 100_000_000;
     public const long OneBillion = 1_000_000_000;
+    /// <summary>
+    /// Smallest event count that can hold streams of 5, 102, and 200 events
+    /// (the usual entity-read cases), given that one in five events is a
+    /// dynamic consistency boundary row rather than an aggregate event.
+    /// </summary>
+    public const long MinimumEntityReadSize = 384;
+    public const int EntityReadShort = 5;
+    public const int EntityReadMedian = 102;
+    public const int EntityReadLong = 200;
+    public const int EntityReadSampleLimit = 10;
     public const int SnapshotEvery = 50;
     public const int DefaultSeed = 1;
     public const int DefaultTenants = 8;
@@ -76,7 +86,16 @@ internal static class SplitMix
 internal static class TagPicker
 {
     public const int Vocabulary = 2000;
+    public const int ManyTagCount = 16;
     private static readonly double[] Cumulative = Build();
+
+    public static string[] ManyTags()
+    {
+        var tags = new string[ManyTagCount];
+        for (var i = 0; i < ManyTagCount; i++)
+            tags[i] = Rank(i);
+        return tags;
+    }
 
     public static string Pick(ulong seed, long ordinal, ulong salt)
     {
@@ -102,7 +121,7 @@ internal static class TagPicker
     {
         var count = 1 + (int)(SplitMix.Mix(seed, 11, unchecked((ulong)ordinal)) % 3UL);
         var tags = new List<string>(count);
-        if (eventType is "note-added" or "price-changed")
+        if (eventType is "note-added" or "price-changed" or EventGenerator.RareType)
             tags.Add(Rank(0));
         if (eventType == "price-changed" && count >= 2)
             tags.Add(Rank(1));
@@ -218,6 +237,18 @@ internal sealed class StreamSample
     public string[] Tags { get; set; } = [];
 }
 
+/// <summary>
+/// One aggregate used by the usual entity-read cases: a single tag in one
+/// tenant, every matching event, no limit.
+/// </summary>
+internal sealed class EntityReadSample
+{
+    public string StreamId { get; set; } = "";
+    public string Tenant { get; set; } = "";
+    public string Tag { get; set; } = "";
+    public int EventCount { get; set; }
+}
+
 internal sealed class DatasetCatalog
 {
     public long Size { get; set; }
@@ -229,9 +260,17 @@ internal sealed class DatasetCatalog
     public string[] HotTags { get; set; } = [];
     public string QueryTag { get; set; } = "sku:0";
     public string QueryType { get; set; } = "note-added";
+    public string RareType { get; set; } = EventGenerator.RareType;
     public string MultiTagA { get; set; } = "sku:0";
     public string MultiTagB { get; set; } = "sku:1";
+    public string[] ManyTags { get; set; } = TagPicker.ManyTags();
     public List<StreamSample> Streams { get; set; } = [];
+    /// <summary>Up to ten aggregates of length 5, ordered by stream id.</summary>
+    public List<EntityReadSample> EntityReads5 { get; set; } = [];
+    /// <summary>Up to ten aggregates of length 102, ordered by stream id.</summary>
+    public List<EntityReadSample> EntityReads102 { get; set; } = [];
+    /// <summary>Up to ten aggregates of length 200, ordered by stream id.</summary>
+    public List<EntityReadSample> EntityReads200 { get; set; } = [];
 
     public void Save(string path)
     {
@@ -282,6 +321,7 @@ internal sealed class EventGenerator
 {
     public const string QueryTag = "sku:0";
     public const string QueryType = "note-added";
+    public const string RareType = "rare-audit";
     public const string MultiTagA = "sku:0";
     public const string MultiTagB = "sku:1";
 
@@ -307,7 +347,7 @@ internal sealed class EventGenerator
     {
         _plan = plan;
         _lengths = BuildLengths(plan, out _ends);
-        var names = EventsByType.Values.SelectMany(x => x).Concat(DcbEventTypes).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+        var names = EventsByType.Values.SelectMany(x => x).Concat(DcbEventTypes).Append(RareType).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
         _payloads = PayloadFactory.Build(names);
         _metadata = new string[plan.Tenants];
         for (var i = 0; i < plan.Tenants; i++)
@@ -322,10 +362,14 @@ internal sealed class EventGenerator
         "payment-refunded",
         "payment-taken",
         "price-changed",
+        "rare-audit",
         "shipment-packed",
         "shipment-sent",
         "stock-moved"
     ];
+
+    /// <summary>Stream lengths in generator order, including the entity-read streams.</summary>
+    internal IReadOnlyList<int> StreamLengths => _lengths;
 
     public DatasetCatalog Catalog(int sampleLimit = 4096)
     {
@@ -337,8 +381,10 @@ internal sealed class EventGenerator
             MaxPosition = _plan.Size,
             QueryTag = QueryTag,
             QueryType = QueryType,
+            RareType = RareType,
             MultiTagA = MultiTagA,
-            MultiTagB = MultiTagB
+            MultiTagB = MultiTagB,
+            ManyTags = TagPicker.ManyTags()
         };
 
         var hot = 0;
@@ -383,6 +429,7 @@ internal sealed class EventGenerator
             }
         }
 
+        CollectEntityReads(catalog);
         return catalog;
     }
 
@@ -462,15 +509,31 @@ internal sealed class EventGenerator
     {
         var tenantIndex = (int)(ordinal % _plan.Tenants);
         var tenant = Tenant(tenantIndex);
-        var aggregateId = GuidFor(2, unchecked((ulong)ordinal));
-        var streamId = tenant + ":dcb:" + aggregateId.ToString("D");
-        var eventType = DcbEventTypes[(int)(ordinal % DcbEventTypes.Length)];
-        var tags = TagPicker.DcbTags(_plan.MixSeed, ordinal, eventType);
+        // Every dynamic consistency boundary event is in its tenant's fixed stream,
+        // and its version is its global position.
+        var streamId = LawnDart.EventStore.StreamId.Dcb(tenant).ToString();
+        string eventType;
+        string[] tags;
+        if (ordinal % 500 == 250)
+        {
+            eventType = RareType;
+            tags = TagPicker.DcbTags(_plan.MixSeed, ordinal, eventType);
+        }
+        else if (ordinal % 500 == 125)
+        {
+            eventType = "price-changed";
+            tags = TagPicker.ManyTags();
+        }
+        else
+        {
+            eventType = DcbEventTypes[(int)(ordinal % DcbEventTypes.Length)];
+            tags = TagPicker.DcbTags(_plan.MixSeed, ordinal, eventType);
+        }
         return new EventRow
         {
             Tenant = tenant,
             StreamId = streamId,
-            Version = 0,
+            Version = position,
             Position = position,
             EventId = eventId,
             EventType = eventType,
@@ -482,13 +545,13 @@ internal sealed class EventGenerator
             Timestamp = stamp,
             IsDcb = true,
             AggregateType = "dcb",
-            AggregateId = aggregateId,
-            ClosesStream = true,
-            StreamEventCount = 1,
-            StreamVersion = 0,
+            AggregateId = Guid.Empty,
+            ClosesStream = false,
+            StreamEventCount = 0,
+            StreamVersion = -1,
             StreamOpenedAt = stamp,
-            StreamTagsJson = TagsJson(tags),
-            StreamTags = tags,
+            StreamTagsJson = "[]",
+            StreamTags = [],
             WritesSnapshot = false,
             SnapshotVersion = 0
         };
@@ -559,6 +622,8 @@ internal sealed class EventGenerator
         if (lengths.Count == 0)
             lengths.Add(0);
 
+        EnsureEntityReadLengths(lengths, aggregate);
+
         ends = new long[lengths.Count];
         long cursor = 0;
         for (var i = 0; i < lengths.Count; i++)
@@ -568,6 +633,78 @@ internal sealed class EventGenerator
         }
 
         return lengths.ToArray();
+    }
+
+    /// <summary>
+    /// When the plan has enough aggregate events, make sure streams of length
+    /// 5, 102, and 200 exist. If they already exist, the lengths are left
+    /// alone, so a one million event load with the default seed stays the same.
+    /// Otherwise the last streams are rewritten to those lengths and any
+    /// leftover events form one more stream.
+    /// </summary>
+    private static void EnsureEntityReadLengths(List<int> lengths, long aggregate)
+    {
+        var needed = DatasetPlan.EntityReadShort + DatasetPlan.EntityReadMedian + DatasetPlan.EntityReadLong;
+        if (aggregate < needed)
+            return;
+        if (lengths.Contains(DatasetPlan.EntityReadShort)
+            && lengths.Contains(DatasetPlan.EntityReadMedian)
+            && lengths.Contains(DatasetPlan.EntityReadLong))
+            return;
+
+        var leftover = 0;
+        while (lengths.Count > 0 && leftover < needed)
+        {
+            leftover += lengths[^1];
+            lengths.RemoveAt(lengths.Count - 1);
+        }
+
+        if (leftover < needed)
+        {
+            throw new InvalidOperationException(
+                "This size is too small for the entity-read cases. It needs enough events for streams of 5, 102, and 200 events.");
+        }
+
+        lengths.Add(DatasetPlan.EntityReadShort);
+        lengths.Add(DatasetPlan.EntityReadMedian);
+        lengths.Add(DatasetPlan.EntityReadLong);
+        var rest = leftover - needed;
+        if (rest > 0)
+            lengths.Add(rest);
+    }
+
+    private void CollectEntityReads(DatasetCatalog catalog)
+    {
+        var written = WriteSelection.StreamIds(catalog);
+        catalog.EntityReads5 = CollectEntityReads(DatasetPlan.EntityReadShort, written);
+        catalog.EntityReads102 = CollectEntityReads(DatasetPlan.EntityReadMedian, written);
+        catalog.EntityReads200 = CollectEntityReads(DatasetPlan.EntityReadLong, written);
+    }
+
+    private List<EntityReadSample> CollectEntityReads(int eventCount, HashSet<string> written)
+    {
+        var matches = new List<EntityReadSample>();
+        for (var i = 0; i < _lengths.Length; i++)
+        {
+            if (_lengths[i] != eventCount)
+                continue;
+            var streamId = StreamId(i);
+            if (written.Contains(streamId))
+                continue;
+            var tags = StreamTags(i);
+            matches.Add(new EntityReadSample
+            {
+                StreamId = streamId,
+                Tenant = Tenant((int)(i % _plan.Tenants)),
+                Tag = tags.Length > 1 ? tags[1] : tags[0],
+                EventCount = eventCount
+            });
+        }
+
+        matches.Sort((left, right) => string.Compare(left.StreamId, right.StreamId, StringComparison.Ordinal));
+        if (matches.Count > DatasetPlan.EntityReadSampleLimit)
+            matches.RemoveRange(DatasetPlan.EntityReadSampleLimit, matches.Count - DatasetPlan.EntityReadSampleLimit);
+        return matches;
     }
 
     private static int SnapshotVersion(int length)
@@ -604,6 +741,36 @@ internal static class GeneratorChecks
             throw new InvalidOperationException("The catalog has no hot stream.");
         if (catalog.MaxPosition != plan.Size)
             throw new InvalidOperationException("The catalog max position does not match the size.");
+        if (plan.Size >= DatasetPlan.MinimumEntityReadSize)
+        {
+            AssertEntityReadList(catalog.EntityReads5, DatasetPlan.EntityReadShort, "5");
+            AssertEntityReadList(catalog.EntityReads102, DatasetPlan.EntityReadMedian, "102");
+            AssertEntityReadList(catalog.EntityReads200, DatasetPlan.EntityReadLong, "200");
+            AssertEntityReadsAvoidWrites(catalog);
+        }
+    }
+
+    public static void AssertEntityReadList(IReadOnlyList<EntityReadSample> samples, int eventCount, string name)
+    {
+        if (samples.Any(sample => sample.EventCount != eventCount))
+        {
+            throw new InvalidOperationException(
+                "An entity-read stream listed as length " + name + " has a different event count.");
+        }
+    }
+
+    public static void AssertEntityReadsAvoidWrites(DatasetCatalog catalog)
+    {
+        var written = WriteSelection.StreamIds(catalog);
+        foreach (var sample in catalog.EntityReads5.Concat(catalog.EntityReads102).Concat(catalog.EntityReads200))
+        {
+            if (written.Contains(sample.StreamId))
+            {
+                throw new InvalidOperationException(
+                    "Entity-read sample " + sample.StreamId
+                    + " is also used by an append or hot-stream case.");
+            }
+        }
     }
 
     public static void AssertShape(DatasetPlan plan)
@@ -611,6 +778,9 @@ internal static class GeneratorChecks
         var generator = new EventGenerator(plan);
         long count = 0;
         long dcb = 0;
+        long rare = 0;
+        long manyTag = 0;
+        var expectedManyTags = TagPicker.ManyTags();
         var versions = new Dictionary<string, long>(StringComparer.Ordinal);
         var closed = new Dictionary<string, long>(StringComparer.Ordinal);
         foreach (var batch in generator.Batches(1024))
@@ -630,17 +800,29 @@ internal static class GeneratorChecks
                 if (row.IsDcb)
                 {
                     dcb++;
-                    if (row.Version != 0)
-                        throw new InvalidOperationException("A dynamic consistency boundary event has a non zero version.");
-                    if (row.Tags.Length < 1 || row.Tags.Length > 3)
+                    if (row.Version != row.Position)
+                        throw new InvalidOperationException("A dynamic consistency boundary event version is not its position.");
+                    if (row.Tags.Length < 1 || (row.Tags.Length > 3 && row.Tags.Length != TagPicker.ManyTagCount))
                         throw new InvalidOperationException("A dynamic consistency boundary event has the wrong number of tags.");
-                    if (!row.StreamId.Contains(":dcb:", StringComparison.Ordinal))
+                    if (!LawnDart.EventStore.StreamId.Parse(row.StreamId).IsDcb)
                         throw new InvalidOperationException("A dynamic consistency boundary stream id has the wrong shape.");
                     if (row.EventType == "note-added" && row.Tags[0] != "sku:0")
                         throw new InvalidOperationException("A note event is missing its tag.");
+                    if (row.EventType == EventGenerator.RareType)
+                    {
+                        rare++;
+                        if (row.Tags[0] != "sku:0")
+                            throw new InvalidOperationException("A rare event is missing its tag.");
+                    }
                     if (row.EventType == "price-changed" && row.Tags.Length >= 2
                         && (row.Tags[0] != "sku:0" || row.Tags[1] != "sku:1"))
                         throw new InvalidOperationException("A price event is missing its tag pair.");
+                    if (row.Tags.Length == TagPicker.ManyTagCount)
+                    {
+                        manyTag++;
+                        if (!row.Tags.SequenceEqual(expectedManyTags, StringComparer.Ordinal))
+                            throw new InvalidOperationException("A many-tag event does not carry the expected tag sequence.");
+                    }
                 }
                 else
                 {
@@ -670,6 +852,10 @@ internal static class GeneratorChecks
             throw new InvalidOperationException("The generator did not produce the requested number of events.");
         if (dcb != plan.Size / 5)
             throw new InvalidOperationException("The dynamic consistency boundary share is wrong.");
+        if (plan.Size >= 2_500 && rare < 1)
+            throw new InvalidOperationException("The generator did not produce any rare events.");
+        if (plan.Size >= 2_500 && manyTag < 1)
+            throw new InvalidOperationException("The generator did not produce any many-tag events.");
         foreach (var pair in versions)
         {
             if (!closed.TryGetValue(pair.Key, out var end) || end != pair.Value)

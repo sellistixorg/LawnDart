@@ -68,14 +68,14 @@ public sealed class ProjectionAdminTests
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(90));
 
         var reg        = CounterReg();
-        var eventStore = new InMemoryEventStore(options: new InMemoryEventStoreOptions { RequireTenantId = false });
+        var eventStore = new InMemoryEventStore(options: new InMemoryEventStoreOptions { Tenancy = Tenancy.Single });
         var views      = new InMemoryViewStore();
         var checkpoints = new InMemoryCheckpointStore(views);
         var streamId   = $"Counter:{Guid.NewGuid()}";
 
         // Seed 5 events before the first run
         for (var i = 1; i <= 5; i++)
-            await eventStore.AppendAsync(streamId,
+            await eventStore.AppendAsync(StreamId.Parse(streamId),
                 [new CounterIncremented(Guid.NewGuid(), DateTime.UtcNow, 1)],
                 metadata: Meta(), cancellationToken: cts.Token);
 
@@ -91,7 +91,7 @@ public sealed class ProjectionAdminTests
         {
             for (var i = 0; i < 10; i++)
             {
-                await eventStore.AppendAsync(streamId,
+                await eventStore.AppendAsync(StreamId.Parse(streamId),
                     [new CounterIncremented(Guid.NewGuid(), DateTime.UtcNow, 1)],
                     metadata: Meta(), cancellationToken: cts.Token);
                 await Task.Delay(5, cts.Token);
@@ -129,7 +129,7 @@ public sealed class ProjectionAdminTests
         var globalReg  = GlobalTagReg();
         var regs       = new[] { counterReg, globalReg };
 
-        var eventStore  = new InMemoryEventStore(options: new InMemoryEventStoreOptions { RequireTenantId = false });
+        var eventStore  = new InMemoryEventStore(options: new InMemoryEventStoreOptions { Tenancy = Tenancy.Single });
         var views       = new InMemoryViewStore();
         var checkpoints = new InMemoryCheckpointStore(views);
 
@@ -138,7 +138,7 @@ public sealed class ProjectionAdminTests
 
         // Append one Counter event (processed by CounterSummary)
         var streamId = $"Counter:{Guid.NewGuid()}";
-        await eventStore.AppendAsync(streamId,
+        await eventStore.AppendAsync(StreamId.Parse(streamId),
             [new CounterIncremented(Guid.NewGuid(), DateTime.UtcNow, 7)],
             metadata: Meta(), cancellationToken: cts.Token);
 
@@ -152,12 +152,12 @@ public sealed class ProjectionAdminTests
 
         // Append more counter events (CounterSummary is stopped, GlobalTagIndex still running)
         for (var i = 0; i < 3; i++)
-            await eventStore.AppendAsync(streamId,
+            await eventStore.AppendAsync(StreamId.Parse(streamId),
                 [new CounterIncremented(Guid.NewGuid(), DateTime.UtcNow, 1)],
                 metadata: Meta(), cancellationToken: cts.Token);
 
         // Append a global event (GlobalTagIndex should consume it while CounterSummary is down)
-        await eventStore.AppendAsync("Global:tag",
+        await eventStore.AppendAsync(StreamId.Parse("Global:tag"),
             [new GlobalTagged(Guid.NewGuid(), DateTime.UtcNow, "test-tag")],
             metadata: Meta(), cancellationToken: cts.Token);
 
@@ -200,21 +200,21 @@ public sealed class ProjectionAdminTests
         var streamId    = $"Counter:{Guid.NewGuid()}";
 
         // Context A and context B each have independent stores
-        var esA         = new InMemoryEventStore(options: new InMemoryEventStoreOptions { RequireTenantId = false });
+        var esA         = new InMemoryEventStore(options: new InMemoryEventStoreOptions { Tenancy = Tenancy.Single });
         var viewsA      = new InMemoryViewStore();
         var checkpointsA = new InMemoryCheckpointStore(viewsA);
 
-        var esB         = new InMemoryEventStore(options: new InMemoryEventStoreOptions { RequireTenantId = false });
+        var esB         = new InMemoryEventStore(options: new InMemoryEventStoreOptions { Tenancy = Tenancy.Single });
         var viewsB      = new InMemoryViewStore();
         var checkpointsB = new InMemoryCheckpointStore(viewsB);
 
         // Seed the same events in both stores
         for (var i = 0; i < 3; i++)
         {
-            await esA.AppendAsync(streamId,
+            await esA.AppendAsync(StreamId.Parse(streamId),
                 [new CounterIncremented(Guid.NewGuid(), DateTime.UtcNow, 1)],
                 metadata: Meta(), cancellationToken: cts.Token);
-            await esB.AppendAsync(streamId,
+            await esB.AppendAsync(StreamId.Parse(streamId),
                 [new CounterIncremented(Guid.NewGuid(), DateTime.UtcNow, 1)],
                 metadata: Meta(), cancellationToken: cts.Token);
         }
@@ -269,13 +269,13 @@ public sealed class ProjectionAdminTests
 
         var reg        = CounterReg();
         var streamId   = $"Counter:{Guid.NewGuid()}";
-        var eventStore = new InMemoryEventStore(options: new InMemoryEventStoreOptions { RequireTenantId = false });
+        var eventStore = new InMemoryEventStore(options: new InMemoryEventStoreOptions { Tenancy = Tenancy.Single });
         var views      = new InMemoryViewStore();
         var checkpoints = new InMemoryCheckpointStore(views);
 
         // Seed and run to steady state
         for (var i = 0; i < 3; i++)
-            await eventStore.AppendAsync(streamId,
+            await eventStore.AppendAsync(StreamId.Parse(streamId),
                 [new CounterIncremented(Guid.NewGuid(), DateTime.UtcNow, 1)],
                 metadata: Meta(), cancellationToken: cts.Token);
 
@@ -324,12 +324,12 @@ public sealed class ProjectionAdminTests
 
         var reg        = CounterReg();
         var streamId   = $"Counter:{Guid.NewGuid()}";
-        var eventStore = new InMemoryEventStore(options: new InMemoryEventStoreOptions { RequireTenantId = false });
+        var eventStore = new InMemoryEventStore(options: new InMemoryEventStoreOptions { Tenancy = Tenancy.Single });
         var views      = new InMemoryViewStore();
         var checkpoints = new InMemoryCheckpointStore(views);
 
         for (var i = 0; i < 2; i++)
-            await eventStore.AppendAsync(streamId,
+            await eventStore.AppendAsync(StreamId.Parse(streamId),
                 [new CounterIncremented(Guid.NewGuid(), DateTime.UtcNow, 1)],
                 metadata: Meta(), cancellationToken: cts.Token);
 

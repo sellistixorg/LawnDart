@@ -9,7 +9,7 @@ public class StreamMetadata
     /// Unique stream identifier (e.g., "tenant-123:Order:order-456" or "tenant-123:Customer:customer-789").
     /// Format: {tenantId}:{aggregateType}:{aggregateId}
     /// </summary>
-    public string StreamId { get; set; } = string.Empty;
+    public StreamId StreamId { get; set; }
 
     /// <summary>
     /// Tenant ID extracted from stream ID.
@@ -38,12 +38,18 @@ public class StreamMetadata
     public long LastSequencePosition { get; set; }
 
     /// <summary>
-    /// Timestamp when the stream was created (first event).
+    /// Time the store wrote when it created the stream row.
+    /// On the first append that is the commit time. A snapshot that creates
+    /// the row first uses the time of that write.
     /// </summary>
     public DateTime CreatedAt { get; set; }
 
     /// <summary>
-    /// Timestamp of the most recent event in the stream.
+    /// Time the store wrote for this stream's latest append.
+    /// SQL Server and Postgres copy that append's <c>recorded_at</c>.
+    /// The in-memory store uses <see cref="DateTime.UtcNow"/>.
+    /// A snapshot that creates the row before any event sets this to the time
+    /// of that write. This is not <see cref="LawnDart.Metadata.EventMetadata.Timestamp"/>.
     /// </summary>
     public DateTime LastEventAt { get; set; }
 
@@ -56,7 +62,7 @@ public class StreamMetadata
     /// Common tags associated with this stream.
     /// Updated when new tags are added to events.
     /// </summary>
-    public IReadOnlyList<string> Tags { get; set; } = Array.Empty<string>();
+    public IReadOnlyList<Tag> Tags { get; set; } = Array.Empty<Tag>();
 
     /// <summary>
     /// Current status of the stream.

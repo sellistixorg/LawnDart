@@ -90,8 +90,9 @@ public class BoundedContextProjectionExtensionsTests
         var viewStore = sp.GetRequiredKeyedService<IViewStore>("ordering");
         var checkpointStore = sp.GetRequiredKeyedService<ICheckpointStore>("ordering");
 
-        Assert.IsType<SqlViewStore>(viewStore);
-        Assert.IsType<SqlCheckpointStore>(checkpointStore);
+        Assert.IsType<SqlProjectionStore>(viewStore);
+        Assert.Same(viewStore, checkpointStore);
+        Assert.Equal("ordering", sp.GetRequiredKeyedService<SqlProjectionStoreOptions>("ordering").SchemaName);
     }
 
     [Fact]
@@ -107,8 +108,10 @@ public class BoundedContextProjectionExtensionsTests
         var inboundView = sp.GetRequiredKeyedService<IViewStore>("inbound");
 
         Assert.NotSame(listingView, inboundView);
-        Assert.IsType<SqlViewStore>(listingView);
-        Assert.IsType<SqlViewStore>(inboundView);
+        Assert.IsType<SqlProjectionStore>(listingView);
+        Assert.IsType<SqlProjectionStore>(inboundView);
+        Assert.Equal("listing", sp.GetRequiredKeyedService<SqlProjectionStoreOptions>("listing").SchemaName);
+        Assert.Equal("inbound", sp.GetRequiredKeyedService<SqlProjectionStoreOptions>("inbound").SchemaName);
     }
 
     [Fact]

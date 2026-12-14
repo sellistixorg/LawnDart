@@ -18,24 +18,34 @@ namespace LawnDart.EventStore;
 /// through a typed adapter unchanged.
 /// </para>
 /// <para>
-/// Optional <c>toCommitTimestamp</c> filters <see cref="RecordedEvent.CommitTimestamp"/>.
-/// It is not business time and must not parse metadata JSON. Session time-travel
-/// (<c>EventMetadata.Timestamp</c>) stays on <see cref="IEventStore"/>.
+/// Optional <c>toCommitTimestamp</c> filters <see cref="RecordedEvent.CommitTimestamp"/>,
+/// the time the store assigned when the event was committed. SQL Server and
+/// Postgres apply that filter to <c>recorded_at</c>. The in-memory store compares
+/// <see cref="RecordedEvent.CommitTimestamp"/>. Do not parse metadata JSON for it.
+/// Session time-travel (<c>EventMetadata.Timestamp</c>) stays on <see cref="IEventStore"/>.
 /// </para>
 /// </remarks>
 public interface IEventLog : IStreamRegistry
 {
     /// <summary>Reads stored records from a stream in version order.</summary>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="streamId"/> is the dynamic consistency boundary stream (<see cref="StreamId.IsDcb"/>).
+    /// Read those records with <see cref="ReadByQueryAsync"/>.
+    /// </exception>
     Task<IReadOnlyList<RecordedEvent>> ReadStreamAsync(
-        string streamId,
+        StreamId streamId,
         long fromVersion = 0,
         long? toVersion = null,
         DateTime? toCommitTimestamp = null,
         CancellationToken cancellationToken = default);
 
     /// <summary>Streams stored records from a stream in version order.</summary>
+    /// <exception cref="ArgumentException">
+    /// <paramref name="streamId"/> is the dynamic consistency boundary stream (<see cref="StreamId.IsDcb"/>).
+    /// Read those records with <see cref="ReadByQueryStreamAsync"/>.
+    /// </exception>
     IAsyncEnumerable<RecordedEvent> ReadStreamEnumerableAsync(
-        string streamId,
+        StreamId streamId,
         long fromVersion = 0,
         long? toVersion = null,
         DateTime? toCommitTimestamp = null,
@@ -62,13 +72,23 @@ public interface IEventLog : IStreamRegistry
         CancellationToken cancellationToken = default);
 
     /// <summary>Appends records to a stream. Store assigns sequence, version, and commit time.</summary>
+    /// <remarks>
+    /// Appending to the dynamic consistency boundary stream (<see cref="StreamId.Dcb(string?)"/>)
+    /// is a dynamic consistency boundary append with no condition. <paramref name="expectedVersion"/>
+    /// must then be <see langword="null"/>. Versions in that stream only increase.
+    /// </remarks>
+    /// <exception cref="ConcurrencyException">The expected version was not met.</exception>
+    /// <exception cref="AppendOutcomeUnknownException">The append was sent and the store could not tell whether it was saved. Read the stream, or run the append condition's query, before sending it again.</exception>
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("ApiDesign", "RS0026:Do not add multiple public overloads with optional parameters", Justification = "The two appends take different required parameters (a stream id or an append condition), so a call always picks one.")]
     Task<AppendResult> AppendAsync(
-        string streamId,
+        StreamId streamId,
         IEnumerable<AppendEvent> events,
         long? expectedVersion = null,
         CancellationToken cancellationToken = default);
 
     /// <summary>Appends records under a dynamic consistency boundary <see cref="AppendCondition"/>.</summary>
+    /// <exception cref="ConcurrencyException">The append condition failed.</exception>
+    /// <exception cref="AppendOutcomeUnknownException">The append was sent and the store could not tell whether it was saved. Read the stream, or run the append condition's query, before sending it again.</exception>
     Task<AppendResult> AppendAsync(
         IEnumerable<AppendEvent> events,
         AppendCondition condition,

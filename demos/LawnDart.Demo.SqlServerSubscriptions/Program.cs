@@ -47,15 +47,15 @@ internal static class Program
         builder.Logging.SetMinimumLevel(LogLevel.Warning);
         builder.Logging.AddSimpleConsole(c => c.TimestampFormat = "[HH:mm:ss] ");
 
-        builder.Services.AddLawnDart(o => o.RequireTenantId = false);
+        builder.Services.AddLawnDart(o => o.Tenancy = Tenancy.Single);
         builder.Services.AddBoundedContext("default")
             .UseSqlServer(o =>
             {
                 o.ConnectionString = connectionString;
-                o.RequireTenantId = false;
+                o.Tenancy = Tenancy.Single;
                 o.SchemaName = "subdemo";
-                o.SqlSubscriptionPollInterval = TimeSpan.FromMilliseconds(75);
-                o.SqlSubscriptionBatchSize = 100;
+                o.SubscriptionPollInterval = TimeSpan.FromMilliseconds(75);
+                o.SubscriptionBatchSize = 100;
             })
             .WithEventTypes<DemoEvent>();
 
@@ -73,7 +73,7 @@ internal static class Program
 internal sealed class DemoRunner : IHostedService
 {
     private const string SubscriberId = "sql-demo";
-    private const string StreamId = "demo-stream";
+    private const string StreamId = "demo:stream";
 
     private readonly IEventStore _store;
     private readonly IEventStoreSubscriptions _subscriptions;
@@ -133,7 +133,7 @@ internal sealed class DemoRunner : IHostedService
         for (var i = 0; i < 3; i++)
         {
             await _store.AppendAsync(
-                StreamId,
+                LawnDart.EventStore.StreamId.Parse(StreamId),
                 [new DemoEvent(Guid.NewGuid(), DateTime.UtcNow)],
                 cancellationToken: cancellationToken);
         }
@@ -196,7 +196,7 @@ internal sealed class DemoRunner : IHostedService
     {
         await Task.Delay(200, cancellationToken);
         await _store.AppendAsync(
-            StreamId,
+            LawnDart.EventStore.StreamId.Parse(StreamId),
             [new DemoEvent(Guid.NewGuid(), DateTime.UtcNow)],
             cancellationToken: cancellationToken);
     }

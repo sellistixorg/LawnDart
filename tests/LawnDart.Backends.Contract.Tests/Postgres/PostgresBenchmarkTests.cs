@@ -36,7 +36,7 @@ public sealed class PostgresBenchmarkTests
                 "-c", "synchronous_commit=on",
                 "-c", "full_page_writes=on")
             .Build();
-        var sql = new MsSqlBuilder(MsSqlTestImage.Server2025)
+        var sql = new MsSqlBuilder(MsSqlTestImage.Current)
             .WithPassword("Test123!")
             .Build();
         await Task.WhenAll(postgres.StartAsync(), sql.StartAsync());
@@ -46,7 +46,7 @@ public sealed class PostgresBenchmarkTests
             {
                 ConnectionString = postgres.GetConnectionString(),
                 SchemaName = "bench",
-                RequireTenantId = false
+                Tenancy = Tenancy.Shared
             });
             await pgStore.InitializeSchemaAsync();
             await AssertPostgresDurabilityOnAsync(postgres.GetConnectionString());
@@ -55,7 +55,7 @@ public sealed class PostgresBenchmarkTests
             {
                 ConnectionString = sql.GetConnectionString(),
                 SchemaName = "bench",
-                RequireTenantId = false,
+                Tenancy = Tenancy.Shared,
                 ContextName = "bench"
             };
             var sqlStore = new SqlServerEventStore(sql.GetConnectionString(), options: sqlOptions);
@@ -86,7 +86,7 @@ public sealed class PostgresBenchmarkTests
         var warmup = 0;
         while (warmupUntil.Elapsed < TimeSpan.FromSeconds(5))
         {
-            await store.AppendAsync(stream + "w" + warmup, Fresh(batch));
+            await store.AppendAsync(StreamId.Parse(stream + "w" + warmup), Fresh(batch));
             warmup++;
         }
 
@@ -94,7 +94,7 @@ public sealed class PostgresBenchmarkTests
         var appends = 0;
         while (started.Elapsed < window)
         {
-            await store.AppendAsync(stream + "m" + appends, Fresh(batch));
+            await store.AppendAsync(StreamId.Parse(stream + "m" + appends), Fresh(batch));
             appends++;
         }
 

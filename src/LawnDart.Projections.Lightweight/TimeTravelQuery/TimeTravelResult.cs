@@ -38,7 +38,10 @@ public sealed record TimeTravelResult
     /// <summary>The stream version of the last event applied, or <c>null</c> if no events were applied.</summary>
     public required long? FinalStreamVersion { get; init; }
 
-    /// <summary>The domain timestamp of the last event applied, or <c>null</c> if no events were applied.</summary>
+    /// <summary>
+    /// <c>EventMetadata.Timestamp</c> of the last event applied, or <c>null</c> if no events were applied.
+    /// The stores leave that value as written. It is not the commit time.
+    /// </summary>
     public required DateTime? FinalEventTimestamp { get; init; }
 
     /// <summary>Human-readable description of the cutoff that was requested.</summary>

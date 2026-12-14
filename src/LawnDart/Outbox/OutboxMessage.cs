@@ -9,8 +9,15 @@ namespace LawnDart.Outbox;
 public class OutboxMessage
 {
     /// <summary>
-    /// Unique identifier for this outbox message.
+    /// Event id copied from the stored event. This is the published message id.
+    /// It is not unique: two outbox rows can carry the same event id.
     /// </summary>
+    /// <remarks>
+    /// <see cref="SequencePosition"/> is the row identity. The outbox writer addresses
+    /// a row by that position. <c>MessageTransportOutboxPublisher</c> still sends
+    /// this id as the message id. A consumer inbox that already recorded the id
+    /// drops a later delivery of the same id.
+    /// </remarks>
     public required Guid Id { get; init; }
     
     /// <summary>
@@ -90,7 +97,9 @@ public class OutboxMessage
     public required string StreamId { get; init; }
     
     /// <summary>
-    /// Sequence position in the event store (for ordering).
+    /// Position of this row in the event store. This is the outbox row identity.
+    /// Claims and row updates address the row by this value, and a second row
+    /// with the same position is rejected.
     /// </summary>
     public required long SequencePosition { get; init; }
 }

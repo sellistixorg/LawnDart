@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using LawnDart.Dcb;
 using LawnDart.EventSourcing.EventStore;
+using LawnDart.EventSourcing.Postgres.EventStore;
 using LawnDart.EventSourcing.Postgres.Snapshots;
 using LawnDart.EventStore;
 using LawnDart.Metadata;
@@ -84,7 +85,7 @@ public sealed class PostgresProjectionPhase3Tests
         Assert.Equal("global:n0", ProjectionInstanceIds.ForUnpartitioned(0, 2));
         Assert.Equal("global:n1", ProjectionInstanceIds.ForUnpartitioned(1, 2));
 
-        var events = new InMemoryEventStore(options: new InMemoryEventStoreOptions { RequireTenantId = false });
+        var events = new InMemoryEventStore(options: new InMemoryEventStoreOptions { Tenancy = Tenancy.Shared });
         var reg = new ProjectionRegistration(
             typeof(ContractGlobalCounterProjection),
             typeof(ContractCounterView),
@@ -95,7 +96,7 @@ public sealed class PostgresProjectionPhase3Tests
         for (var i = 0; i < count; i++)
         {
             await events.AppendAsync(
-                "acct:Counter:" + i,
+                StreamId.Parse("acct:Counter:" + i),
                 [new ContractCounterIncremented(Guid.NewGuid(), DateTime.UtcNow, 1)],
                 metadata: Meta());
         }
@@ -143,11 +144,11 @@ public sealed class PostgresProjectionPhase3Tests
         Assert.True(owned1 > 0);
         Assert.Equal(streams.Length, owned0 + owned1);
 
-        var events = new InMemoryEventStore(options: new InMemoryEventStoreOptions { RequireTenantId = false });
+        var events = new InMemoryEventStore(options: new InMemoryEventStoreOptions { Tenancy = Tenancy.Shared });
         foreach (var streamId in streams)
         {
             await events.AppendAsync(
-                streamId,
+                StreamId.Parse(streamId),
                 [new ContractCounterIncremented(Guid.NewGuid(), DateTime.UtcNow, 1)],
                 metadata: Meta());
         }
@@ -231,6 +232,7 @@ public sealed class PostgresProjectionPhase3Tests
     {
         var opened = await _fixture.Backend.OpenSnapshotsAsync(ContractStores.Isolated());
         var snapshots = (PostgresSnapshotStore)opened.Snapshots;
+        var store = (PostgresEventStore)opened.Store;
         var streamId = "acct:Order:" + Guid.NewGuid().ToString("N");
         var state = new UnitsState { Units = 7 };
         await snapshots.SaveSnapshotAsync(streamId, 2, 2, state);
@@ -239,9 +241,14 @@ public sealed class PostgresProjectionPhase3Tests
         {
             await connection.OpenAsync();
             await using var read = new NpgsqlCommand(
-                $"SELECT state_data, btrim(checksum) FROM {snapshots.QualifiedEventTable} WHERE stream_id = @id",
+                $"""
+                SELECT e.state_data, btrim(e.checksum)
+                FROM {snapshots.QualifiedEventTable} e
+                JOIN {store.QualifiedStreamsTable} s ON s.stream_key = e.stream_key
+                WHERE s.stream_id = @id
+                """,
                 connection);
-            read.Parameters.AddWithValue("id", streamId);
+            read.Parameters.AddWithValue("id", streamId.ToString());
             await using var reader = await read.ExecuteReaderAsync();
             Assert.True(await reader.ReadAsync());
             var data = (byte[])reader.GetValue(0);
@@ -253,10 +260,15 @@ public sealed class PostgresProjectionPhase3Tests
         {
             await connection.OpenAsync();
             await using var spoil = new NpgsqlCommand(
-                $"UPDATE {snapshots.QualifiedEventTable} SET checksum = @checksum WHERE stream_id = @id",
+                $"""
+                UPDATE {snapshots.QualifiedEventTable} e
+                SET checksum = @checksum
+                FROM {store.QualifiedStreamsTable} s
+                WHERE e.stream_key = s.stream_key AND s.stream_id = @id
+                """,
                 connection);
             spoil.Parameters.AddWithValue("checksum", new string('a', 64));
-            spoil.Parameters.AddWithValue("id", streamId);
+            spoil.Parameters.AddWithValue("id", streamId.ToString());
             Assert.Equal(1, await spoil.ExecuteNonQueryAsync());
         }
 

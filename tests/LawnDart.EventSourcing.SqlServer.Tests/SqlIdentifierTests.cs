@@ -34,19 +34,19 @@ public class SqlIdentifierTests
         var options = new SqlServerEventStoreOptions { SchemaName = "odd]schema" };
         var store = new SqlServerEventStore("Server=localhost;Database=test;", options: options);
 
-        Assert.Equal("[odd]]schema].[Events]", store.QualifiedEventsTable);
-        Assert.Equal("[odd]]schema].[EventTags]", store.QualifiedTagsTable);
-        Assert.Equal("[odd]]schema].[TagRegistry]", store.QualifiedTagRegistryTable);
-        Assert.Equal("[odd]]schema].[EventTypes]", store.QualifiedTypesTable);
-        Assert.Equal("[odd]]schema].[Streams]", store.QualifiedRegistryTable);
-        Assert.Equal("[odd]]schema].[EventSequencePosition]", store.QualifiedSequence);
+        Assert.Equal("[odd]]schema].[events]", store.QualifiedEventsTable);
+        Assert.Equal("[odd]]schema].[event_tags]", store.QualifiedTagsTable);
+        Assert.Equal("[odd]]schema].[tags]", store.QualifiedTagRegistryTable);
+        Assert.Equal("[odd]]schema].[event_types]", store.QualifiedTypesTable);
+        Assert.Equal("[odd]]schema].[streams]", store.QualifiedRegistryTable);
+        Assert.Equal("[odd]]schema].[event_position]", store.QualifiedSequence);
     }
 
     [Fact]
     public void OutboxWriter_QualifiesConfiguredSchema()
     {
         var writer = new SqlServerOutboxWriter("Server=localhost;Database=test;", schemaName: "odd]schema");
-        Assert.Equal("[odd]]schema].[Outbox]", writer.QualifiedTableName);
+        Assert.Equal("[odd]]schema].[outbox]", writer.QualifiedTableName);
     }
 }
 
@@ -60,7 +60,7 @@ public class OddSchemaNameTests : IAsyncLifetime
     public async Task InitializeAsync()
     {
         _sqlContainer = await MsSqlContainerStartup.StartAsync(() =>
-            new MsSqlBuilder(MsSqlTestImage.Server2025)
+            new MsSqlBuilder(MsSqlTestImage.Current)
                 .WithPassword("Test123!")
                 .Build());
         _connectionString = _sqlContainer.GetConnectionString();
@@ -78,7 +78,7 @@ public class OddSchemaNameTests : IAsyncLifetime
         var options = new SqlServerEventStoreOptions
         {
             SchemaName = "odd]schema",
-            RequireTenantId = false
+            Tenancy = Tenancy.Single
         };
         var store = new SqlServerEventStore(_connectionString!, options: options);
         await store.InitializeSchemaAsync();

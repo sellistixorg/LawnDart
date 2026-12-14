@@ -1,0 +1,290 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sellistixorg/LawnDart/blob/main/build-kit/slice.schema.json",
+  "title": "LawnDart slice",
+  "description": "A modelling-tool-neutral vertical slice. Field reference: build-kit/SLICE_SPEC.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["specVersion", "slice", "context", "commands", "events", "entity", "gwt"],
+  "properties": {
+    "$schema": { "type": "string", "minLength": 1 },
+    "specVersion": { "const": "1" },
+    "slice": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+    },
+    "context": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z][a-z0-9-]*$"
+    },
+    "commands": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/command" }
+    },
+    "events": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/event" }
+    },
+    "entity": { "$ref": "#/$defs/entity" },
+    "views": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/view" }
+    },
+    "process": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/process" }
+    },
+    "gwt": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/gwt" }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "type": "object",
+        "required": ["entity"],
+        "properties": {
+          "entity": {
+            "type": "object",
+            "required": ["kind"],
+            "properties": { "kind": { "const": "dcb" } }
+          }
+        }
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "entity": {
+            "type": "object",
+            "required": ["queries"]
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "field": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "type"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[A-Z][A-Za-z0-9]*$"
+        },
+        "type": {
+          "enum": ["Guid", "string", "bool", "int", "long", "decimal", "DateTime"]
+        },
+        "required": { "type": "boolean" },
+        "description": { "type": "string" }
+      }
+    },
+    "command": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "fields"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[A-Z][A-Za-z0-9]*$"
+        },
+        "fields": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/field" }
+        },
+        "description": { "type": "string" }
+      }
+    },
+    "event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "token", "fields"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[A-Z][A-Za-z0-9]*$"
+        },
+        "token": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+        },
+        "fields": {
+          "type": "array",
+          "minItems": 2,
+          "prefixItems": [
+            {
+              "allOf": [
+                { "$ref": "#/$defs/field" },
+                {
+                  "properties": {
+                    "name": { "const": "Id" },
+                    "type": { "const": "Guid" }
+                  }
+                }
+              ]
+            },
+            {
+              "allOf": [
+                { "$ref": "#/$defs/field" },
+                {
+                  "properties": {
+                    "name": { "const": "Timestamp" },
+                    "type": { "const": "DateTime" }
+                  }
+                }
+              ]
+            }
+          ],
+          "items": { "$ref": "#/$defs/field" }
+        },
+        "description": { "type": "string" }
+      }
+    },
+    "entity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "kind", "state", "stateFields"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[A-Z][A-Za-z0-9]*$"
+        },
+        "kind": { "enum": ["aggregate", "dcb"] },
+        "state": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[A-Z][A-Za-z0-9]*$"
+        },
+        "stateFields": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/field" }
+        },
+        "queries": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/query" }
+        },
+        "rules": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "description": { "type": "string" }
+      }
+    },
+    "query": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "items"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[A-Z][A-Za-z0-9]*$"
+        },
+        "items": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/queryItem" }
+        }
+      }
+    },
+    "queryItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "tags": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "types": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+          }
+        }
+      }
+    },
+    "view": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "fields"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[A-Z][A-Za-z0-9]*$"
+        },
+        "fields": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/field" }
+        },
+        "removedOn": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[A-Z][A-Za-z0-9]*$"
+        },
+        "description": { "type": "string" }
+      }
+    },
+    "process": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "on", "command"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[A-Z][A-Za-z0-9]*$"
+        },
+        "on": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[A-Z][A-Za-z0-9]*$"
+        },
+        "command": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[A-Z][A-Za-z0-9]*$"
+        },
+        "description": { "type": "string" }
+      }
+    },
+    "gwt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "given", "when", "then"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[a-z0-9]+(_[a-z0-9]+)*$"
+        },
+        "given": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "when": { "type": "string", "minLength": 1 },
+        "then": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "description": { "type": "string" }
+      }
+    }
+  }
+}

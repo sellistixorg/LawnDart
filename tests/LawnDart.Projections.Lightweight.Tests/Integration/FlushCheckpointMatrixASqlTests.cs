@@ -73,7 +73,7 @@ public sealed class FlushCheckpointMatrixASqlTests
         for (var i = 0; i < count; i++)
         {
             await store.AppendAsync(
-                $"tenant1:Counter:{prefix}-{i}",
+                StreamId.Parse($"tenant1:Counter:{prefix}-{i}"),
                 [new CounterIncremented(Guid.NewGuid(), DateTime.UtcNow, i + 1)],
                 metadata: Meta(),
                 cancellationToken: ct);
@@ -330,7 +330,7 @@ public sealed class FlushCheckpointMatrixASqlTests
         await using var conn = new SqlConnection(_fx.ConnectionString);
         await conn.OpenAsync(cts.Token);
         await using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT COUNT(*) FROM [ctx_b].[ProjectionViews]";
+        cmd.CommandText = "SELECT COUNT(*) FROM [ctx_b].[projection_views]";
         var countB = (int)(await cmd.ExecuteScalarAsync(cts.Token))!;
         Assert.Equal(0, countB);
     }

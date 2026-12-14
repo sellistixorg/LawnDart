@@ -296,7 +296,7 @@ public abstract class DcbAppendRaceContractTests : ContractSuite
     [ContractFact(Timeout = 60_000)]
     public async Task PausedAppend_DoesNotHoldUpAppendOnOtherTags()
     {
-        SkipUnless(Cap.CanPauseBeforeCommit && Cap.AppendLocksPerTag, "Needs a pause before commit and per-tag append locks.");
+        SkipUnless(Cap.CanPauseBeforeCommit && Cap.AppendLocksPerTag, "This backend cannot pause before commit, or its appends do not lock one tag at a time.");
 
         // This checks the append locks only. On SQL Server two other waits are left out:
         // the stream registry's tag upkeep, and, with locking reads, the condition check
@@ -336,7 +336,7 @@ public abstract class DcbAppendRaceContractTests : ContractSuite
     [ContractFact(Timeout = 60_000)]
     public async Task PausedAppend_HoldsUpTypesOnlyChecker_ThenCheckerSeesIt()
     {
-        SkipUnless(Cap.CanPauseBeforeCommit && Cap.AppendLocksPerTag, "Needs a pause before commit and per-tag append locks.");
+        SkipUnless(Cap.CanPauseBeforeCommit && Cap.AppendLocksPerTag, "This backend cannot pause before commit, or its appends do not lock one tag at a time.");
         var opened = await Backend.OpenEventStoreAsync(ContractStores.Isolated());
         var log = opened.Log;
         var type = TypeName("typed");
@@ -361,7 +361,7 @@ public abstract class DcbAppendRaceContractTests : ContractSuite
     [ContractFact(Timeout = 60_000)]
     public async Task PausedAppend_AboveTagLockLimit_HoldsUpEveryAppend()
     {
-        SkipUnless(Cap.CanPauseBeforeCommit && Cap.AppendLocksPerTag, "Needs a pause before commit and per-tag append locks.");
+        SkipUnless(Cap.CanPauseBeforeCommit && Cap.AppendLocksPerTag, "This backend cannot pause before commit, or its appends do not lock one tag at a time.");
         var opened = await Backend.OpenEventStoreAsync(ContractStores.Isolated());
         var log = opened.Log;
         var many = Enumerable.Range(0, 70).Select(i => Tag("many" + i)).ToArray();
@@ -472,12 +472,12 @@ public abstract class DcbAppendRaceContractTests : ContractSuite
         return await Task.WhenAll(tasks).ConfigureAwait(false);
     }
 
-    private static AppendEvent Event(string type, params string[] tags)
+    private static AppendEvent Event(string type, params LawnDart.EventStore.Tag[] tags)
         => new(type, Encoding.UTF8.GetBytes("{}"), tags: tags);
 
     private static string TypeName(string kind) => "race." + kind + "." + Guid.NewGuid().ToString("N");
 
-    private static string Stream() => "race:" + Guid.NewGuid().ToString("N");
+    private static StreamId Stream() => StreamId.For("race", Guid.NewGuid().ToString("N"));
 
-    private static string Tag(string kind) => kind + ":" + Guid.NewGuid().ToString("N");
+    private static LawnDart.EventStore.Tag Tag(string kind) => LawnDart.EventStore.Tag.Create(kind, Guid.NewGuid().ToString("N"));
 }

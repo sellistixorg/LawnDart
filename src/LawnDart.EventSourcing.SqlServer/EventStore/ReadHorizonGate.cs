@@ -108,8 +108,8 @@ internal sealed class ReadHorizonGate
     {
         var sql = $"""
             SELECT
-                ISNULL((SELECT MAX(SequencePosition) FROM {_qTable} WITH (READPAST) WHERE [RowVersion] < MIN_ACTIVE_ROWVERSION()), 0),
-                ISNULL((SELECT MAX(SequencePosition) FROM {_qTable} WITH (READPAST)), 0)
+                ISNULL((SELECT MAX(global_position) FROM {_qTable} WITH (READPAST) WHERE row_version < MIN_ACTIVE_ROWVERSION()), 0),
+                ISNULL((SELECT MAX(global_position) FROM {_qTable} WITH (READPAST)), 0)
             """;
         var command = new SqlCommand(sql, connection);
         await using var commandDisposal = command.ConfigureAwait(false);
@@ -199,9 +199,9 @@ internal sealed class ReadHorizonGate
             WITH seqs AS (
                 SELECT CAST(@Stable AS bigint) AS pos
                 UNION ALL
-                SELECT SequencePosition
+                SELECT global_position
                 FROM {_qTable} WITH (READPAST)
-                WHERE SequencePosition > @Stable AND SequencePosition <= @Committed
+                WHERE global_position > @Stable AND global_position <= @Committed
             )
             SELECT pos, nxt
             FROM (
@@ -243,11 +243,11 @@ internal sealed class ReadHorizonGate
         foreach (var gap in gaps)
         {
             var sql = $"""
-                SELECT e.SequencePosition, s.StreamId
+                SELECT e.global_position, ISNULL(s.stream_id, N'')
                 FROM {_qTable} e WITH (READPAST)
-                INNER JOIN {_qRegistry} s ON s.StreamKey = e.StreamKey
-                WHERE e.SequencePosition > @After AND e.SequencePosition < @Before
-                ORDER BY e.SequencePosition
+                LEFT JOIN {_qRegistry} s ON s.stream_key = e.stream_key
+                WHERE e.global_position > @After AND e.global_position < @Before
+                ORDER BY e.global_position
                 """;
             var command = new SqlCommand(sql, connection);
             await using var commandDisposal = command.ConfigureAwait(false);

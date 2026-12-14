@@ -3,10 +3,12 @@
 SQL Server persistence provider for `LawnDart.EventSourcing`. InMemory remains
 the zero-infra default.
 
+SQL Server 2019 or later. CI runs the SQL Server tests on SQL Server 2019 (the oldest supported release) and on the current release. Set `LAWNDART_MSSQL_IMAGE` to point the tests at another image.
+
 ## What's included
 
 - **`SqlServerEventStore`**: `IEventStore` + portable subscriptions
-- **`SqlServerOutboxWriter`**: transactional outbox with event appends
+- **`SqlServerOutboxWriter`**: transactional outbox. The row identity is the position. Format 7 is stamped in `schema_info`. An older outbox table must be recreated.
 - **`UseSqlServer(...)`** on `BoundedContextBuilder`
 - **`SqlServerSnapshotStore`**: opt-in via `.WithSnapshots()`
 

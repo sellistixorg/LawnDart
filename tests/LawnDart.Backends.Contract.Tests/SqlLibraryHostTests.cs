@@ -42,7 +42,7 @@ public sealed class SqlLibraryHostTests(SqlServerContractFixture sql)
             await borrow.HandleAsync(new BorrowBookCommand(Guid.NewGuid(), bookId, "Jeremy"));
 
             var views = provider.GetRequiredKeyedService<IViewStore>("default");
-            Assert.IsType<SqlViewStore>(views);
+            Assert.IsType<SqlProjectionStore>(views);
 
             var streamId = $"Book:{bookId}";
             string? viewJson = null;

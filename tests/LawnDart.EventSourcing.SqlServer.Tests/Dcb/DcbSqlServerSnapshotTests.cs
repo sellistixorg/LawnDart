@@ -32,7 +32,7 @@ public sealed class DcbSqlServerSnapshotTests : IAsyncLifetime
     public async Task InitializeAsync()
     {
         _container = await MsSqlContainerStartup.StartAsync(() =>
-            new MsSqlBuilder(MsSqlTestImage.Server2025)
+            new MsSqlBuilder(MsSqlTestImage.Current)
                 .WithPassword("Test123!")
                 .Build());
         _connectionString = _container.GetConnectionString();
@@ -40,16 +40,15 @@ public sealed class DcbSqlServerSnapshotTests : IAsyncLifetime
         _options = new SqlServerEventStoreOptions
         {
             ConnectionString = _connectionString,
-            RequireTenantId = false,
+            Tenancy = Tenancy.Single,
             SchemaName = "dcb_snap"
         };
 
         _eventStore = new SqlServerEventStore(
             _connectionString,
             serializer: null,
-            tableName: "Events",
-            registryTableName: "Streams",
-            enableRegistry: true,
+            tableName: "events",
+            registryTableName: "streams",
             _options,
             outboxWriter: null,
             logger: null);
@@ -98,7 +97,7 @@ public sealed class DcbSqlServerSnapshotTests : IAsyncLifetime
             {
                 opt.ConnectionString = _connectionString;
                 opt.SchemaName = "ordering_di";
-                opt.RequireTenantId = false;
+                opt.Tenancy = Tenancy.Single;
             })
             .WithEventTypes(typeof(CatalogPlaceholderEvent))
             .WithSnapshots(cfg => cfg.RegisterForDcb<InventoryEntity>(new EventCountSnapshotStrategy(100)));

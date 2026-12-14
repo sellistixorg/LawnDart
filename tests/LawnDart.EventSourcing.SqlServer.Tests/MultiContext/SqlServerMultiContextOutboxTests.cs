@@ -25,7 +25,7 @@ public class SqlServerMultiContextOutboxTests : IAsyncLifetime
     public async Task InitializeAsync()
     {
         _container = await MsSqlContainerStartup.StartAsync(() =>
-            new MsSqlBuilder(MsSqlTestImage.Server2025)
+            new MsSqlBuilder(MsSqlTestImage.Current)
                 .WithPassword("Test123!")
                 .Build());
         _connectionString = _container.GetConnectionString();
@@ -42,24 +42,24 @@ public class SqlServerMultiContextOutboxTests : IAsyncLifetime
     [Fact]
     public async Task InitializeSchemaAsync_CreatesOutboxTableInConfiguredSchema()
     {
-        var writer = new SqlServerOutboxWriter(_connectionString, "Outbox", null, "ordering");
+        var writer = new SqlServerOutboxWriter(_connectionString, "outbox", null, "ordering");
         await writer.InitializeSchemaAsync();
 
-        Assert.True(await TableExistsAsync("ordering", "Outbox"));
-        Assert.False(await TableExistsAsync("EventStore", "Outbox"));
+        Assert.True(await TableExistsAsync("ordering", "outbox"));
+        Assert.False(await TableExistsAsync("EventStore", "outbox"));
     }
 
     [Fact]
     public async Task TwoOutboxWriters_UseIndependentTables()
     {
-        var writerOrdering = new SqlServerOutboxWriter(_connectionString, "Outbox", null, "ordering");
-        var writerContext2 = new SqlServerOutboxWriter(_connectionString, "Outbox", null, "context2");
+        var writerOrdering = new SqlServerOutboxWriter(_connectionString, "outbox", null, "ordering");
+        var writerContext2 = new SqlServerOutboxWriter(_connectionString, "outbox", null, "context2");
 
         await writerOrdering.InitializeSchemaAsync();
         await writerContext2.InitializeSchemaAsync();
 
-        Assert.True(await TableExistsAsync("ordering", "Outbox"));
-        Assert.True(await TableExistsAsync("context2", "Outbox"));
+        Assert.True(await TableExistsAsync("ordering", "outbox"));
+        Assert.True(await TableExistsAsync("context2", "outbox"));
     }
 
     [Fact]
@@ -108,7 +108,7 @@ public class SqlServerMultiContextOutboxTests : IAsyncLifetime
             {
                 opt.ConnectionString = _connectionString;
                 opt.SchemaName = schema;
-                opt.RequireTenantId = false;
+                opt.Tenancy = Tenancy.Shared;
             });
         await using var provider = services.BuildServiceProvider();
         var store = (SqlServerEventStore)provider.GetRequiredKeyedService<IEventStore>("ordering");
@@ -133,11 +133,11 @@ public class SqlServerMultiContextOutboxTests : IAsyncLifetime
             ConnectionString = _connectionString,
             SchemaName = schema,
             ContextName = schema,
-            RequireTenantId = false,
+            Tenancy = Tenancy.Shared,
             EnableOutbox = true,
-            OutboxTableName = "Outbox"
+            OutboxTableName = "outbox"
         };
-        var outbox = new SqlServerOutboxWriter(_connectionString, "Outbox", null, schema);
+        var outbox = new SqlServerOutboxWriter(_connectionString, "outbox", null, schema);
         await outbox.InitializeSchemaAsync();
         var store = new SqlServerEventStore(
             _connectionString,
@@ -148,7 +148,7 @@ public class SqlServerMultiContextOutboxTests : IAsyncLifetime
         return (store, outbox);
     }
 
-    private static string Stream(string aggregate) => "acme:" + aggregate + ":" + Guid.NewGuid().ToString("N");
+    private static StreamId Stream(string aggregate) => StreamId.For("acme", aggregate, Guid.NewGuid().ToString("N"));
 
 
 

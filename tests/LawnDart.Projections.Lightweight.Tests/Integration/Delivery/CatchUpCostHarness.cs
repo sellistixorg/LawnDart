@@ -66,7 +66,7 @@ internal static class CatchUpCostHarness
             var batch = new List<IEvent>(take);
             for (var j = 0; j < take; j++)
                 batch.Add(new CatchUpTick(Guid.NewGuid(), now, 0));
-            await store.AppendAsync("CatchUp:lane:0", batch, metadata: meta);
+            await store.AppendAsync(StreamId.Parse("CatchUp:lane:0"), batch, metadata: meta);
         }
     }
 
@@ -81,7 +81,7 @@ internal static class CatchUpCostHarness
         var head = await store.GetCurrentSequenceAsync();
 
         var filter = EventSubscriptionFilter.ForQuery(
-            Query.FromItems(QueryItem.ByType("CatchUpTick")));
+            Query.ForAllTenants(QueryItem.ByType("CatchUpTick")));
         var sw = Stopwatch.StartNew();
         await using var handle = store.Subscribe("catchup-drain", fromSequence: 0, filter);
         var read = await DrainExactAsync(handle, count, timeout);

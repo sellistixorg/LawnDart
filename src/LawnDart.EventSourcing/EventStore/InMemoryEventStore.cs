@@ -20,10 +20,10 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
     private readonly ILogger<InMemoryEventStore>? _logger;
     private readonly EventSession _session;
     private readonly EventStoreAdapter _adapter;
-    private readonly Dictionary<string, List<RecordedEvent>> _streams = new();
+    private readonly Dictionary<StreamId, List<RecordedEvent>> _streams = new();
     private readonly List<RecordedEvent> _allEvents = new();
-    private readonly HashSet<Guid> _eventIds = [];
-    private readonly Dictionary<string, StreamMetadata> _streamRegistry = new();
+    private readonly List<Guid> _eventIdsInOrder = [];
+    private readonly Dictionary<StreamId, StreamMetadata> _streamRegistry = new();
     private readonly ConcurrentDictionary<InMemorySubscriptionHandle, byte> _subscriptions = new();
     private readonly int _subscriptionChannelCapacity;
     private readonly NewEventsSignal _newEvents = new();
@@ -31,7 +31,8 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
     private long _nextSequencePosition = 1;
     private readonly object _lock = new();
     private readonly bool _enableRegistry;
-    private readonly bool _requireTenantId;
+    private readonly Tenancy _tenancy;
+    private readonly string? _singleTenantId;
     private readonly bool _validateNames;
     private readonly IOutboxWriter? _outbox;
 
@@ -65,10 +66,10 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
     /// </param>
     /// <param name="logger">Optional logger.</param>
     /// <param name="options">
-    /// Optional store options: subscription capacity, <see cref="InMemoryEventStoreOptions.RequireTenantId"/>,
-    /// and <see cref="InMemoryEventStoreOptions.ValidateNames"/>.
-    /// When omitted, <see cref="InMemoryEventStoreOptions.RequireTenantId"/> is true.
-    /// A stream id must include a tenant prefix. Set that option to false to append without one.
+    /// Optional store options: subscription capacity, <see cref="InMemoryEventStoreOptions.Tenancy"/>,
+    /// <see cref="InMemoryEventStoreOptions.SingleTenantId"/>, and <see cref="InMemoryEventStoreOptions.ValidateNames"/>.
+    /// When omitted, <see cref="InMemoryEventStoreOptions.Tenancy"/> defaults to <see cref="LawnDart.Tenancy.Shared"/>
+    /// and stream ids must include a tenant prefix. Set it to <see cref="LawnDart.Tenancy.Single"/> to append without one.
     /// </param>
     /// <param name="session">
     /// Typed session used to serialize on append and read records back into objects.
@@ -101,22 +102,18 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
             new JsonEventSerializer(),
             new WriteThroughEventTypeCatalog());
         options ??= new InMemoryEventStoreOptions();
-        _requireTenantId = options.RequireTenantId;
+        options.EnsureValid();
+        _tenancy = options.Tenancy;
+        _singleTenantId = options.SingleTenantId;
         _validateNames = options.ValidateNames;
-        var capacity = options.SubscriptionChannelCapacity;
-        if (capacity < 1)
-            throw new ArgumentOutOfRangeException(nameof(options), "SubscriptionChannelCapacity must be at least 1.");
-        _subscriptionChannelCapacity = capacity;
-        var poll = options.SubscriptionPollInterval;
-        if (poll < TimeSpan.Zero)
-            throw new ArgumentOutOfRangeException(nameof(options), "SubscriptionPollInterval cannot be negative.");
-        _subscriptionPollInterval = poll;
+        _subscriptionChannelCapacity = options.SubscriptionChannelCapacity;
+        _subscriptionPollInterval = options.SubscriptionPollInterval;
         _adapter = new EventStoreAdapter(this, _session, this, _subscriptionChannelCapacity, publishedEvents);
         _outbox = outbox;
     }
 
     public Task<IReadOnlyList<SequencedEvent>> ReadStreamAsync(
-        string streamId,
+        StreamId streamId,
         long fromVersion = 0,
         long? toVersion = null,
         DateTime? toTimestamp = null,
@@ -124,7 +121,7 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
         => _adapter.ReadStreamAsync(streamId, fromVersion, toVersion, toTimestamp, cancellationToken);
 
     public IAsyncEnumerable<SequencedEvent> ReadStreamEnumerableAsync(
-        string streamId,
+        StreamId streamId,
         long fromVersion = 0,
         long? toVersion = null,
         DateTime? toTimestamp = null,
@@ -149,7 +146,7 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
         => _adapter.ReadByQueryAsync(query, fromSequencePosition, limit, toSequencePosition, toTimestamp, cancellationToken);
 
     public Task<AppendResult> AppendAsync(
-        string streamId,
+        StreamId streamId,
         IEnumerable<TaggedEvent> events,
         long? expectedVersion = null,
         EventMetadata? metadata = null,
@@ -164,19 +161,30 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
         => _adapter.AppendAsync(events, condition, metadata, cancellationToken);
 
     public Task<AppendResult> AppendAsync(
-        string streamId,
+        StreamId streamId,
         IEnumerable<AppendEvent> events,
         long? expectedVersion = null,
         CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(streamId))
-            throw new ArgumentException("Stream ID cannot be null or empty", nameof(streamId));
+        EventLogBuffers.RequireStreamId(streamId);
 
         var envelopes = events?.ToList() ?? throw new ArgumentNullException(nameof(events));
         if (envelopes.Count == 0)
             throw new ArgumentException("At least one event is required", nameof(events));
 
-        AppendTenantRules.ValidateStreamAppend(streamId, envelopes, _requireTenantId, _validateNames);
+        if (streamId.IsDcb)
+        {
+            var dcbTenant = AppendTenantRules.ValidateDcbStreamAppend(
+                streamId, envelopes, expectedVersion, _tenancy, _singleTenantId, _validateNames);
+            lock (_lock)
+            {
+                var dcbResult = AppendFramesDcb(envelopes, condition: null, dcbTenant, conditionTenant: null);
+                SignalCommitted(dcbResult);
+                return Task.FromResult(dcbResult);
+            }
+        }
+
+        AppendTenantRules.ValidateStreamAppend(streamId, envelopes, _tenancy, _singleTenantId, _validateNames);
 
         lock (_lock)
         {
@@ -197,26 +205,26 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
 
         ArgumentNullException.ThrowIfNull(condition);
 
-        var tenantId = AppendTenantRules.TryReadTenantId(envelopes);
-        AppendTenantRules.ValidateDcbAppend(tenantId, _requireTenantId, _validateNames);
+        var metadataTenantId = AppendTenantRules.TryReadTenantId(envelopes);
+        var (storageTenant, conditionTenant) = AppendTenantRules.ValidateDcbAppend(
+            metadataTenantId, condition, _tenancy, _singleTenantId, _validateNames);
 
         lock (_lock)
         {
-            var result = AppendFramesDcb(envelopes, condition, tenantId);
+            var result = AppendFramesDcb(envelopes, condition, storageTenant, conditionTenant);
             SignalCommitted(result);
             return Task.FromResult(result);
         }
     }
 
     async IAsyncEnumerable<RecordedEvent> IEventLog.ReadStreamEnumerableAsync(
-        string streamId,
+        StreamId streamId,
         long fromVersion,
         long? toVersion,
         DateTime? toCommitTimestamp,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(streamId))
-            throw new ArgumentException("Stream ID cannot be null or empty", nameof(streamId));
+        EventLogBuffers.RequireReadableStreamId(streamId);
 
         foreach (var frame in SnapshotStream(streamId, fromVersion, toVersion, toCommitTimestamp))
         {
@@ -228,14 +236,13 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
     }
 
     Task<IReadOnlyList<RecordedEvent>> IEventLog.ReadStreamAsync(
-        string streamId,
+        StreamId streamId,
         long fromVersion,
         long? toVersion,
         DateTime? toCommitTimestamp,
         CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(streamId))
-            throw new ArgumentException("Stream ID cannot be null or empty", nameof(streamId));
+        EventLogBuffers.RequireReadableStreamId(streamId);
 
         return Task.FromResult<IReadOnlyList<RecordedEvent>>(
             SnapshotStream(streamId, fromVersion, toVersion, toCommitTimestamp));
@@ -249,20 +256,30 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
         DateTime? toCommitTimestamp,
         CancellationToken cancellationToken)
     {
-        ArgumentNullException.ThrowIfNull(query);
-        var frames = SnapshotQuery(query, fromSequencePosition, toSequencePosition, toCommitTimestamp, limit);
+        var effectiveQuery = ValidateAndPrepareQuery(query);
+        var frames = SnapshotQuery(effectiveQuery, fromSequencePosition, toSequencePosition, toCommitTimestamp, limit);
         return Task.FromResult(new EventLogQueryResult(frames));
     }
 
-    async IAsyncEnumerable<RecordedEvent> IEventLog.ReadByQueryStreamAsync(
+    IAsyncEnumerable<RecordedEvent> IEventLog.ReadByQueryStreamAsync(
         Query query,
+        long? fromSequencePosition,
+        long? toSequencePosition,
+        DateTime? toCommitTimestamp,
+        CancellationToken cancellationToken)
+    {
+        var effectiveQuery = ValidateAndPrepareQuery(query);
+        return StreamQueryFramesAsync(effectiveQuery, fromSequencePosition, toSequencePosition, toCommitTimestamp, cancellationToken);
+    }
+
+    private async IAsyncEnumerable<RecordedEvent> StreamQueryFramesAsync(
+        Query effectiveQuery,
         long? fromSequencePosition,
         long? toSequencePosition,
         DateTime? toCommitTimestamp,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        ArgumentNullException.ThrowIfNull(query);
-        foreach (var frame in SnapshotQuery(query, fromSequencePosition, toSequencePosition, toCommitTimestamp, limit: null))
+        foreach (var frame in SnapshotQuery(effectiveQuery, fromSequencePosition, toSequencePosition, toCommitTimestamp, limit: null))
         {
             cancellationToken.ThrowIfCancellationRequested();
             yield return frame;
@@ -278,8 +295,8 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
         DateTime? toCommitTimestamp,
         CancellationToken cancellationToken)
     {
-        ArgumentNullException.ThrowIfNull(query);
-        var frames = SnapshotQuery(query, fromSequencePosition, toSequencePosition, toCommitTimestamp, limit: null);
+        var effectiveQuery = ValidateAndPrepareQuery(query);
+        var frames = SnapshotQuery(effectiveQuery, fromSequencePosition, toSequencePosition, toCommitTimestamp, limit: null);
         return Task.FromResult(MaxSequence(frames));
     }
 
@@ -304,6 +321,8 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
             throw new ArgumentOutOfRangeException(nameof(fromSequence), "fromSequence cannot be negative.");
 
         filter ??= EventSubscriptionFilter.All();
+        if (filter.Kind == EventSubscriptionScope.Query)
+            AppendTenantRules.ValidateQuery(filter.Query!, _tenancy, _singleTenantId, _validateNames);
 
         var handle = new InMemorySubscriptionHandle(
             subscriberId,
@@ -327,6 +346,9 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
     {
         var ct = handle.CancellationToken;
         long lastDelivered = handle.FromSequence - 1;
+        var matchFilter = handle.Filter.Kind == EventSubscriptionScope.Query && _tenancy == Tenancy.Single && handle.Filter.Query!.TenantId is not null
+            ? EventSubscriptionFilter.ForQuery(PrepareMatchQuery(handle.Filter.Query!, resolvedTenant: null))
+            : handle.Filter;
 
         try
         {
@@ -339,7 +361,7 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
                     batch = _allEvents
                         .Where(e => e.SequencePosition > lastDelivered
                             && e.SequencePosition >= handle.FromSequence
-                            && handle.Filter.Matches(e))
+                            && matchFilter.Matches(e))
                         .OrderBy(e => e.SequencePosition)
                         .ToList();
                 }
@@ -395,16 +417,6 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
             _newEvents.NotifyCommittedPositions(result.SequencePositions);
     }
 
-    private static string BuildDcbStreamId(string? tenantId)
-    {
-        if (!string.IsNullOrWhiteSpace(tenantId))
-        {
-            return $"{tenantId}:dcb:{Guid.NewGuid()}";
-        }
-
-        return $"dcb:{Guid.NewGuid()}";
-    }
-
     /// <summary>
     /// Clears all events (for testing). Active subscriptions are disposed.
     /// </summary>
@@ -416,7 +428,7 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
         lock (_lock)
         {
             _streams.Clear();
-            _eventIds.Clear();
+            _eventIdsInOrder.Clear();
             _allEvents.Clear();
             _streamRegistry.Clear();
             _nextSequencePosition = 1;
@@ -424,14 +436,13 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
     }
 
     public Task<StreamMetadata?> GetStreamAsync(
-        string streamId,
+        StreamId streamId,
         CancellationToken cancellationToken = default)
     {
         if (!_enableRegistry)
             throw new InvalidOperationException("Stream registry is not enabled");
 
-        if (string.IsNullOrWhiteSpace(streamId))
-            throw new ArgumentException("Stream ID cannot be null or empty", nameof(streamId));
+        EventLogBuffers.RequireStreamId(streamId);
 
         lock (_lock)
         {
@@ -460,14 +471,13 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
     }
 
     public Task<IReadOnlyList<StreamMetadata>> GetStreamsByTagAsync(
-        string tag,
+        Tag tag,
         CancellationToken cancellationToken = default)
     {
         if (!_enableRegistry)
             throw new InvalidOperationException("Stream registry is not enabled");
 
-        if (string.IsNullOrWhiteSpace(tag))
-            throw new ArgumentException("Tag cannot be null or empty", nameof(tag));
+        EventLogBuffers.RequireTag(tag);
 
         lock (_lock)
         {
@@ -479,7 +489,7 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
         }
     }
 
-    public Task<IReadOnlyList<string>> EnumerateStreamIdsAsync(
+    public Task<IReadOnlyList<StreamId>> EnumerateStreamIdsAsync(
         string? prefix = null,
         CancellationToken cancellationToken = default)
     {
@@ -491,11 +501,11 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
             var streamIds = _streamRegistry.Values
                 .Where(s => s.Status == StreamStatus.Active)
                 .Select(s => s.StreamId)
-                .Where(id => prefix == null || id.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                .Where(id => prefix == null || id.ToString().StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                 // Prefix match is ordinal ignore-case. SQL Server prefix queries follow the StreamId column collation.
-                .OrderBy(id => id, StringComparer.Ordinal)
+                .OrderBy(id => id)
                 .ToList();
-            return Task.FromResult<IReadOnlyList<string>>(streamIds.AsReadOnly());
+            return Task.FromResult<IReadOnlyList<StreamId>>(streamIds.AsReadOnly());
         }
     }
 
@@ -536,7 +546,7 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
         StreamPageToken.CheckPageSize(pageSize);
         var after = StreamPageToken.ReadAfter(pageToken, filter);
         var prefix = StreamPageToken.Normalize(filter?.Prefix);
-        var tag = StreamPageToken.Normalize(filter?.Tag);
+        var tag = filter?.Tag;
         var aggregateType = StreamPageToken.Normalize(filter?.AggregateType);
 
         lock (_lock)
@@ -546,29 +556,29 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
             {
                 if (metadata.Status != StreamStatus.Active)
                     continue;
-                if (prefix is not null && !metadata.StreamId.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                if (prefix is not null && !metadata.StreamId.ToString().StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                     continue;
                 if (aggregateType is not null && !string.Equals(metadata.AggregateType, aggregateType, StringComparison.Ordinal))
                     continue;
-                if (tag is not null && !HasTag(metadata, tag))
+                if (tag is { } wanted && !HasTag(metadata, wanted))
                     continue;
-                if (after is not null && string.CompareOrdinal(metadata.StreamId, after) <= 0)
+                if (after is not null && string.CompareOrdinal(metadata.StreamId.ToString(), after) <= 0)
                     continue;
                 rows.Add(metadata);
             }
 
-            rows.Sort(static (left, right) => string.CompareOrdinal(left.StreamId, right.StreamId));
+            rows.Sort(static (left, right) => left.StreamId.CompareTo(right.StreamId));
             if (rows.Count > pageSize + 1)
                 rows.RemoveRange(pageSize + 1, rows.Count - (pageSize + 1));
             return Task.FromResult(StreamPageToken.ToPage(rows, pageSize, filter));
         }
     }
 
-    private static bool HasTag(StreamMetadata metadata, string tag)
+    private static bool HasTag(StreamMetadata metadata, Tag tag)
     {
         foreach (var candidate in metadata.Tags)
         {
-            if (string.Equals(candidate, tag, StringComparison.Ordinal))
+            if (candidate == tag)
                 return true;
         }
 
@@ -585,7 +595,7 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
         {
             var count = _streamRegistry.Values
                 .Where(s => s.Status == StreamStatus.Active &&
-                            (prefix == null || s.StreamId.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)))
+                            (prefix == null || s.StreamId.ToString().StartsWith(prefix, StringComparison.OrdinalIgnoreCase)))
                 // Ordinal ignore-case. SQL Server prefix queries follow the StreamId column collation.
                 .LongCount();
             return Task.FromResult(count);
@@ -612,7 +622,7 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
             query, fromSequencePosition, toSequencePosition, toTimestamp, cancellationToken);
 
     private List<RecordedEvent> SnapshotStream(
-        string streamId,
+        StreamId streamId,
         long fromVersion,
         long? toVersion,
         DateTime? toCommitTimestamp)
@@ -647,7 +657,7 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
             if (toSequencePosition.HasValue)
                 events = events.Where(e => e.SequencePosition <= toSequencePosition.Value);
             events = events.Where(e => MatchesCommitTime(e, toCommitTimestamp));
-            if (query.Items.Count > 0)
+            if (query.Items.Count > 0 || (!query.AllTenants && query.TenantId is not null))
                 events = events.Where(e => EventQueryMatcher.Matches(e, query));
 
             events = events.OrderBy(e => e.SequencePosition);
@@ -659,7 +669,7 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
     }
 
     private AppendResult AppendFramesToStream(
-        string streamId,
+        StreamId streamId,
         IReadOnlyList<AppendEvent> envelopes,
         long? expectedVersion)
     {
@@ -706,46 +716,72 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
             InMemoryEventStoreLog.StreamEventsAppended(
                 _logger,
                 envelopes.Count,
-                streamId,
+                streamId.ToString(),
                 streamVersion - envelopes.Count + 1,
                 streamVersion);
 
         return new AppendResult(sequencePositions.AsReadOnly(), null, streamVersion);
     }
 
-    private AppendResult AppendFramesDcb(
-        IReadOnlyList<AppendEvent> envelopes,
-        AppendCondition condition,
-        string? tenantId)
+    private Query ValidateAndPrepareQuery(Query query)
     {
-        var matchingEvents = _allEvents.AsEnumerable();
+        var resolvedTenant = AppendTenantRules.ValidateQuery(query, _tenancy, _singleTenantId, _validateNames);
+        return PrepareMatchQuery(query, resolvedTenant);
+    }
 
-        if (condition.After.HasValue)
-            matchingEvents = matchingEvents.Where(e => e.SequencePosition > condition.After.Value);
-
-        matchingEvents = matchingEvents.Where(e => EventQueryMatcher.Matches(e, condition.FailIfEventsMatch));
-
-        if (matchingEvents.Any())
+    private Query PrepareMatchQuery(Query query, string? resolvedTenant)
+    {
+        if (_tenancy == Tenancy.Single)
         {
-            throw new ConcurrencyException(
-                $"Append condition failed: found {matchingEvents.Count()} matching events",
-                condition.After);
+            if (query.TenantId is not null)
+                return query.Items.Count == 0 ? Query.All() : Query.FromItems(query.Items);
+            return query;
         }
 
-        var streamId = BuildDcbStreamId(tenantId);
+        if (resolvedTenant is not null && query.TenantId is null && !query.AllTenants)
+            return query.ForTenant(resolvedTenant);
+
+        return query;
+    }
+
+    /// <summary>
+    /// Writes a dynamic consistency boundary append to the tenant's fixed stream
+    /// (<c>dcb</c> or <c>{tenant}:dcb</c>). The version of each event is its global position,
+    /// so versions in that stream only increase. The stream registry is not touched.
+    /// </summary>
+    private AppendResult AppendFramesDcb(
+        IReadOnlyList<AppendEvent> envelopes,
+        AppendCondition? condition,
+        string? storageTenant,
+        string? conditionTenant)
+    {
+        if (condition is not null)
+        {
+            var matchingEvents = _allEvents.AsEnumerable();
+
+            if (condition.After.HasValue)
+                matchingEvents = matchingEvents.Where(e => e.SequencePosition > condition.After.Value);
+
+            var effectiveConditionQuery = PrepareMatchQuery(condition.FailIfEventsMatch, conditionTenant);
+            matchingEvents = matchingEvents.Where(e => EventQueryMatcher.Matches(e, effectiveConditionQuery));
+
+            if (matchingEvents.Any())
+            {
+                throw new ConcurrencyException(
+                    $"Append condition failed: found {matchingEvents.Count()} matching events",
+                    condition.After);
+            }
+        }
+
+        var streamId = StreamId.Dcb(storageTenant);
         var sequencePositions = new List<long>();
 
         var eventIds = ReserveEventIds(envelopes);
         foreach (var envelope in envelopes)
         {
-            var recorded = Record(envelope, streamId, streamVersion: 0);
+            var recorded = Record(envelope, streamId, streamVersion: _nextSequencePosition);
             _allEvents.Add(recorded);
             sequencePositions.Add(recorded.SequencePosition);
-        }
-
-        if (_enableRegistry)
-        {
-            UpdateStreamRegistry(streamId, 0, sequencePositions.Last(), envelopes.Count, UnionTags(envelopes));
         }
 
         WriteDeclaredOutbox(streamId, envelopes, sequencePositions, eventIds);
@@ -760,7 +796,7 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
         return new AppendResult(sequencePositions.AsReadOnly());
     }
 
-    private RecordedEvent Record(AppendEvent envelope, string streamId, long streamVersion)
+    private RecordedEvent Record(AppendEvent envelope, StreamId streamId, long streamVersion)
     {
         var sequencePosition = _nextSequencePosition++;
         return new RecordedEvent(
@@ -779,15 +815,15 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
     private List<Guid> ReserveEventIds(IReadOnlyList<AppendEvent> envelopes)
     {
         var ids = EventIdResolver.ResolveBatch(envelopes.Select(e => e.Metadata).ToList());
-        foreach (var id in ids)
-        {
-            if (_eventIds.Contains(id))
-                throw new EventAlreadyAppendedException(id);
-        }
-
-        foreach (var id in ids)
-            _eventIds.Add(id);
+        _eventIdsInOrder.AddRange(ids);
         return ids;
+    }
+
+    /// <summary>The event id stored for each event, in position order. For tests.</summary>
+    internal IReadOnlyList<Guid> StoredEventIds()
+    {
+        lock (_lock)
+            return _eventIdsInOrder.ToArray();
     }
 
     /// <summary>
@@ -796,7 +832,7 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
     /// append leaves no message. The writer finishes before this call returns.
     /// </summary>
     private void WriteDeclaredOutbox(
-        string streamId,
+        StreamId streamId,
         IReadOnlyList<AppendEvent> envelopes,
         IReadOnlyList<long> positions,
         IReadOnlyList<Guid> eventIds)
@@ -823,7 +859,7 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
                 CodecId = outbound.CodecId,
                 Payload = outbound.Payload,
                 Metadata = metadata,
-                StreamId = streamId,
+                StreamId = streamId.ToString(),
                 SequencePosition = positions[i],
                 CreatedAt = DateTime.UtcNow,
                 Attempts = 0
@@ -836,8 +872,8 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
         _outbox.WriteBatchAsync(messages).GetAwaiter().GetResult();
     }
 
-    private static IReadOnlyList<string> UnionTags(IReadOnlyList<AppendEvent> envelopes)
-        => envelopes.SelectMany(e => e.Tags).Distinct(StringComparer.Ordinal).ToList();
+    private static IReadOnlyList<Tag> UnionTags(IReadOnlyList<AppendEvent> envelopes)
+        => envelopes.SelectMany(e => e.Tags).Distinct().ToList();
 
     private static bool MatchesCommitTime(RecordedEvent recorded, DateTime? toCommitTimestamp)
         => !toCommitTimestamp.HasValue || recorded.CommitTimestamp <= toCommitTimestamp.Value;
@@ -855,11 +891,11 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
     }
 
     private void UpdateStreamRegistry(
-        string streamId,
+        StreamId streamId,
         long currentVersion,
         long lastSequencePosition,
         int eventCountDelta,
-        IReadOnlyList<string> tags)
+        IReadOnlyList<Tag> tags)
     {
         if (!_enableRegistry)
             return;
@@ -867,8 +903,8 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
         lock (_lock)
         {
             var now = DateTime.UtcNow;
-            var aggregateType = ExtractAggregateType(streamId);
-            var aggregateId = ExtractAggregateId(streamId);
+            var aggregateType = streamId.Type;
+            var aggregateId = Guid.TryParse(streamId.Id, out var parsedId) ? parsedId : (Guid?)null;
 
             if (_streamRegistry.TryGetValue(streamId, out var existing))
             {
@@ -880,7 +916,7 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
             }
             else
             {
-                var extractedTenant = ExtractTenantId(streamId);
+                var extractedTenant = streamId.TenantId;
                 _streamRegistry[streamId] = new StreamMetadata
                 {
                     StreamId = streamId,
@@ -899,12 +935,4 @@ public class InMemoryEventStore : IEventStore, IEventStoreSubscriptions, IEventL
         }
     }
 
-    private static string ExtractAggregateType(string streamId)
-        => StreamIdParser.ExtractAggregateType(streamId);
-
-    private static Guid? ExtractAggregateId(string streamId)
-        => StreamIdParser.ExtractAggregateId(streamId);
-
-    private static string? ExtractTenantId(string streamId)
-        => StreamIdParser.ExtractTenantId(streamId);
 }

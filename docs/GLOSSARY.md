@@ -24,8 +24,10 @@ A class extending `AggregateRoot<TState>` that handles commands, applies events,
 rebuilds state. The Command → Event pattern.
 
 **AppendCondition**  
-A write-time fence for DCB appends. If any later event matches the condition's
-query, the append fails with `ConcurrencyException`.
+A write-time fence for DCB appends. `FailIfMatches` fails the append when an
+event matches the query. `After` ignores events at or before that sequence
+position. A null `After` checks every event. A match throws `ConcurrencyException`.
+See [Versions and position](DCB_PATTERNS.md#versions-and-position).
 
 **AuthorizationContext**  
 User roles, permission claims, and entitlements used by `AuthorizationService`.
@@ -43,7 +45,7 @@ and optional projections. Not the same as multi-tenancy.
 
 The name starts with a letter or digit. Then letters, digits, `.`, `_`, or `-`, up to 63 characters. The spelling is kept. Uniqueness ignores case. The default context is `default`. `Default` is rejected. `LawnDartOptions.ValidateNames` (default true) turns the format check off. See [Stream IDs](STREAM_IDS.md).
 
-`AddSqlProjectionStores` (package `LawnDart.Projections.Lightweight.SqlServer`) uses the context name as the SQL Server schema when you omit the schema.
+`AddSqlProjectionStores` (package `LawnDart.Projections.Lightweight.SqlServer`) uses schema `lawndart` for the default context and the context name otherwise. Pass `schemaName` to choose a different schema, including `dbo`.
 
 ## C
 
@@ -110,7 +112,7 @@ Command → State. Planned for a later release. No public type until a host exis
 
 **Envelope**  
 `EventMetadata` / `CommandMetadata` / `MessageContext` on the typed session.
-Source of truth for event id, business time, commit time, correlation,
+Source of truth for event id, the event time on `Timestamp`, commit time, correlation,
 causation, `TraceId`, `SpanId`, and tenant. `SchemaName` is the event name.
 The durable log does not carry `EventMetadata`; see **AppendEvent**.
 How-to: [Metadata](METADATA.md).
@@ -122,8 +124,8 @@ Immutable fact. `IEvent` with `Id` and `Timestamp` first, plus
 ### Event clocks
 
 Three times on the envelope. Keep them apart:
-- **Business time:** `IEvent.Timestamp` and `EventMetadata.Timestamp` (same after enrich). `IEventStore.toTimestamp` / time-travel uses this.
-- **Commit time:** first-class on `RecordedEvent.CommitTimestamp`; mirrored onto `EventMetadata.CommitTimestamp` by the session. Lag and ops, not domain queries. `IEventLog` may filter `toCommitTimestamp`.
+- **Event time:** `IEvent.Timestamp`, copied to `EventMetadata.Timestamp` by enrich. The in-memory, SQL Server, and Postgres stores leave that value as written. `IEventStore.toTimestamp` and time-travel use it. Put the business time on the event.
+- **Commit time:** the store assigns this when the event is committed. In memory, `RecordedEvent.CommitTimestamp` is `DateTime.UtcNow`. SQL Server and Postgres store it in `recorded_at`. Postgres cuts that instant to whole microseconds and reuses it for every retry of the same append. A read copies `recorded_at` to `RecordedEvent.CommitTimestamp`. The session copies it to `EventMetadata.CommitTimestamp`. `IEventLog` may filter `toCommitTimestamp`.
 - **Trace:** `TraceId` / `SpanId` (W3C hex). The Activity clock is not stored as a third `DateTime`.
 
 **Event log**  
@@ -220,6 +222,13 @@ sequence, and commit timestamp. Tags as stored.
 
 ## S
 
+**Sequence position**  
+The store-assigned global position of an event (`RecordedEvent.SequencePosition`,
+`SequencedEvent.SequencePosition`). It orders events, fences a DCB append
+(`AppendCondition.After`), and resumes a read or a subscription. On a dynamic
+consistency boundary event, rely on this value. The stream version only
+increases, is not a count, and has gaps.
+
 **SchemaVersion**  
 Integer on the stored record (`AppendEvent` / `RecordedEvent` / SQL column).
 Identifies which .NET type for an event name to deserialize. The typed session
@@ -259,4 +268,13 @@ Optional `ITenantContextProvider` for metadata on events and stream IDs.
 A tenant id uses the character rule in `LawnDartNames`. `default` in any casing is reserved.
 An empty string is rejected. A colon is rejected even when `LawnDartOptions.ValidateNames` is false.
 Set `ValidateNames` to false to keep an existing tenant id of `default`.
-See [Metadata](METADATA.md).
+See [Metadata](METADATA.md) and [Tenancy](TENANCY.md).
+
+## V
+
+**Version**  
+`RecordedEvent.StreamVersion` and `SequencedEvent.Version`. On an ordinary
+stream it is the stream's own count, starting at 1. On the dynamic consistency
+boundary stream, versions only increase. They are not a count and they have
+gaps. The stores currently set that version to the event's sequence position.
+See [Versions and position](DCB_PATTERNS.md#versions-and-position).

@@ -11,11 +11,11 @@ These live on `IAggregateRepository` in Core (not `Add*` extensions). Guid overl
 | Method | Primary use |
 |---|---|
 | `GetAsync<T>(Guid id)` | Load by aggregate id, or `null` if missing |
-| `GetAsync<T>(string streamId)` | Load when the stream is not `{type}:{guid}` |
+| `GetAsync<T>(StreamId streamId)` | Load when the stream is not `{type}:{guid}` |
 | `CreateAsync<T>(Guid id)` | New instance; does not check existence |
-| `CreateAsync<T>(string streamId)` | New instance with a custom stream id |
+| `CreateAsync<T>(StreamId streamId)` | New instance with a custom stream id |
 | `GetOrCreateAsync<T>(Guid id)` | Preferred load/create for `{type}:{guid}` streams |
-| `GetOrCreateAsync<T>(string streamId)` | Preferred load/create for custom stream ids |
+| `GetOrCreateAsync<T>(StreamId streamId)` | Preferred load/create for custom stream ids |
 | `HandleCommandAsync<T, TCommand>(...)` | Auth + `Handle(TCommand)` + persist |
 
 ## Host
@@ -53,8 +53,9 @@ These live on `IAggregateRepository` in Core (not `Add*` extensions). Guid overl
 | Method | Package | Purpose |
 |---|---|---|
 | `AddInMemoryProjectionStores` | `LawnDart.Projections.Lightweight` | Dev/test view + checkpoint stores |
-| `AddSqlProjectionStores` | `LawnDart.Projections.Lightweight.SqlServer` | Durable SQL Server view + checkpoint stores |
-| `InitializeSqlProjectionStoresAsync` | `LawnDart.Projections.Lightweight.SqlServer` | Create the view and checkpoint tables |
+| `AddSqlProjectionStores` | `LawnDart.Projections.Lightweight.SqlServer` | Durable SQL Server view and checkpoint stores, and the single-runner lock |
+| `InitializeSqlProjectionStoresAsync` | `LawnDart.Projections.Lightweight.SqlServer` | Create the view and checkpoint tables and stamp format 7 |
+| `VerifySqlProjectionStoresAsync` | `LawnDart.Projections.Lightweight.SqlServer` | Read the projection tables and the format 7 stamp |
 | `AddPostgresProjectionStores` | `LawnDart.Projections.Lightweight.Postgres` | Durable Postgres view and checkpoint stores, and the single-runner lock |
 | `InitializePostgresProjectionStoresAsync` | `LawnDart.Projections.Lightweight.Postgres` | Create the view and checkpoint tables |
 | `WithProjections` | `LawnDart.Projections.Lightweight` | Scan projectors for a context |

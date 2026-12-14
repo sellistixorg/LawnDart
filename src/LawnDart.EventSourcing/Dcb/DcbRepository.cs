@@ -83,6 +83,7 @@ public class DcbRepository : IDcbRepository
         _metadataProvider = metadataProvider ?? throw new ArgumentNullException(nameof(metadataProvider));
         _tenantContextProvider = tenantContextProvider ?? throw new ArgumentNullException(nameof(tenantContextProvider));
         _options = options?.Value ?? throw new ArgumentNullException(nameof(options));
+        _options.EnsureValid();
         _eventSourcingOptions = eventSourcingOptions?.Value ?? new EventSourcingOptions();
         _tagProvider = tagProvider;
         _tagFormat = tagFormat;
@@ -276,26 +277,26 @@ public class DcbRepository : IDcbRepository
             // Build each event's tags: that event's own tags, the tag provider's tags for
             // that event, and the tenant tag when tenant isolation is on. Tags from other
             // events in the batch are not added.
-            string? tenantTag = null;
+            Tag? tenantTag = null;
             var tagged = new List<TaggedEvent>(callerEvents.Count);
             foreach (var item in callerEvents)
             {
-                var eventTags = new List<string>(item.Tags);
+                var eventTags = new List<Tag>(item.Tags);
                 if (_eventSourcingOptions.EnforceDcbTenantIsolation
-                    && !eventTags.Any(t => t.StartsWith("tenant:", StringComparison.OrdinalIgnoreCase)))
+                    && !eventTags.Any(IsTenantTag))
                 {
                     if (tenantTag is null)
                     {
-                        var injected = new List<string>();
+                        var injected = new List<Tag>();
                         EnsureTenantTag(injected);
                         tenantTag = injected[0];
                     }
 
-                    eventTags.Add(tenantTag);
+                    eventTags.Add(tenantTag.Value);
                 }
 
                 if (_tagProvider != null)
-                    eventTags.AddRange(_tagProvider.GetTags(item.Event, null));
+                    eventTags.AddRange(_tagProvider.GetTags(item.Event, null).Select(Tag.Parse));
                 tagged.Add(new TaggedEvent(item.Event, eventTags));
             }
             
@@ -305,35 +306,41 @@ public class DcbRepository : IDcbRepository
                 metadata,
                 tagged[0].Event);
 
-            if (_options.RequireTenantId)
+            if (_options.Tenancy == Tenancy.Shared)
             {
-                var tenantId = metadata.TenantId ?? _tenantContextProvider.GetTenantId();
+                var tenantId = eventMetadata.TenantId
+                    ?? metadata.TenantId
+                    ?? _tenantContextProvider.GetTenantId()
+                    ?? condition?.FailIfEventsMatch?.TenantId;
                 if (!string.IsNullOrWhiteSpace(tenantId))
+                {
                     LawnDartNames.ValidateTenantId(tenantId, nameof(commandMetadata), _options.ValidateNames);
+                    eventMetadata.TenantId ??= tenantId;
+                }
             }
-
-            string? streamId = null;
-            if (condition == null)
+            else if (_options.SingleTenantId is not null)
             {
-                // Use tenant-aware stream ID for DCB
-                var tenantId = metadata.TenantId ?? _tenantContextProvider.GetTenantId();
-                streamId = tenantId != null 
-                    ? $"{tenantId}:dcb:{Guid.NewGuid()}"
-                    : $"dcb:{Guid.NewGuid()}";
+                eventMetadata.TenantId ??= _options.SingleTenantId;
             }
 
-            // Append to event store
-            // One atomic append; each event carries only its own tags.
+            // One atomic append; each event carries only its own tags. With no condition the
+            // events go to the tenant's fixed stream (dcb or {tenant}:dcb), the same stream a
+            // conditional append writes to.
             var appendResult = condition != null
                 ? await _eventStore.AppendAsync(tagged, condition, eventMetadata, cancellationToken).ConfigureAwait(false)
-                : await _eventStore.AppendAsync(streamId!, tagged, null, eventMetadata, cancellationToken).ConfigureAwait(false);
+                : await _eventStore.AppendAsync(
+                    StreamId.Dcb(_options.Tenancy == Tenancy.Shared ? eventMetadata.TenantId : _options.SingleTenantId),
+                    tagged,
+                    null,
+                    eventMetadata,
+                    cancellationToken).ConfigureAwait(false);
 
             var sequencePositions = appendResult.SequencePositions;
             
             DcbTelemetry.RecordAppend(tagged.Count, stopwatch.Elapsed);
             if (_logger is not null)
             {
-                var distinctTagCount = tagged.SelectMany(t => t.Tags).Distinct(StringComparer.Ordinal).Count();
+                var distinctTagCount = tagged.SelectMany(t => t.Tags).Distinct().Count();
                 DcbRepositoryLog.EventsAppended(_logger, tagged.Count, distinctTagCount);
             }
             
@@ -500,7 +507,7 @@ public class DcbRepository : IDcbRepository
             var pendingTags = entity.PendingEventTags;
             var pendingTagged = new List<TaggedEvent>(pendingEvents.Count);
             for (var i = 0; i < pendingEvents.Count; i++)
-                pendingTagged.Add(new TaggedEvent(pendingEvents[i], i < pendingTags.Count ? pendingTags[i] : []));
+                pendingTagged.Add(new TaggedEvent(pendingEvents[i], i < pendingTags.Count ? pendingTags[i].Select(Tag.Parse).ToArray() : []));
             var sequencePositions = await AppendEventsAsync(
                 pendingTagged,
                 condition,
@@ -588,7 +595,7 @@ public class DcbRepository : IDcbRepository
         foreach (var item in condition.FailIfEventsMatch.Items)
         {
             if (item.Tags is { Count: > 0 })
-                WarnOnQueriedTags(item.Tags);
+                WarnOnQueriedTags(item.Tags.Select(static t => t.ToString()));
         }
     }
 
@@ -632,44 +639,55 @@ public class DcbRepository : IDcbRepository
 
             if (item.Types is not null && item.Types.Any(t => t is null))
                 throw new ArgumentException("A decision query event type cannot be null.", nameof(query));
-            if (item.Tags is not null && item.Tags.Any(t => t is null))
-                throw new ArgumentException("A decision query tag cannot be null.", nameof(query));
+            if (item.Tags is not null && item.Tags.Any(static t => t.IsDefault))
+                throw new ArgumentException("A decision query tag cannot be empty. Build tags with Tag.Create or Tag.Parse.", nameof(query));
         }
 
-        if (!_eventSourcingOptions.EnforceDcbTenantIsolation)
-            return query;
-
-        if (query.Items.Any(item =>
-                item.Tags?.Any(t => t.StartsWith("tenant:", StringComparison.OrdinalIgnoreCase)) == true))
-            return query;
-
-        var tenantId = _tenantContextProvider.GetTenantId();
-        if (tenantId is null)
+        var result = query;
+        if (_eventSourcingOptions.EnforceDcbTenantIsolation
+            && !query.Items.Any(item => item.Tags?.Any(IsTenantTag) == true))
         {
-            throw new InvalidOperationException(
-                "DCB tenant isolation is enforced, but no tenant tag was provided and ITenantContextProvider did not return a tenant ID. " +
-                "Either provide a tenant tag in the format 'tenant:{id}' or ensure ITenantContextProvider is properly configured.");
-        }
-
-        var tenantTag = $"tenant:{tenantId}";
-        var cloned = new QueryItem[query.Items.Count];
-        for (var i = 0; i < query.Items.Count; i++)
-        {
-            var item = query.Items[i];
-            var tags = item.Tags is { Count: > 0 }
-                ? item.Tags.Append(tenantTag).ToArray()
-                : new[] { tenantTag };
-            cloned[i] = new QueryItem
+            var tenantId = _tenantContextProvider.GetTenantId();
+            if (tenantId is null)
             {
-                Types = item.Types is { Count: > 0 } ? item.Types.ToArray() : item.Types,
-                Tags = tags
-            };
+                throw new InvalidOperationException(
+                    "DCB tenant isolation is enforced, but no tenant tag was provided and ITenantContextProvider did not return a tenant ID. " +
+                    "Either provide a tenant tag in the format 'tenant:{id}' or ensure ITenantContextProvider is properly configured.");
+            }
+
+            var tenantTag = Tag.Create("tenant", tenantId);
+            var cloned = new QueryItem[query.Items.Count];
+            for (var i = 0; i < query.Items.Count; i++)
+            {
+                var item = query.Items[i];
+                var tags = item.Tags is { Count: > 0 }
+                    ? item.Tags.Append(tenantTag).ToArray()
+                    : new[] { tenantTag };
+                cloned[i] = new QueryItem
+                {
+                    Types = item.Types is { Count: > 0 } ? item.Types.ToArray() : item.Types,
+                    Tags = tags
+                };
+            }
+
+            if (_logger is not null)
+                DcbRepositoryLog.TenantTagInjected(_logger, tenantId);
+
+            result = query.AllTenants
+                ? Query.ForAllTenants(cloned)
+                : query.TenantId is not null
+                    ? Query.FromItems(cloned).ForTenant(query.TenantId)
+                    : Query.FromItems(cloned);
         }
 
-        if (_logger is not null)
-            DcbRepositoryLog.TenantTagInjected(_logger, tenantId);
+        if (_options.Tenancy == Tenancy.Shared && result.TenantId is null && !result.AllTenants)
+        {
+            var tenantId = _tenantContextProvider.GetTenantId();
+            if (!string.IsNullOrWhiteSpace(tenantId))
+                result = result.ForTenant(tenantId);
+        }
 
-        return Query.FromItems(cloned);
+        return result;
     }
 
     /// <summary>
@@ -684,8 +702,9 @@ public class DcbRepository : IDcbRepository
                 continue;
             foreach (var tag in item.Tags)
             {
-                if (!tags.Contains(tag))
-                    tags.Add(tag);
+                var text = tag.ToString();
+                if (!tags.Contains(text))
+                    tags.Add(text);
             }
         }
 
@@ -695,10 +714,10 @@ public class DcbRepository : IDcbRepository
     /// <summary>
     /// Ensures tags include a tenant tag when DCB tenant isolation is enforced.
     /// </summary>
-    private void EnsureTenantTag(List<string> tags)
+    private void EnsureTenantTag(List<Tag> tags)
     {
         // Check if tags already contain a tenant tag
-        if (tags.Any(t => t.StartsWith("tenant:", StringComparison.OrdinalIgnoreCase)))
+        if (tags.Any(IsTenantTag))
         {
             return; // Tenant tag already present
         }
@@ -708,7 +727,7 @@ public class DcbRepository : IDcbRepository
         if (tenantId != null)
         {
             // Auto-inject tenant tag
-            tags.Add($"tenant:{tenantId}");
+            tags.Add(Tag.Create("tenant", tenantId));
             if (_logger is not null)
                 DcbRepositoryLog.TenantTagInjected(_logger, tenantId);
         }
@@ -720,4 +739,8 @@ public class DcbRepository : IDcbRepository
                 "Either provide a tenant tag in the format 'tenant:{id}' or ensure ITenantContextProvider is properly configured.");
         }
     }
+
+    // The tenant tag key is matched without case, as before typed tags.
+    private static bool IsTenantTag(Tag tag)
+        => string.Equals(tag.Key, "tenant", StringComparison.OrdinalIgnoreCase);
 }

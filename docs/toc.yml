@@ -10,6 +10,8 @@
   href: QUICKSTART.md
 - name: Eventhesis
   href: EVENTHESIS.md
+- name: Build kit
+  href: BUILD_KIT.md
 - name: DI Grammar
   href: DI_GRAMMAR.md
 - name: Extension methods
@@ -28,10 +30,14 @@
   href: SCHEMA_INITIALIZATION.md
 - name: Postgres hosting
   href: POSTGRES_HOSTING.md
-- name: Postgres partitions and tenants
-  href: POSTGRES_PARTITIONS.md
+- name: Position ranges
+  href: POSITION_RANGES.md
+- name: SQL Server tables
+  href: SQL_SERVER_TABLES.md
 - name: Stream IDs
   href: STREAM_IDS.md
+- name: Tenancy
+  href: TENANCY.md
 - name: Tagging
   href: TAGGING.md
 - name: DCB

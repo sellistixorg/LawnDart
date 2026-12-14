@@ -19,7 +19,7 @@ To work from this repository instead, clone it and add project references
 ## 2. Register the host
 
 ```csharp
-services.AddLawnDart(o => o.RequireTenantId = false);
+services.AddLawnDart(o => o.Tenancy = Tenancy.Single);
 var ctx = services.AddBoundedContext("default");
 ctx.UseInMemory();
 ctx.WithEventTypes<CounterCreated>();
@@ -42,12 +42,12 @@ A durable store keeps the same context name and swaps the registration.
 Postgres 15 or newer:
 
 ```csharp
-services.AddLawnDart(o => o.RequireTenantId = false);
+services.AddLawnDart(o => o.Tenancy = Tenancy.Single);
 var ctx = services.AddBoundedContext("default");
 ctx.UsePostgres(o =>
 {
     o.ConnectionString = connectionString;
-    o.RequireTenantId = false;
+    o.Tenancy = Tenancy.Single;
 });
 ctx.WithEventTypes<CounterCreated>();
 ```
@@ -88,10 +88,10 @@ public sealed class CounterState : IState
 public sealed class Counter : AggregateRoot<CounterState>
 {
     public void Handle(CreateCounterCommand create) =>
-        Apply(new CounterCreated(Guid.NewGuid(), DateTime.UtcNow, create.CounterId));
+        Apply(new CounterCreated(Guid.CreateVersion7(), DateTime.UtcNow, create.CounterId));
 
     public void Handle(IncrementCommand increment) =>
-        Apply(new CounterIncremented(Guid.NewGuid(), DateTime.UtcNow, increment.CounterId));
+        Apply(new CounterIncremented(Guid.CreateVersion7(), DateTime.UtcNow, increment.CounterId));
 
     protected override void ApplyEventToState(IEvent @event)
     {
@@ -105,7 +105,7 @@ Build the host, run the commands, and read the state back:
 
 ```csharp
 var services = new ServiceCollection();
-services.AddLawnDart(o => o.RequireTenantId = false);
+services.AddLawnDart(o => o.Tenancy = Tenancy.Single);
 services.AddBoundedContext("default")
     .UseInMemory()
     .WithEventTypes(typeof(CounterCreated), typeof(CounterIncremented));

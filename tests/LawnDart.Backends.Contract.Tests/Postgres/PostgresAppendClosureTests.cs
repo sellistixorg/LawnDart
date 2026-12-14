@@ -20,19 +20,19 @@ public sealed class PostgresAppendClosureTests
         var logger = new ListLogger<PostgresEventStore>();
         var store = (await OpenStoreAsync(postgres.ConnectionString, logger)).Store;
         var warmed = "Order:" + Guid.NewGuid().ToString("N");
-        await store.AppendAsync(warmed, [ContractEvent.Tick()]);
-        Assert.Single(await store.ReadStreamAsync(warmed));
+        await store.AppendAsync(StreamId.Parse(warmed), [ContractEvent.Tick()]);
+        Assert.Single(await store.ReadStreamAsync(StreamId.Parse(warmed)));
 
         await postgres.Container.StopAsync();
         await postgres.Container.StartAsync();
         await WaitUntilAcceptsConnectionsAsync(postgres.ConnectionString);
 
         var stream = "Order:" + Guid.NewGuid().ToString("N");
-        var appended = await store.AppendAsync(stream, [ContractEvent.Tick()]);
-        var read = await store.ReadStreamAsync(stream);
+        var appended = await store.AppendAsync(StreamId.Parse(stream), [ContractEvent.Tick()]);
+        var read = await store.ReadStreamAsync(StreamId.Parse(stream));
         Assert.Single(read);
         Assert.Equal(appended.SequencePositions[0], read[0].SequencePosition);
-        Assert.Single(await store.ReadStreamAsync(warmed));
+        Assert.Single(await store.ReadStreamAsync(StreamId.Parse(warmed)));
         var warnings = logger.Entries.Where(entry =>
             entry.Level == LogLevel.Warning
             && entry.Message.Contains("tried once more", StringComparison.Ordinal)).ToArray();
@@ -56,10 +56,10 @@ public sealed class PostgresAppendClosureTests
         };
 
         var stream = "Order:" + Guid.NewGuid().ToString("N");
-        var ex = await Assert.ThrowsAsync<AppendOutcomeUnknownException>(() => store.AppendAsync(stream, [ContractEvent.Tick()]));
+        var ex = await Assert.ThrowsAsync<AppendOutcomeUnknownException>(() => store.AppendAsync(StreamId.Parse(stream), [ContractEvent.Tick()]));
         Assert.Equal(1, attempts);
         Assert.NotNull(ex.InnerException);
-        Assert.Empty(await store.ReadStreamAsync(stream));
+        Assert.Empty(await store.ReadStreamAsync(StreamId.Parse(stream)));
         Assert.DoesNotContain(
             logger.Entries,
             entry => entry.Message.Contains("tried once more", StringComparison.Ordinal));
@@ -71,16 +71,16 @@ public sealed class PostgresAppendClosureTests
         await using var postgres = await StartPostgresAsync();
         var store = (await OpenStoreAsync(postgres.ConnectionString, logger: null)).Store;
         var stream = "Order:" + Guid.NewGuid().ToString("N");
-        await store.AppendAsync(stream, [ContractEvent.Tick()]);
+        await store.AppendAsync(StreamId.Parse(stream), [ContractEvent.Tick()]);
 
         await postgres.Container.StopAsync();
         await postgres.Container.StartAsync();
         await WaitUntilAcceptsConnectionsAsync(postgres.ConnectionString);
 
         var ex = await Assert.ThrowsAsync<ConcurrencyException>(() =>
-            store.AppendAsync(stream, [ContractEvent.Tick()], expectedVersion: 0));
+            store.AppendAsync(StreamId.Parse(stream), [ContractEvent.Tick()], expectedVersion: 0));
         Assert.Contains("Expected version 0", ex.Message, StringComparison.Ordinal);
-        Assert.Single(await store.ReadStreamAsync(stream));
+        Assert.Single(await store.ReadStreamAsync(StreamId.Parse(stream)));
     }
 
     [Fact]
@@ -92,8 +92,8 @@ public sealed class PostgresAppendClosureTests
         harness.Proxy.Arm();
 
         var stream = "Order:" + Guid.NewGuid().ToString("N");
-        var appended = await opened.Store.AppendAsync(stream, [ContractEvent.Tick()]);
-        var read = await opened.Store.ReadStreamAsync(stream);
+        var appended = await opened.Store.AppendAsync(StreamId.Parse(stream), [ContractEvent.Tick()]);
+        var read = await opened.Store.ReadStreamAsync(StreamId.Parse(stream));
         Assert.Single(read);
         Assert.Equal(appended.SequencePositions[0], read[0].SequencePosition);
         Assert.Equal(1, await CountRowsAsync(harness.DirectConnectionString, opened.SchemaName, stream));
@@ -111,8 +111,8 @@ public sealed class PostgresAppendClosureTests
         harness.Proxy.Arm();
 
         var stream = "Order:" + Guid.NewGuid().ToString("N");
-        var appended = await opened.Store.AppendAsync(stream, [ContractEvent.Tick()]);
-        var read = await opened.Store.ReadStreamAsync(stream);
+        var appended = await opened.Store.AppendAsync(StreamId.Parse(stream), [ContractEvent.Tick()]);
+        var read = await opened.Store.ReadStreamAsync(StreamId.Parse(stream));
         Assert.Single(read);
         Assert.Equal(appended.SequencePositions[0], read[0].SequencePosition);
         Assert.True(harness.Proxy.DidPoison);
@@ -129,10 +129,10 @@ public sealed class PostgresAppendClosureTests
         var opened = await OpenStoreAsync(harness.ProxyConnectionString, logger: null);
         var stream = "Order:" + Guid.NewGuid().ToString("N");
         harness.Proxy.Arm(appendsToForwardFirst: 1);
-        await opened.Store.AppendAsync(stream, [ContractEvent.Tick()]);
+        await opened.Store.AppendAsync(StreamId.Parse(stream), [ContractEvent.Tick()]);
 
-        var appended = await opened.Store.AppendAsync(stream, [ContractEvent.Tick()], expectedVersion: 1);
-        var read = await opened.Store.ReadStreamAsync(stream);
+        var appended = await opened.Store.AppendAsync(StreamId.Parse(stream), [ContractEvent.Tick()], expectedVersion: 1);
+        var read = await opened.Store.ReadStreamAsync(StreamId.Parse(stream));
         Assert.Equal(2, read.Count);
         Assert.Equal(appended.SequencePositions[0], read[1].SequencePosition);
         Assert.Equal(2, appended.LastStreamVersion);
@@ -147,8 +147,8 @@ public sealed class PostgresAppendClosureTests
         harness.Proxy.Arm();
 
         var stream = "Order:" + Guid.NewGuid().ToString("N");
-        var appended = await opened.Store.AppendAsync(stream, [ContractEvent.Tick()]);
-        var read = await opened.Store.ReadStreamAsync(stream);
+        var appended = await opened.Store.AppendAsync(StreamId.Parse(stream), [ContractEvent.Tick()]);
+        var read = await opened.Store.ReadStreamAsync(StreamId.Parse(stream));
         Assert.Single(read);
         Assert.Equal(appended.SequencePositions[0], read[0].SequencePosition);
         Assert.Equal(1, await CountRowsAsync(harness.DirectConnectionString, opened.SchemaName, stream));
@@ -162,8 +162,8 @@ public sealed class PostgresAppendClosureTests
         harness.Proxy.Arm();
 
         var stream = "Order:" + Guid.NewGuid().ToString("N");
-        var appended = await opened.Store.AppendAsync(stream, [ContractEvent.Tick()]);
-        var read = await opened.Store.ReadStreamAsync(stream);
+        var appended = await opened.Store.AppendAsync(StreamId.Parse(stream), [ContractEvent.Tick()]);
+        var read = await opened.Store.ReadStreamAsync(StreamId.Parse(stream));
         Assert.Single(read);
         Assert.Equal(appended.SequencePositions[0], read[0].SequencePosition);
         Assert.True(harness.Proxy.DidPoison);
@@ -178,8 +178,8 @@ public sealed class PostgresAppendClosureTests
         harness.Proxy.Arm();
 
         var stream = "Order:" + Guid.NewGuid().ToString("N");
-        var appended = await opened.Store.AppendAsync(stream, [ContractEvent.Tick()]);
-        var read = await opened.Store.ReadStreamAsync(stream);
+        var appended = await opened.Store.AppendAsync(StreamId.Parse(stream), [ContractEvent.Tick()]);
+        var read = await opened.Store.ReadStreamAsync(StreamId.Parse(stream));
         Assert.Single(read);
         Assert.Equal(appended.SequencePositions[0], read[0].SequencePosition);
         Assert.True(harness.Proxy.DidPoison);
@@ -193,7 +193,7 @@ public sealed class PostgresAppendClosureTests
         var opened = await OpenStoreAsync(harness.ProxyConnectionString, logger: null);
         harness.Proxy.Arm();
 
-        var tag = "own-" + Guid.NewGuid().ToString("N");
+        var tag = LawnDart.EventStore.Tag.Parse("own:" + Guid.NewGuid().ToString("N"));
         var appended = await opened.Store.AppendAsync(
             [new TaggedEvent(ContractEvent.Tick(), [tag])],
             AppendCondition.FailIfMatches(Query.FromItems(QueryItem.ByTags(tag))));
@@ -201,69 +201,87 @@ public sealed class PostgresAppendClosureTests
         Assert.Single(read.Events);
         Assert.Equal(appended.SequencePositions[0], read.Events[0].SequencePosition);
         Assert.Equal(-1, appended.LastStreamVersion);
-        Assert.Equal(1, await CountTaggedRowsAsync(harness.DirectConnectionString, opened.SchemaName, tag));
+        Assert.Equal(1, await CountTaggedRowsAsync(harness.DirectConnectionString, opened.SchemaName, tag.ToString()));
     }
 
     [Theory]
-    [InlineData(PostgresClosureProxy.Mode.BeforeAppendReachesServer)]
-    [InlineData(PostgresClosureProxy.Mode.AfterCommit)]
-    public async Task ForeignEventId_Closure_DoesNotReturnTheOtherStream(PostgresClosureProxy.Mode mode)
+    [InlineData(PostgresClosureProxy.Mode.BeforeAppendReachesServer, false)]
+    [InlineData(PostgresClosureProxy.Mode.AfterCommit, false)]
+    [InlineData(PostgresClosureProxy.Mode.DropReply, false)]
+    [InlineData(PostgresClosureProxy.Mode.AfterCommit, true)]
+    public async Task ForeignEventId_Closure_SavesOnce_AndDoesNotReturnTheOtherStream(PostgresClosureProxy.Mode mode, bool outbox)
     {
         await using var harness = await StartProxiedPostgresAsync(mode);
-        var opened = await OpenStoreAsync(harness.ProxyConnectionString, logger: null);
+        var opened = await OpenStoreAsync(harness.ProxyConnectionString, logger: null, enableOutbox: outbox);
         var id = Guid.NewGuid();
-        var envelope = Envelope(id);
+        var envelope = Notice(Envelope(id), outbox);
         var held = "Order:" + Guid.NewGuid().ToString("N");
         var other = "Order:" + Guid.NewGuid().ToString("N");
-        await opened.Store.AppendAsync(held, [envelope]);
+        var first = await opened.Store.AppendAsync(StreamId.Parse(held), [envelope]);
         harness.Proxy.Arm();
 
-        var ex = await Assert.ThrowsAsync<EventAlreadyAppendedException>(() => opened.Store.AppendAsync(other, [envelope]));
-        Assert.Equal(id, ex.EventId);
+        // Event ids are not unique on Postgres, so the same id on another stream is a new event.
+        var second = await opened.Store.AppendAsync(StreamId.Parse(other), [envelope]);
+        Assert.True(second.SequencePositions[0] > first.SequencePositions[0]);
+        Assert.Equal(1, second.LastStreamVersion);
         Assert.Equal(1, await CountRowsAsync(harness.DirectConnectionString, opened.SchemaName, held));
-        Assert.Equal(0, await CountRowsAsync(harness.DirectConnectionString, opened.SchemaName, other));
-    }
-
-    [Fact]
-    public async Task ForeignEventId_DroppedReply_DoesNotReturnTheOtherStream()
-    {
-        await using var harness = await StartProxiedPostgresAsync(PostgresClosureProxy.Mode.DropReply);
-        var opened = await OpenStoreAsync(harness.ProxyConnectionString, logger: null);
-        var id = Guid.NewGuid();
-        var envelope = Envelope(id);
-        var held = "Order:" + Guid.NewGuid().ToString("N");
-        var other = "Order:" + Guid.NewGuid().ToString("N");
-        await opened.Store.AppendAsync(held, [envelope]);
-        harness.Proxy.Arm();
-
-        var ex = await Assert.ThrowsAsync<EventAlreadyAppendedException>(() => opened.Store.AppendAsync(other, [envelope]));
-        Assert.Equal(id, ex.EventId);
-        Assert.Equal(1, await CountRowsAsync(harness.DirectConnectionString, opened.SchemaName, held));
-        Assert.Equal(0, await CountRowsAsync(harness.DirectConnectionString, opened.SchemaName, other));
+        Assert.Equal(1, await CountRowsAsync(harness.DirectConnectionString, opened.SchemaName, other));
+        Assert.Equal(2, await CountEventIdAsync(harness.DirectConnectionString, opened.SchemaName, id));
+        if (outbox)
+            await AssertEventAndOutboxCountsAsync(harness.DirectConnectionString, opened.SchemaName, other, 1);
     }
 
     [Theory]
-    [InlineData(PostgresClosureProxy.Mode.BeforeAppendReachesServer)]
-    [InlineData(PostgresClosureProxy.Mode.AfterCommit)]
-    [InlineData(PostgresClosureProxy.Mode.DropReply)]
-    public async Task ForeignIdPlusNewId_DoesNotSaveTheBatch(PostgresClosureProxy.Mode mode)
+    [InlineData(PostgresClosureProxy.Mode.BeforeAppendReachesServer, false)]
+    [InlineData(PostgresClosureProxy.Mode.AfterCommit, false)]
+    [InlineData(PostgresClosureProxy.Mode.DropReply, false)]
+    [InlineData(PostgresClosureProxy.Mode.AfterCommit, true)]
+    public async Task ForeignIdPlusNewId_SavesTheBatchOnce(PostgresClosureProxy.Mode mode, bool outbox)
     {
         await using var harness = await StartProxiedPostgresAsync(mode);
-        var opened = await OpenStoreAsync(harness.ProxyConnectionString, logger: null);
+        var opened = await OpenStoreAsync(harness.ProxyConnectionString, logger: null, enableOutbox: outbox);
         var heldId = Guid.NewGuid();
         var freshId = Guid.NewGuid();
         var held = "Order:" + Guid.NewGuid().ToString("N");
         var other = "Order:" + Guid.NewGuid().ToString("N");
-        await opened.Store.AppendAsync(held, [Envelope(heldId)]);
+        await opened.Store.AppendAsync(StreamId.Parse(held), [Notice(Envelope(heldId), outbox)]);
         harness.Proxy.Arm();
 
-        var ex = await Assert.ThrowsAsync<EventAlreadyAppendedException>(() =>
-            opened.Store.AppendAsync(other, [Envelope(heldId), Envelope(freshId)]));
-        Assert.Equal(heldId, ex.EventId);
+        var saved = await opened.Store.AppendAsync(
+            StreamId.Parse(other),
+            [Notice(Envelope(heldId), outbox), Notice(Envelope(freshId), outbox)]);
+        Assert.Equal(2, saved.SequencePositions.Count);
+        Assert.Equal(2, saved.LastStreamVersion);
         Assert.Equal(1, await CountRowsAsync(harness.DirectConnectionString, opened.SchemaName, held));
-        Assert.Equal(0, await CountRowsAsync(harness.DirectConnectionString, opened.SchemaName, other));
-        Assert.Equal(0, await CountEventIdAsync(harness.DirectConnectionString, opened.SchemaName, freshId));
+        Assert.Equal(2, await CountRowsAsync(harness.DirectConnectionString, opened.SchemaName, other));
+        Assert.Equal(1, await CountEventIdAsync(harness.DirectConnectionString, opened.SchemaName, freshId));
+        if (outbox)
+            await AssertEventAndOutboxCountsAsync(harness.DirectConnectionString, opened.SchemaName, other, 2);
     }
+
+    [Fact]
+    public async Task SharedMetadataId_InOneBatch_Closure_SavesBothRows()
+    {
+        await using var harness = await StartProxiedPostgresAsync(PostgresClosureProxy.Mode.AfterCommit);
+        var opened = await OpenStoreAsync(harness.ProxyConnectionString, logger: null, enableOutbox: true);
+        var id = Guid.NewGuid();
+        var stream = "Order:" + Guid.NewGuid().ToString("N");
+        harness.Proxy.Arm();
+
+        var saved = await opened.Store.AppendAsync(StreamId.Parse(stream), [
+            Notice(Envelope(id), true),
+            Notice(Envelope(id), true)
+        ]);
+
+        Assert.Equal(2, saved.SequencePositions.Count);
+        Assert.NotEqual(saved.SequencePositions[0], saved.SequencePositions[1]);
+        await AssertEventAndOutboxCountsAsync(harness.DirectConnectionString, opened.SchemaName, stream, 2);
+    }
+
+    private static AppendEvent Notice(AppendEvent envelope, bool outbox)
+        => outbox
+            ? envelope.WithOutbound(new OutboundEvent(envelope.EventType, envelope.Payload, envelope.Metadata))
+            : envelope;
 
     private static async Task<int> CountEventIdAsync(string connectionString, string schema, Guid eventId)
     {
@@ -301,7 +319,7 @@ public sealed class PostgresAppendClosureTests
             {
                 ConnectionString = connectionString,
                 SchemaName = schema,
-                RequireTenantId = false,
+                Tenancy = Tenancy.Single,
                 EnableOutbox = enableOutbox
             },
             logger: logger,
@@ -329,7 +347,7 @@ public sealed class PostgresAppendClosureTests
         await using var command = new NpgsqlCommand(
             $"SELECT count(*) FROM {Quote(schema)}.outbox WHERE stream_id = @id",
             connection);
-        command.Parameters.AddWithValue("id", streamId);
+        command.Parameters.AddWithValue("id", streamId.ToString());
         return Convert.ToInt32(await command.ExecuteScalarAsync());
     }
 
@@ -367,9 +385,16 @@ public sealed class PostgresAppendClosureTests
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
         await using var command = new NpgsqlCommand(
-            $"SELECT count(*) FROM {Quote(schema)}.events WHERE stream_id = @id",
+            $"""
+            SELECT count(*)
+            FROM {Quote(schema)}.events e
+            LEFT JOIN {Quote(schema)}.streams s ON s.stream_key = e.stream_key
+            WHERE s.stream_id = @id
+               OR (e.stream_key = 0 AND (
+                    @id = 'dcb' OR @id LIKE '%:dcb'))
+            """,
             connection);
-        command.Parameters.AddWithValue("id", streamId);
+        command.Parameters.AddWithValue("id", streamId.ToString());
         return Convert.ToInt32(await command.ExecuteScalarAsync());
     }
 
@@ -380,7 +405,7 @@ public sealed class PostgresAppendClosureTests
         await using var command = new NpgsqlCommand(
             $"SELECT count(*) FROM {Quote(schema)}.events WHERE @tag = ANY(tags)",
             connection);
-        command.Parameters.AddWithValue("tag", tag);
+        command.Parameters.AddWithValue("tag", tag.ToString());
         return Convert.ToInt32(await command.ExecuteScalarAsync());
     }
 

@@ -47,16 +47,27 @@ public static class LawnDartPostgresExtensions
 
         var services = builder.Services;
         var contextName = builder.ContextName;
+        var hostOptions = LawnDart.LawnDartNames.ReadOptions(services);
         var options = new PostgresEventStoreOptions
         {
             ContextName = contextName,
             SchemaName = string.Equals(contextName, LawnDart.LawnDartNames.DefaultContextName, StringComparison.Ordinal)
                 ? "lawndart"
                 : contextName,
-            ValidateNames = LawnDart.LawnDartNames.IsFormatCheckEnabled(services)
+            Tenancy = hostOptions.Tenancy,
+            SingleTenantId = hostOptions.SingleTenantId,
+            ValidateNames = hostOptions.ValidateNames
         };
         configure(options);
         options.EnsureValid();
+
+        LawnDart.Sql.ContextSchemaClaims.Claim(
+            services,
+            "Postgres",
+            DatabaseKey(options.ConnectionString),
+            options.SchemaName,
+            contextName,
+            ignoreCase: false);
 
         services.AddKeyedSingleton(contextName, LawnDart.EventSourcing.Context.EventStoreContextMarker.Instance);
         services.TryAddSingleton<IEventSerializer, JsonEventSerializer>();
@@ -68,7 +79,8 @@ public static class LawnDartPostgresExtensions
                 sp.GetService<ILogger<PostgresOutboxWriter>>(),
                 options.SchemaName,
                 options.OutboxClaimLease,
-                options.MigrationConnectionString));
+                options.MigrationConnectionString,
+                options.OutboxSentRetention));
 
         services.AddKeyedSingleton<IEventStore>(contextName, (sp, _) =>
         {
@@ -129,7 +141,7 @@ public static class LawnDartPostgresExtensions
                 // with the context's event types, before any publisher error.
                 var store = sp.GetRequiredKeyedService<IEventStore>(contextName);
                 var outboxWriter = sp.GetRequiredKeyedService<IOutboxWriter>(contextName);
-                return OutboxHost.Create(sp, contextName, outboxWriter, (store as ISignalsNewEvents)?.NewEvents);
+                return OutboxHost.Create(sp, contextName, outboxWriter, (store as ISignalsNewEvents)?.NewEvents, options.OutboxSentRetention);
             });
         }
 
@@ -199,6 +211,21 @@ public static class LawnDartPostgresExtensions
         }
 
         return builder;
+    }
+
+    /// <summary>Host, port, and database of a connection string, for the shared-schema check.</summary>
+    private static string DatabaseKey(string? connectionString)
+    {
+        try
+        {
+            var builder = new Npgsql.NpgsqlConnectionStringBuilder(connectionString);
+            return (builder.Host ?? "").Trim().ToLowerInvariant() + ":" + builder.Port.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                + "/" + (builder.Database ?? "").Trim();
+        }
+        catch (ArgumentException)
+        {
+            return connectionString ?? "";
+        }
     }
 }
 

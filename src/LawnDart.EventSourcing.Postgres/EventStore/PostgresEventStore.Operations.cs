@@ -11,9 +11,56 @@ namespace LawnDart.EventSourcing.Postgres.EventStore;
 
 public sealed partial class PostgresEventStore
 {
-    private readonly record struct AppendWrite(IReadOnlyList<long> Positions, long LastVersion);
+    /// <summary>
+    /// Rows written by one append call. <paramref name="TenantKey"/> is the key the
+    /// function used for <paramref name="TenantId"/>, and <paramref name="TagIds"/> holds
+    /// the id the function used for each entry of <paramref name="TagValues"/>. They go
+    /// into the caches only after the append is known to be committed.
+    /// </summary>
+    private readonly record struct AppendWrite(
+        IReadOnlyList<long> Positions,
+        long LastVersion,
+        int? TenantKey,
+        string TenantId,
+        IReadOnlyList<string> TagValues,
+        long?[]? TagIds);
 
-    private readonly record struct Stamp(int Format, int PartitionCount, bool Partitioning);
+    private readonly record struct Stamp(int Format, bool Partitioning, long? PartitionSize);
+
+    /// <summary>
+    /// Fixed for every attempt of one append. Every attempt writes the same time,
+    /// so a read-back after a closed connection finds the rows an earlier attempt saved.
+    /// Every position this append can get is above <see cref="Floor"/>, the newest
+    /// position this store had seen before the first attempt.
+    /// The time is taken when the first attempt builds its statement, as late as it
+    /// can be while still being the same for every attempt.
+    /// </summary>
+    private sealed class AppendStamp(long floor, DateTime? recordedAt = null)
+    {
+        private DateTime? _recordedAt = recordedAt;
+
+        public long Floor { get; } = floor;
+
+        /// <summary>True once an attempt took the time. Before that nothing was sent.</summary>
+        public bool IsFixed => _recordedAt.HasValue;
+
+        /// <summary>The time every attempt writes. Only valid after <see cref="Fix"/>.</summary>
+        public DateTime RecordedAt => _recordedAt ?? throw new InvalidOperationException("The append time was not taken yet.");
+
+        /// <summary>
+        /// Takes the time on the first call and returns the same value after that. It is cut
+        /// to whole microseconds, which is what Postgres stores, so a lookup matches it exactly.
+        /// </summary>
+        public DateTime Fix()
+        {
+            if (_recordedAt is { } fixedAt)
+                return fixedAt;
+            var now = DateTime.UtcNow;
+            var recorded = new DateTime(now.Ticks - (now.Ticks % 10), DateTimeKind.Utc);
+            _recordedAt = recorded;
+            return recorded;
+        }
+    }
 
     internal static NpgsqlDataSource Source(string connectionString)
     {
@@ -30,15 +77,20 @@ public sealed partial class PostgresEventStore
         IReadOnlyList<Guid> eventIds,
         IReadOnlyList<string> eventTypes,
         bool isDcb,
+        AppendStamp stamp,
         CancellationToken cancellationToken)
     {
-        // Retry a closed connection only when no result row was read. That is
-        // the case where the append was not saved. Postgres commits an
-        // autocommit statement when it handles the end of the request, after
-        // the rows are sent, so a closure after a row can follow a real commit.
-        // A transaction pooler can report that closure itself. The second try
-        // reuses these event ids. If that try looks like a conflict, read the
-        // ids back before telling the caller the append failed.
+        // Retry a closed connection only when no result row was read. Postgres
+        // commits an autocommit statement when it handles the end of the request,
+        // after the rows are sent, so a closure after a row can follow a real
+        // commit. A transaction pooler can report a closure itself, after the
+        // commit and before any row. Event ids are not unique, so a second try
+        // would not fail on its own: read this append back first and return it
+        // when it was saved. A first try that commits after that read is saved
+        // twice unless the append has an expected version or a condition, which
+        // the second try then fails. The second try reuses these event ids and
+        // this stamp. If that try looks like a conflict, read the ids back again
+        // before telling the caller the append failed.
         var max = _options.MaxRetryCount;
         var closedConnectionRetried = false;
         for (var attempt = 0; ; attempt++)
@@ -51,9 +103,18 @@ public sealed partial class PostgresEventStore
             {
                 await DelayRetryAsync(attempt, ex.SqlState, ex.MessageText, cancellationToken).ConfigureAwait(false);
             }
+            catch (PostgresException ex) when (attempt < max && IsRangeAttachedMeanwhile(ex))
+            {
+                // Defensive. If an insert ever uses a list of ranges read before another
+                // session attached the range it needs, it fails here having written
+                // nothing, and a new transaction reads the current list. No test reaches
+                // this path today; the filter has its own unit test.
+                await DelayRetryAsync(attempt, ex.SqlState, ex.MessageText, cancellationToken).ConfigureAwait(false);
+            }
             catch (ClosedConnectionBeforeCommitException ex) when (!closedConnectionRetried && !cancellationToken.IsCancellationRequested)
             {
                 closedConnectionRetried = true;
+                // COMMIT was not sent, so the attempt cannot commit.
                 await PrepareClosedConnectionRetryAsync(ex.InnerException ?? ex, cancellationToken).ConfigureAwait(false);
                 attempt--;
             }
@@ -66,12 +127,16 @@ public sealed partial class PostgresEventStore
                 && PostgresConnectionClosure.HasRetryableClosureSqlState(ex))
             {
                 closedConnectionRetried = true;
+                // An autocommit attempt can still commit after the closure was reported.
                 await PrepareClosedConnectionRetryAsync(ex, cancellationToken).ConfigureAwait(false);
+                var read = await ReadBackOrUnknownAsync(streamId, eventIds, eventTypes, stamp, cancellationToken).ConfigureAwait(false);
+                if (read.Kind is AppendReadKind.Match or AppendReadKind.Partial)
+                    return ResolveReadBack(read, isDcb, ex, missingIsUnknown: true);
                 attempt--;
             }
             catch (Exception ex) when (closedConnectionRetried && IsConflictAfterRetry(ex))
             {
-                return await ReturnSavedOrRethrowAsync(streamId, eventIds, eventTypes, isDcb, ex, cancellationToken).ConfigureAwait(false);
+                return await ReturnSavedOrRethrowAsync(streamId, eventIds, eventTypes, isDcb, stamp, ex, cancellationToken).ConfigureAwait(false);
             }
             catch (NpgsqlException ex) when (ex is not PostgresException
                 && attempt < max
@@ -85,18 +150,38 @@ public sealed partial class PostgresEventStore
         }
     }
 
+    /// <summary>
+    /// "No partition of relation ... found for row" on the events or tag table. A check
+    /// constraint failure has the same code but names its constraint.
+    /// </summary>
+    private bool IsRangeAttachedMeanwhile(PostgresException exception)
+        => IsRangeAttachedMeanwhile(exception, _options.UsesPositionPartitions, _options.EventsTableName, _options.EventTagsTableName);
+
+    /// <summary>
+    /// True only for "no partition of relation found for row" (23514 with no constraint
+    /// name) on the events or event tags table while position ranges are on. That error is
+    /// raised during the statement, so the try wrote nothing and a new transaction is safe.
+    /// </summary>
+    internal static bool IsRangeAttachedMeanwhile(PostgresException exception, bool ranges, string eventsTable, string tagsTable)
+        => ranges
+            && exception.SqlState == "23514"
+            && exception.ConstraintName is null
+            && (string.Equals(exception.TableName, eventsTable, StringComparison.Ordinal)
+                || string.Equals(exception.TableName, tagsTable, StringComparison.Ordinal));
+
     private static bool IsConflictAfterRetry(Exception exception)
-        => exception is ConcurrencyException or EventAlreadyAppendedException;
+        => exception is ConcurrencyException;
 
     private async Task<AppendResult> ReturnSavedOrRethrowAsync(
         string streamId,
         IReadOnlyList<Guid> eventIds,
         IReadOnlyList<string> eventTypes,
         bool isDcb,
+        AppendStamp stamp,
         Exception conflict,
         CancellationToken cancellationToken)
     {
-        var read = await ReadBackOrUnknownAsync(streamId, eventIds, eventTypes, cancellationToken).ConfigureAwait(false);
+        var read = await ReadBackOrUnknownAsync(streamId, eventIds, eventTypes, stamp, cancellationToken).ConfigureAwait(false);
         return ResolveReadBack(read, isDcb, conflict, missingIsUnknown: false);
     }
 
@@ -136,10 +221,12 @@ public sealed partial class PostgresEventStore
         IReadOnlyList<Guid> eventIds,
         long? expectedVersion,
         AppendCondition? condition,
+        string? conditionTenant,
         bool isDcb,
+        AppendStamp stamp,
         CancellationToken cancellationToken)
     {
-        var tenant = TenantKey.ForStream(streamId);
+        var tenant = TenantKey.ForStream(streamId, _options.Tenancy, _options.SingleTenantId);
         var payloads = new string?[envelopes.Count];
         var binaries = new byte[]?[envelopes.Count];
         var metadata = new string?[envelopes.Count];
@@ -149,6 +236,7 @@ public sealed partial class PostgresEventStore
         var tagOrds = new List<int>();
         var tagValues = new List<string>();
         var streamTags = new HashSet<string>(StringComparer.Ordinal);
+        var eventTags = new HashSet<Tag>();
 
         for (var i = 0; i < envelopes.Count; i++)
         {
@@ -162,18 +250,29 @@ public sealed partial class PostgresEventStore
             payloads[i] = json;
             binaries[i] = binary;
             metadata[i] = MetadataJson(envelope.Metadata);
+            eventTags.Clear();
             foreach (var tag in envelope.Tags)
             {
-                if (string.IsNullOrEmpty(tag))
+                if (tag.IsDefault || !eventTags.Add(tag))
                     continue;
                 tagOrds.Add(i + 1);
-                tagValues.Add(tag);
-                streamTags.Add(tag);
+                tagValues.Add(tag.ToString());
+                streamTags.Add(tag.ToString());
             }
         }
 
         BuildLocks(envelopes, condition, out var lockTags, out var lockModes, out var lockStore);
         BuildCondition(condition, out var check, out var all, out var after, out var itemCount, out var typeItems, out var typeCond, out var tagItems, out var tagCond, out var itemsWithTypes, out var itemsWithTags);
+
+        // Ids this process already knows. A null entry means the function looks the
+        // tag up by text. The function checks every id it is given against the
+        // registry, so a stale id is never used.
+        var tenantKey = _tenants.FindKey(tenant);
+        var tagValueArray = tagValues.ToArray();
+        var streamTagArray = streamTags.ToArray();
+        var tagIds = KnownTagIds(tenantKey, tagValueArray);
+        var streamTagIds = KnownTagIds(tenantKey, streamTagArray);
+        var tagCondIds = KnownTagIds(conditionTenant is null ? null : _tenants.FindKey(conditionTenant), tagCond);
         // The stored function returns one row per event, in batch order. The outbox
         // insert stays in this statement and joins those rows by batch position, so
         // only envelopes that carry Outbound get a row. The function body and the
@@ -225,12 +324,12 @@ public sealed partial class PostgresEventStore
 
         var call = $"""
             {_names.Append}(
-                @stream_id, @tenant_id, @expected, @is_dcb, @aggregate_type, @aggregate_id,
+                @stream_id, @tenant_id, @tenant_key, @expected, @is_dcb, @aggregate_type, @aggregate_id,
                 @event_ids, @type_ids, @schema_versions, @codec_ids, @data, @bdata, @metadata,
-                @tag_ords, @tag_values, @stream_tags, @partition_hash, @recorded_at, @notify, @notify_channel,
+                @tag_ords, @tag_values, @tag_ids, @stream_tags, @stream_tag_ids, @partition_hash, @recorded_at, @notify, @notify_channel,
                 @lock_tags, @lock_modes, @lock_store, @store_lock_key,
-                @check_condition, @condition_all, @condition_after, @item_count,
-                @type_items, @type_ids_cond, @tag_items, @tag_values_cond, @items_with_types, @items_with_tags)
+                @check_condition, @condition_all, @condition_tenant, @condition_after, @item_count,
+                @type_items, @type_ids_cond, @tag_items, @tag_values_cond, @tag_ids_cond, @items_with_types, @items_with_tags, @partition_limit)
             """;
         // One statement. MATERIALIZED runs the original function once. The outbox
         // insert is in that same statement, so a rollback removes both. An older
@@ -238,14 +337,15 @@ public sealed partial class PostgresEventStore
         var sql = writeOutbox
             ? $"""
             WITH r AS MATERIALIZED (
-                SELECT src.global_position, src.version, src.ord
-                FROM {call} WITH ORDINALITY AS src(global_position, version, ord)
+                SELECT src.global_position, src.version, src.assigned_tenant_key, src.assigned_tag_ids, src.ord
+                FROM {call} WITH ORDINALITY AS src(global_position, version, assigned_tenant_key, assigned_tag_ids, ord)
             ),
             written AS (
                 INSERT INTO {_names.Outbox} (
-                    id, event_type, schema_version, codec_id, payload, metadata,
-                    created_at, attempts, stream_id, sequence_position)
+                    global_position, event_id, event_type, schema_version, codec_id, payload, metadata,
+                    created_at, attempts, stream_id)
                 SELECT
+                    r.global_position,
                     u.event_id,
                     u.event_type,
                     u.schema_version,
@@ -254,33 +354,33 @@ public sealed partial class PostgresEventStore
                     coalesce(u.metadata, {emptyJson}),
                     @recorded_at,
                     0,
-                    @stream_id,
-                    r.global_position
+                    @stream_id
                 FROM r
                 JOIN unnest(
                     @outbox_ords, @outbox_event_ids, @event_type_names, @outbox_schema_versions,
                     @outbox_codec_ids, @outbox_payloads, @outbox_metadata
                 ) AS u(ord, event_id, event_type, schema_version, codec_id, payload, metadata)
                     ON u.ord = r.ord
-                RETURNING sequence_position
+                RETURNING global_position
             )
-            SELECT r.global_position, r.version
+            SELECT r.global_position, r.version, r.assigned_tenant_key, r.assigned_tag_ids
             FROM r
             WHERE (SELECT count(*) FROM written) >= 0
             ORDER BY r.ord
             """
             : $"""
-            SELECT global_position, version
+            SELECT global_position, version, assigned_tenant_key, assigned_tag_ids
             FROM {call}
             """;
         var command = new NpgsqlCommand(sql, connection, transaction);
         await using var commandDisposal = command.ConfigureAwait(false);
         command.Parameters.Add(new NpgsqlParameter("stream_id", streamId));
         command.Parameters.Add(new NpgsqlParameter("tenant_id", tenant));
+        command.Parameters.Add(new NpgsqlParameter("tenant_key", NpgsqlDbType.Integer) { Value = (object?)tenantKey ?? DBNull.Value });
         command.Parameters.Add(new NpgsqlParameter("expected", NpgsqlDbType.Bigint) { Value = (object?)expectedVersion ?? DBNull.Value });
         command.Parameters.Add(new NpgsqlParameter("is_dcb", isDcb));
-        command.Parameters.Add(new NpgsqlParameter("aggregate_type", StreamIdParser.ExtractAggregateType(streamId)));
-        var aggregateId = StreamIdParser.ExtractAggregateId(streamId);
+        command.Parameters.Add(new NpgsqlParameter("aggregate_type", StreamIdText.AggregateType(streamId)));
+        var aggregateId = StreamIdText.AggregateId(streamId);
         command.Parameters.Add(new NpgsqlParameter("aggregate_id", NpgsqlDbType.Uuid) { Value = (object?)aggregateId ?? DBNull.Value });
         command.Parameters.Add(new NpgsqlParameter("event_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { Value = eventIds.ToArray() });
         command.Parameters.Add(new NpgsqlParameter("type_ids", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = typeIds });
@@ -290,10 +390,12 @@ public sealed partial class PostgresEventStore
         command.Parameters.Add(new NpgsqlParameter("bdata", NpgsqlDbType.Array | NpgsqlDbType.Bytea) { Value = binaries });
         command.Parameters.Add(new NpgsqlParameter("metadata", NpgsqlDbType.Array | NpgsqlDbType.Jsonb) { Value = metadata });
         command.Parameters.Add(new NpgsqlParameter("tag_ords", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = tagOrds.ToArray() });
-        command.Parameters.Add(new NpgsqlParameter("tag_values", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = tagValues.ToArray() });
-        command.Parameters.Add(new NpgsqlParameter("stream_tags", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = streamTags.ToArray() });
+        command.Parameters.Add(new NpgsqlParameter("tag_values", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = tagValueArray });
+        command.Parameters.Add(new NpgsqlParameter("tag_ids", NpgsqlDbType.Array | NpgsqlDbType.Bigint) { Value = tagIds });
+        command.Parameters.Add(new NpgsqlParameter("stream_tags", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = streamTagArray });
+        command.Parameters.Add(new NpgsqlParameter("stream_tag_ids", NpgsqlDbType.Array | NpgsqlDbType.Bigint) { Value = streamTagIds });
         command.Parameters.Add(new NpgsqlParameter("partition_hash", PartitionHashUtility.GetDeterministicHashCode(streamId)));
-        command.Parameters.Add(new NpgsqlParameter("recorded_at", NpgsqlDbType.TimestampTz) { Value = DateTime.UtcNow });
+        command.Parameters.Add(new NpgsqlParameter("recorded_at", NpgsqlDbType.TimestampTz) { Value = stamp.Fix() });
         command.Parameters.Add(new NpgsqlParameter("notify", _options.NotifyOnAppend));
         command.Parameters.Add(new NpgsqlParameter("notify_channel", _names.NotifyChannel));
         command.Parameters.Add(new NpgsqlParameter("lock_tags", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = lockTags });
@@ -302,14 +404,17 @@ public sealed partial class PostgresEventStore
         command.Parameters.Add(new NpgsqlParameter("store_lock_key", _names.Schema + ":store"));
         command.Parameters.Add(new NpgsqlParameter("check_condition", check));
         command.Parameters.Add(new NpgsqlParameter("condition_all", all));
+        command.Parameters.Add(new NpgsqlParameter("condition_tenant", NpgsqlDbType.Text) { Value = (object?)conditionTenant ?? DBNull.Value });
         command.Parameters.Add(new NpgsqlParameter("condition_after", NpgsqlDbType.Bigint) { Value = (object?)after ?? DBNull.Value });
         command.Parameters.Add(new NpgsqlParameter("item_count", itemCount));
         command.Parameters.Add(new NpgsqlParameter("type_items", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = typeItems });
         command.Parameters.Add(new NpgsqlParameter("type_ids_cond", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = typeCond });
         command.Parameters.Add(new NpgsqlParameter("tag_items", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = tagItems });
         command.Parameters.Add(new NpgsqlParameter("tag_values_cond", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = tagCond });
+        command.Parameters.Add(new NpgsqlParameter("tag_ids_cond", NpgsqlDbType.Array | NpgsqlDbType.Bigint) { Value = tagCondIds });
         command.Parameters.Add(new NpgsqlParameter("items_with_types", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = itemsWithTypes });
         command.Parameters.Add(new NpgsqlParameter("items_with_tags", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = itemsWithTags });
+        command.Parameters.Add(new NpgsqlParameter("partition_limit", NpgsqlDbType.Bigint) { Value = PartitionLimitParameter() });
         if (writeOutbox)
         {
             command.Parameters.Add(new NpgsqlParameter("outbox_ords", NpgsqlDbType.Array | NpgsqlDbType.Integer) { Value = outboxOrds });
@@ -335,6 +440,8 @@ public sealed partial class PostgresEventStore
             {
                 var positions = new List<long>(envelopes.Count);
                 long lastVersion = -1;
+                int? assignedTenantKey = null;
+                long?[]? assignedTagIds = null;
                 if (AfterAppendStatement is { } afterStatement)
                     await afterStatement(cancellationToken).ConfigureAwait(false);
                 while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -342,9 +449,16 @@ public sealed partial class PostgresEventStore
                     rowsRead++;
                     positions.Add(reader.GetInt64(0));
                     lastVersion = reader.GetInt64(1);
+                    if (rowsRead == 1)
+                    {
+                        if (!reader.IsDBNull(2))
+                            assignedTenantKey = reader.GetInt32(2);
+                        if (!reader.IsDBNull(3))
+                            assignedTagIds = reader.GetFieldValue<long?[]>(3);
+                    }
                 }
 
-                return new AppendWrite(positions, lastVersion);
+                return new AppendWrite(positions, lastVersion, assignedTenantKey, tenant, tagValueArray, assignedTagIds);
             }
             catch (OperationCanceledException ex)
             {
@@ -368,7 +482,7 @@ public sealed partial class PostgresEventStore
         }
         catch (PostgresException ex)
         {
-            throw MapAppendError(ex, expectedVersion, condition?.After, _options.OutboxTableName);
+            throw MapAppendError(ex, expectedVersion, condition?.After);
         }
         catch (AppendStatementSentException)
         {
@@ -397,17 +511,8 @@ public sealed partial class PostgresEventStore
     private static Exception MapAppendError(
         PostgresException exception,
         long? expectedVersion,
-        long? conditionAfter,
-        string outboxTable)
+        long? conditionAfter)
     {
-        if (exception.Hint == "event_already_appended" && Guid.TryParse(exception.Detail, out var eventId))
-            return new EventAlreadyAppendedException(eventId);
-
-        if (exception.SqlState == "23505"
-            && OutboxKeyViolation(exception, outboxTable)
-            && TryReadDuplicateKey(exception.Detail, out var duplicateId))
-            return new EventAlreadyAppendedException(duplicateId);
-
         if (exception.MessageText == "condition")
         {
             return new ConcurrencyException(
@@ -452,24 +557,6 @@ public sealed partial class PostgresEventStore
         return (expected, actual);
     }
 
-    private static bool OutboxKeyViolation(PostgresException exception, string outboxTable)
-        => string.Equals(exception.TableName, outboxTable, StringComparison.Ordinal)
-           || string.Equals(exception.ConstraintName, outboxTable + "_pkey", StringComparison.Ordinal);
-
-    private static bool TryReadDuplicateKey(string? detail, out Guid eventId)
-    {
-        eventId = default;
-        if (string.IsNullOrEmpty(detail))
-            return false;
-
-        var open = detail.LastIndexOf('(');
-        var close = detail.LastIndexOf(')');
-        if (open < 0 || close <= open)
-            return false;
-
-        return Guid.TryParse(detail[(open + 1)..close], out eventId);
-    }
-
     private void BuildLocks(
         IReadOnlyList<AppendEvent> envelopes,
         AppendCondition? condition,
@@ -487,8 +574,8 @@ public sealed partial class PostgresEventStore
 
         foreach (var tag in envelopes.SelectMany(envelope => envelope.Tags))
         {
-            if (!string.IsNullOrEmpty(tag) && !exclusive.Contains(tag))
-                shared.Add(tag);
+            if (!tag.IsDefault && !exclusive.Contains(tag.ToString()))
+                shared.Add(tag.ToString());
         }
 
         if (exclusive.Count + shared.Count > _options.AdvisoryLockTagThreshold)
@@ -519,7 +606,7 @@ public sealed partial class PostgresEventStore
 
         foreach (var item in condition.FailIfEventsMatch.Items)
         {
-            if (item.Tags is not { Count: > 0 } || item.Tags.All(string.IsNullOrEmpty))
+            if (item.Tags is not { Count: > 0 } || item.Tags.All(static t => t.IsDefault))
                 return true;
         }
 
@@ -535,8 +622,8 @@ public sealed partial class PostgresEventStore
                 continue;
             foreach (var tag in item.Tags)
             {
-                if (!string.IsNullOrEmpty(tag))
-                    tags.Add(tag);
+                if (!tag.IsDefault)
+                    tags.Add(tag.ToString());
             }
         }
 
@@ -619,12 +706,13 @@ public sealed partial class PostgresEventStore
             if (item.Tags is { Count: > 0 })
             {
                 withTags.Add(number);
+                var itemTags = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var tag in item.Tags)
                 {
-                    if (string.IsNullOrEmpty(tag))
+                    if (tag.IsDefault || !itemTags.Add(tag.ToString()))
                         continue;
                     tagsI.Add(number);
-                    tagsV.Add(tag);
+                    tagsV.Add(tag.ToString());
                 }
             }
         }
@@ -690,7 +778,10 @@ public sealed partial class PostgresEventStore
         }
 
         if (newest >= 0)
+        {
             PublishSignal(newest);
+            KeepRangesAhead(newest);
+        }
     }
 
     /// <summary>
@@ -699,6 +790,7 @@ public sealed partial class PostgresEventStore
     /// </summary>
     internal void PublishSignal(long position)
     {
+        NoteHead(position);
         if (!PublishNewEventsSignal || position < 0)
             return;
 
@@ -745,93 +837,109 @@ public sealed partial class PostgresEventStore
     {
         None,
         Partial,
-        Elsewhere,
         Match
     }
 
-    private readonly record struct CommittedAppendRead(AppendReadKind Kind, AppendResult? Result, Guid ForeignEventId);
+    private readonly record struct CommittedAppendRead(AppendReadKind Kind, AppendResult? Result);
 
-    private readonly record struct StoredAppendRow(string StreamId, long Position, long Version, string EventType);
+    private readonly record struct StoredAppendRow(Guid EventId, string StreamId, long Position, long Version, string EventType);
 
     private async Task<CommittedAppendRead> ReadCommittedAppendAsync(
         string streamId,
         IReadOnlyList<Guid> eventIds,
         IReadOnlyList<string> eventTypes,
+        AppendStamp stamp,
         CancellationToken cancellationToken)
     {
         if (FailAppendReadBack)
             throw new NpgsqlException("read-back failed");
 
-        if (eventIds.Count == 0)
-            return new CommittedAppendRead(AppendReadKind.None, null, Guid.Empty);
+        // No attempt took the time yet, so no statement was sent.
+        if (eventIds.Count == 0 || !stamp.IsFixed)
+            return new CommittedAppendRead(AppendReadKind.None, null);
 
-        // The event id is unique for a tenant, so the row is that id's only row.
-        // A match also requires this stream and this event name. An id saved on
-        // another stream is a different append. JSON is stored as jsonb, so the
-        // stored text can differ from the bytes that were sent. A hash of those
-        // bytes would not match the stored value.
-        var tenant = TenantKey.ForStream(streamId);
+        // Event ids are not unique. Every attempt of this append wrote the same time
+        // and got positions above the floor, so the primary key on position and the
+        // time index find its rows without reading older ranges. A match also requires
+        // this stream and this event name. JSON is stored as jsonb, so the stored text
+        // can differ from the bytes that were sent. A hash of those bytes would not
+        // match the stored value.
+        var tenant = TenantKey.ForStream(streamId, _options.Tenancy, _options.SingleTenantId);
+        var tenantKey = await ResolveTenantKeyAsync(tenant, cancellationToken).ConfigureAwait(false);
+        if (tenantKey is null)
+            return new CommittedAppendRead(AppendReadKind.None, null);
+
         var sql = $"""
-            SELECT e.event_id, e.stream_id, e.global_position, e.version, t.token
+            SELECT e.event_id,
+                   CASE WHEN e.stream_key = 0 THEN NULL ELSE s.stream_id END,
+                   e.global_position, e.version, typ.token, e.tenant_key, e.stream_key
             FROM {_names.Events} e
-            JOIN {_names.Types} t ON t.id = e.event_type_id
-            WHERE e.tenant_id = @tenant AND e.event_id = ANY(@ids)
+            LEFT JOIN {_names.Streams} s ON s.stream_key = e.stream_key
+            JOIN {_names.Types} typ ON typ.id = e.event_type_id
+            WHERE e.recorded_at = @recorded_at
+              AND e.global_position > @floor
+              AND e.tenant_key = @tenant_key
+              AND e.event_id = ANY(@ids)
             """;
         var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var connectionDisposal = connection.ConfigureAwait(false);
         var command = new NpgsqlCommand(sql, connection);
         await using var commandDisposal = command.ConfigureAwait(false);
-        command.Parameters.Add(new NpgsqlParameter("tenant", tenant));
+        command.Parameters.Add(new NpgsqlParameter("recorded_at", NpgsqlDbType.TimestampTz) { Value = stamp.RecordedAt });
+        command.Parameters.Add(new NpgsqlParameter("floor", NpgsqlDbType.Bigint) { Value = stamp.Floor });
+        command.Parameters.Add(new NpgsqlParameter("tenant_key", NpgsqlDbType.Integer) { Value = tenantKey.Value });
         command.Parameters.Add(new NpgsqlParameter("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid) { Value = eventIds.ToArray() });
-        var rows = new Dictionary<Guid, StoredAppendRow>();
+        // Rows are kept in a list, not a dictionary keyed by event id. Two events in
+        // one batch can share an id, and each stored row is matched once, in order,
+        // by id, stream, and event name. A row on another stream, or under another
+        // event name, is a different event and does not match.
+        var rows = new List<StoredAppendRow>();
         var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         await using var readerDisposal = reader.ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
         {
-            rows[reader.GetGuid(0)] = new StoredAppendRow(
-                reader.GetString(1),
+            var storedStream = reader.IsDBNull(1) ? streamId : reader.GetString(1);
+            rows.Add(new StoredAppendRow(
+                reader.GetGuid(0),
+                storedStream,
                 reader.GetInt64(2),
                 reader.GetInt64(3),
-                reader.GetString(4));
+                reader.GetString(4)));
         }
 
         var matches = 0;
-        var elsewhere = 0;
-        Guid foreign = Guid.Empty;
+        var used = new bool[rows.Count];
         var positions = new List<long>(eventIds.Count);
         long version = -1;
         for (var i = 0; i < eventIds.Count; i++)
         {
-            if (!rows.TryGetValue(eventIds[i], out var row))
+            var expectedType = i < eventTypes.Count ? eventTypes[i] : "";
+            var found = -1;
+            for (var j = 0; j < rows.Count; j++)
+            {
+                if (used[j] || rows[j].EventId != eventIds[i])
+                    continue;
+                if (!string.Equals(rows[j].StreamId, streamId, StringComparison.Ordinal)
+                    || !string.Equals(rows[j].EventType, expectedType, StringComparison.Ordinal))
+                    continue;
+                found = j;
+                break;
+            }
+
+            if (found < 0)
                 continue;
 
-            var expectedType = i < eventTypes.Count ? eventTypes[i] : "";
-            if (string.Equals(row.StreamId, streamId, StringComparison.Ordinal)
-                && string.Equals(row.EventType, expectedType, StringComparison.Ordinal))
-            {
-                matches++;
-                positions.Add(row.Position);
-                version = Math.Max(version, row.Version);
-            }
-            else
-            {
-                elsewhere++;
-                if (foreign == Guid.Empty)
-                    foreign = eventIds[i];
-            }
+            used[found] = true;
+            matches++;
+            positions.Add(rows[found].Position);
+            version = Math.Max(version, rows[found].Version);
         }
 
-        var missing = eventIds.Count - matches - elsewhere;
         if (matches == eventIds.Count)
-            return new CommittedAppendRead(AppendReadKind.Match, new AppendResult(positions, null, version), Guid.Empty);
-        // One statement writes the whole batch. An id already stored on another
-        // stream, or under another event name, means none of this call was saved.
-        // Unknown is only when some ids are on this stream and the others are absent.
-        if (elsewhere > 0)
-            return new CommittedAppendRead(AppendReadKind.Elsewhere, null, foreign);
-        if (matches > 0 && missing > 0)
-            return new CommittedAppendRead(AppendReadKind.Partial, null, Guid.Empty);
-        return new CommittedAppendRead(AppendReadKind.None, null, Guid.Empty);
+            return new CommittedAppendRead(AppendReadKind.Match, new AppendResult(positions, null, version));
+        if (matches > 0)
+            return new CommittedAppendRead(AppendReadKind.Partial, null);
+        return new CommittedAppendRead(AppendReadKind.None, null);
     }
 
     private static void EnsureStreamLength(string streamId, string paramName)
@@ -987,6 +1095,87 @@ public sealed partial class PostgresEventStore
         _eventTypes.ReplaceAll(rows.Select(row => (row.Item1, row.Item2)));
     }
 
+    private async Task ReloadTenantCacheAsync(CancellationToken cancellationToken)
+    {
+        var connection = await _dataSource.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await using var connectionDisposal = connection.ConfigureAwait(false);
+        await ReloadTenantCacheAsync(connection, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task ReloadTenantCacheAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
+    {
+        var command = new NpgsqlCommand($"SELECT tenant_key, tenant_id FROM {_names.Tenants}", connection);
+        await using var commandDisposal = command.ConfigureAwait(false);
+        var rows = new List<(int, string)>();
+        var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await using var readerDisposal = reader.ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            rows.Add((reader.GetInt32(0), reader.GetString(1)));
+        _tenants.ReplaceAll(rows.Select(row => (row.Item1, row.Item2)));
+    }
+
+    /// <summary>
+    /// Records the tenant key and tag ids an append used, after that append is
+    /// committed. A rolled-back append never reaches this, so the caches never hold
+    /// a key or id whose row was rolled back.
+    /// </summary>
+    private void RememberCommittedKeys(AppendWrite written)
+    {
+        if (written.TenantKey is not { } key)
+            return;
+        _tenants.Add(key, written.TenantId);
+        if (written.TagIds is not { } ids)
+            return;
+        var count = Math.Min(ids.Length, written.TagValues.Count);
+        for (var i = 0; i < count; i++)
+        {
+            if (ids[i] is { } id)
+                _tagIds.Add(key, written.TagValues[i], id);
+        }
+    }
+
+    /// <summary>
+    /// Cached tag ids for <paramref name="tags"/> in tenant <paramref name="tenantKey"/>,
+    /// with null for each tag this process has not seen, or all nulls when the tenant
+    /// key is not known.
+    /// </summary>
+    private long?[] KnownTagIds(int? tenantKey, string[] tags)
+    {
+        var ids = new long?[tags.Length];
+        if (tenantKey is not { } key)
+            return ids;
+        for (var i = 0; i < tags.Length; i++)
+            ids[i] = _tagIds.FindId(key, tags[i]);
+        return ids;
+    }
+
+    /// <summary>Returns the cached key, reloading the table once on a miss.</summary>
+    private async Task<int?> ResolveTenantKeyAsync(string tenantId, CancellationToken cancellationToken)
+    {
+        var key = _tenants.FindKey(tenantId);
+        if (key is not null)
+            return key;
+        await ReloadTenantCacheAsync(cancellationToken).ConfigureAwait(false);
+        return _tenants.FindKey(tenantId);
+    }
+
+    /// <summary>
+    /// Public stream id for a dynamic consistency boundary event: <c>dcb</c>
+    /// when the tenant is the reserved default, otherwise <c>{tenant}:dcb</c>.
+    /// </summary>
+    private string DcbStreamId(int tenantKey)
+    {
+        if (!_tenants.TryGetId(tenantKey, out var tenantId) || tenantId != TenantKey.DefaultTenant)
+            return tenantId is null ? StreamId.Dcb().ToString() : StreamId.Dcb(tenantId).ToString();
+
+        // Key 0 is the reserved default tenant. In shared tenancy a caller who
+        // set tenant default used the public id default:dcb. In single tenancy
+        // the unprefixed id is dcb.
+        return _options.Tenancy == Tenancy.Shared
+            ? StreamId.Dcb(TenantKey.DefaultTenant).ToString()
+            : StreamId.Dcb().ToString();
+    }
+
     private static async Task ExecuteAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
@@ -1003,14 +1192,16 @@ public sealed partial class PostgresEventStore
         NpgsqlTransaction transaction,
         CancellationToken cancellationToken)
     {
-        var sql = $"SELECT format, partition_count, partitioning FROM {_names.SchemaInfo} WHERE component = 'events'";
+        // partition_size came with format 7. Read it through the row so an older
+        // stamp table without the column is still read and refused cleanly.
+        var sql = $"SELECT s.format, s.partitioning, (to_jsonb(s) ->> 'partition_size')::bigint FROM {_names.SchemaInfo} AS s WHERE s.component = 'events'";
         var command = new NpgsqlCommand(sql, connection, transaction);
         await using var commandDisposal = command.ConfigureAwait(false);
         var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         await using var readerDisposal = reader.ConfigureAwait(false);
         if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             return null;
-        return new Stamp(reader.GetInt32(0), reader.GetInt32(1), reader.GetBoolean(2));
+        return new Stamp(reader.GetInt32(0), reader.GetBoolean(1), reader.IsDBNull(2) ? null : reader.GetInt64(2));
     }
 
     private static async Task<bool> RegclassExistsAsync(

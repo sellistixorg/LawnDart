@@ -36,13 +36,29 @@ null. Pass a `MessageContext`. The default provider does not read
 HTTP leaves inbound causation unset, so the command id is the usual value.
 
 `EnrichEventMetadata` copies those fields onto `EventMetadata`, plus
-`EventId` and `Timestamp` from the `IEvent`. Event business time is the
-event's `Timestamp`, not `UtcNow`. If `CausationId` is still unset at
-enrich (a direct `EnrichEventMetadata` call), it falls back to
-`CorrelationId`.
+`EventId` and `Timestamp` from the `IEvent`. That `Timestamp` is the event's
+own time. The in-memory, SQL Server, and Postgres stores leave it as written.
+They assign the commit time when the event is committed. See
+[Three clocks](#three-clocks). If `CausationId` is still unset at enrich (a
+direct `EnrichEventMetadata` call), it falls back to `CorrelationId`.
 
 Read the stored envelope on `SequencedEvent.Metadata` after
 `ReadStreamAsync`.
+
+## Event ids
+
+A typed append stores `IEvent.Id` as the event id. Create it with
+`Guid.CreateVersion7()`. A version 7 UUID starts with the time it was made, to
+the millisecond, so in text form an id made later sorts after one made earlier.
+
+A raw `IEventLog` append reads `EventId` from the metadata JSON. When the
+metadata has no `EventId`, or the value is not a GUID, the store makes a new
+version 7 id. `new EventMetadata()` also starts with a new version 7 id.
+
+When one metadata `EventId` is copied onto every event in one append, the first
+event keeps it and each later event gets a different id. That id keeps the
+version, the variant and, for version 7, the time of the original, and changes
+the last four bytes. Sending the same metadata again gives the same ids.
 
 ## HTTP headers
 
@@ -66,7 +82,7 @@ A tenant id starts with a letter or digit. Then letters, digits, `.`, `_`, or `-
 
 `FixedTenantContextProvider` checks the id in the constructor. Pass `validateNames: false` when `LawnDartOptions.ValidateNames` is false. `AmbientTenantContextProvider` reads that option when dependency injection constructs it, and `SetTenant` checks the id. An `X-Tenant-Id` header that fails the check returns 400. A missing header is left unset.
 
-`HandleCommandAsync`, a SQL Server append, and an in-memory append check the tenant id when `RequireTenantId` is true. That option defaults to true on `LawnDartOptions`, `SqlServerEventStoreOptions`, and `InMemoryEventStoreOptions`, including a store constructed with `new InMemoryEventStore()`. A missing tenant id throws. `UseInMemory` copies `RequireTenantId` and `ValidateNames` onto the store when it creates the store. Set `RequireTenantId` to false to append without a tenant id. An append whose stream id and event metadata name two different tenant ids throws. That check also runs when `RequireTenantId` is false.
+Stores enforce `Tenancy`. Modes, query scope, and how the option is copied are in [Tenancy](TENANCY.md). `RequireTenantId` remains an obsolete alias: `true` maps to `Shared`, and `false` maps to `Single`.
 
 ## Extra fields
 
@@ -93,7 +109,7 @@ from the auth result (empty on success).
 
 The outbox row is the integration event, not a full copy of the stored
 metadata. It keeps the source event id, tenant, correlation, causation, trace
-id, span id, the source event's business time, and the notice's event name and
+id, span id, the source event's own time (`IEvent.Timestamp`), and the notice's event name and
 schema version. `Custom` holds only `lawndart.source-event-id` and
 `lawndart.source-event-type`. User, network, account, and authorization fields
 stay on the stored event. The row id is the source event id, and that id is
@@ -104,7 +120,8 @@ the message id. See [Outbox pattern](OUTBOX_PATTERN.md).
 The typed session (`EventSession`) stamps `SchemaVersion` from the current
 .NET type onto the stored record and onto a copy of `EventMetadata`.
 `SchemaName` is the event name. A read copies `SchemaVersion` and
-`CommitTimestamp` from the stored record. The stored record is authority.
+`CommitTimestamp` from the stored record. On SQL Server and Postgres,
+`CommitTimestamp` is the `recorded_at` column. The stored record is authority.
 
 See [Event schema versioning](EVENT_SCHEMA_VERSIONING.md).
 
@@ -115,7 +132,7 @@ See [Event schema versioning](EVENT_SCHEMA_VERSIONING.md).
 `GetRequiredService`, which is the last registration.
 
 ```csharp
-services.AddLawnDart(o => o.RequireTenantId = false);
+services.AddLawnDart(o => o.Tenancy = Tenancy.Single);
 services.AddMetadataProvider<HostMetadataProvider>();
 ```
 
@@ -145,14 +162,23 @@ multi-tenant. Registration names are on the
 
 ## Three clocks
 
-Keep these apart. Definitions stay in the [glossary](GLOSSARY.md#event-clocks).
+Definitions stay in the [glossary](GLOSSARY.md#event-clocks).
 
-- **Business time:** `IEvent.Timestamp` and `EventMetadata.Timestamp` after
-  enrich. Time-travel (`toTimestamp`) uses this.
-- **Commit time:** `RecordedEvent.CommitTimestamp`, mirrored onto
-  `EventMetadata.CommitTimestamp` when the session reads the record. Default
-  enrich leaves it null.
-- **Trace:** `TraceId` / `SpanId` (W3C hex). Not a third `DateTime`.
+- **Event time:** `IEvent.Timestamp`. Put the business time on the event.
+  Enrich copies it to `EventMetadata.Timestamp`. A typed append with no
+  metadata does the same. The in-memory, SQL Server, and Postgres stores
+  leave `EventMetadata.Timestamp` as it was written. Time-travel
+  (`toTimestamp`) uses that value.
+- **Commit time:** the store assigns this when the event is committed.
+  The in-memory store sets `RecordedEvent.CommitTimestamp` to
+  `DateTime.UtcNow`. SQL Server writes `DateTime.UtcNow` to `recorded_at`.
+  Postgres writes `DateTime.UtcNow` cut to whole microseconds, and reuses
+  that instant for every retry of the same append. A read copies
+  `recorded_at` to `RecordedEvent.CommitTimestamp`. The session copies that
+  value to `EventMetadata.CommitTimestamp`. Enrich leaves `CommitTimestamp`
+  null.
+- **Trace:** `TraceId` / `SpanId` (W3C hex). The Activity clock is not stored
+  as a third `DateTime`.
 
 ## Related
 

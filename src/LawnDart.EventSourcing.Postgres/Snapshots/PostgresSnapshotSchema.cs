@@ -33,15 +33,13 @@ internal static class PostgresSnapshotSchema
             CREATE SCHEMA IF NOT EXISTS {PgIdentifier.Quote(schema)};
 
             CREATE TABLE IF NOT EXISTS {events} (
-                tenant_id text COLLATE "C" NOT NULL CHECK (tenant_id <> ''),
-                stream_id text COLLATE "C" NOT NULL,
+                stream_key bigint NOT NULL PRIMARY KEY,
                 version bigint NOT NULL,
                 global_position bigint NOT NULL,
                 taken_at timestamptz NOT NULL,
                 state_type text NOT NULL,
                 state_data bytea NOT NULL,
-                checksum char(64) NOT NULL,
-                PRIMARY KEY (tenant_id, stream_id)
+                checksum char(64) NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS {dcb} (

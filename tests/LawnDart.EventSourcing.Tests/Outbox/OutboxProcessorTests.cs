@@ -60,7 +60,7 @@ public class OutboxProcessorTests
 
         Assert.Single(await writer.GetUnprocessedAsync(10));
         Assert.Empty(await writer.GetUnprocessedAsync(10));
-        await writer.RecordFailureAsync(id, "boom");
+        await writer.RecordFailureAsync(1, "boom");
         Assert.Equal(id, Assert.Single(await writer.GetUnprocessedAsync(10)).Id);
     }
 
@@ -230,7 +230,7 @@ public class OutboxProcessorTests
         Assert.Equal(messageId, dead.Id);
         Assert.Null(dead.ProcessedAt);
 
-        Assert.True(await writer.ResetDeadLetteredAsync(messageId));
+        Assert.True(await writer.ResetDeadLetteredAsync(1));
 
         publisher.ShouldFail = false;
         await processor.ProcessBatchPublicAsync(CancellationToken.None);

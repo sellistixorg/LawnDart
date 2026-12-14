@@ -11,7 +11,9 @@ public interface IEvent
     Guid Id { get; }
 
     /// <summary>
-    /// Timestamp when the event occurred.
+    /// Time carried on the event. Put the business time here.
+    /// Enrich copies it to <see cref="LawnDart.Metadata.EventMetadata.Timestamp"/>.
+    /// The store assigns the commit time separately when the event is committed.
     /// </summary>
     DateTime Timestamp { get; }
 }

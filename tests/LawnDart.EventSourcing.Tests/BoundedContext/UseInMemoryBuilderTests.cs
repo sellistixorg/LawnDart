@@ -96,8 +96,8 @@ public class UseInMemoryBuilderTests
         var catalog  = sp.GetRequiredKeyedService<IEventStore>("catalog");
 
         // Append to ordering only
-        await ordering.AppendAsync("acme:Order:1", [new StubEvent(Guid.NewGuid(), DateTime.UtcNow)]);
-        await ordering.AppendAsync("acme:Order:2", [new StubEvent(Guid.NewGuid(), DateTime.UtcNow)]);
+        await ordering.AppendAsync(StreamId.Parse("acme:Order:1"), [new StubEvent(Guid.NewGuid(), DateTime.UtcNow)]);
+        await ordering.AppendAsync(StreamId.Parse("acme:Order:2"), [new StubEvent(Guid.NewGuid(), DateTime.UtcNow)]);
 
         var orderingSeq = await ordering.GetCurrentSequenceAsync();
         var catalogSeq  = await catalog.GetCurrentSequenceAsync();
@@ -172,7 +172,7 @@ public class UseInMemoryBuilderTests
         var store = sp.GetRequiredService<IEventStore>();
 
         var ex = await Assert.ThrowsAsync<ArgumentException>(() =>
-            store.AppendAsync($"default:Order:{Guid.NewGuid()}", [new StubEvent(Guid.NewGuid(), DateTime.UtcNow)]));
+            store.AppendAsync(StreamId.Parse($"default:Order:{Guid.NewGuid()}"), [new StubEvent(Guid.NewGuid(), DateTime.UtcNow)]));
         Assert.Contains("reserved", ex.Message);
     }
 
@@ -182,7 +182,7 @@ public class UseInMemoryBuilderTests
         var services = new ServiceCollection();
         services.AddLawnDart(o =>
         {
-            o.RequireTenantId = true;
+            o.Tenancy = Tenancy.Shared;
             o.ValidateNames = false;
         });
         services.AddBoundedContext("default").UseInMemory().WithEventTypes(typeof(StubEvent));
@@ -191,25 +191,27 @@ public class UseInMemoryBuilderTests
         var streamId = $"default:Order:{Guid.NewGuid()}";
 
         await store.AppendAsync(
-            streamId,
+            StreamId.Parse(streamId),
             [new StubEvent(Guid.NewGuid(), DateTime.UtcNow)],
             metadata: new EventMetadata { TenantId = "default" });
 
-        Assert.Single(await store.ReadStreamAsync(streamId));
+        Assert.Single(await store.ReadStreamAsync(StreamId.Parse(streamId)));
     }
 
     [Fact]
+#pragma warning disable CS0618
     public async Task UseInMemory_RequireTenantIdFalse_AllowsStreamWithoutTenant()
     {
         var services = new ServiceCollection();
         services.AddLawnDart(o => o.RequireTenantId = false);
+#pragma warning restore CS0618
         services.AddBoundedContext("default").UseInMemory().WithEventTypes(typeof(StubEvent));
         await using var sp = services.BuildServiceProvider();
         var store = sp.GetRequiredService<IEventStore>();
 
-        await store.AppendAsync("Order:1", [new StubEvent(Guid.NewGuid(), DateTime.UtcNow)]);
+        await store.AppendAsync(StreamId.Parse("Order:1"), [new StubEvent(Guid.NewGuid(), DateTime.UtcNow)]);
 
-        Assert.Single(await store.ReadStreamAsync("Order:1"));
+        Assert.Single(await store.ReadStreamAsync(StreamId.Parse("Order:1")));
     }
 
     [Fact]
@@ -232,7 +234,7 @@ public class UseInMemoryBuilderTests
     public async Task UseInMemory_EnableOutbox_WritesOnlyDeclaredEvents_AndTheProcessorPublishesThem()
     {
         var services = new ServiceCollection();
-        services.AddLawnDart(o => o.RequireTenantId = false);
+        services.AddLawnDart(o => o.Tenancy = Tenancy.Single);
         services.AddBoundedContext("academy")
             .WithEventTypes(typeof(StubEvent), typeof(QuietEvent))
             .PublishEvents(events => events.Publish<StubEvent>())
@@ -245,7 +247,7 @@ public class UseInMemoryBuilderTests
         var store = provider.GetRequiredKeyedService<IEventStore>("academy");
         var writer = provider.GetRequiredKeyedService<IOutboxWriter>("academy");
         var declared = new StubEvent(Guid.NewGuid(), DateTime.UtcNow);
-        await store.AppendAsync("Order:1", [declared, new QuietEvent(Guid.NewGuid(), DateTime.UtcNow)]);
+        await store.AppendAsync(StreamId.Parse("Order:1"), [declared, new QuietEvent(Guid.NewGuid(), DateTime.UtcNow)]);
 
         var pending = Assert.Single(await writer.GetUnprocessedAsync(10));
         Assert.Equal(declared.Id, pending.Id);
@@ -268,7 +270,7 @@ public class UseInMemoryBuilderTests
     public async Task UseInMemory_OutboxOff_DoesNotRunTranslations()
     {
         var services = new ServiceCollection();
-        services.AddLawnDart(o => o.RequireTenantId = false);
+        services.AddLawnDart(o => o.Tenancy = Tenancy.Single);
         services.AddBoundedContext("academy")
             .WithEventTypes(typeof(StubEvent))
             .PublishEvents(events => events.Translate<StubEvent, BrokenNotice>(_ =>
@@ -278,14 +280,27 @@ public class UseInMemoryBuilderTests
         var store = provider.GetRequiredKeyedService<IEventStore>("academy");
         var id = Guid.NewGuid();
 
-        await store.AppendAsync("Order:1", [new StubEvent(id, DateTime.UtcNow)]);
+        await store.AppendAsync(StreamId.Parse("Order:1"), [new StubEvent(id, DateTime.UtcNow)]);
 
-        Assert.Equal(id, Assert.Single(await store.ReadStreamAsync("Order:1")).Event.Id);
+        Assert.Equal(id, Assert.Single(await store.ReadStreamAsync(StreamId.Parse("Order:1"))).Event.Id);
+    }
+
+    [Fact]
+    public void UseInMemory_RejectsANegativeSentRetention()
+    {
+        var services = new ServiceCollection();
+        services.AddSingleton<IMetadataProvider>(new DefaultMetadataProvider());
+        services.AddSingleton<ITenantContextProvider>(new TestTenantContextProvider(null));
+        services.Configure<LawnDartOptions>(_ => { });
+        var ex = Assert.Throws<ArgumentOutOfRangeException>(() =>
+            services.AddBoundedContext("default").UseInMemory(options =>
+                options.OutboxSentRetention = TimeSpan.FromMilliseconds(-2)));
+        Assert.Equal("OutboxSentRetention", ex.ParamName);
     }
 
     // ── Stubs ──────────────────────────────────────────────────────────────────
-[EventTypeName("use-in-memory-builder-tests.stub-event")]
 
+    [EventTypeName("use-in-memory-builder-tests.stub-event")]
     private sealed record StubEvent(Guid Id, DateTime Timestamp) : IEvent;
 
     [EventTypeName("use-in-memory-builder-tests.quiet-event")]

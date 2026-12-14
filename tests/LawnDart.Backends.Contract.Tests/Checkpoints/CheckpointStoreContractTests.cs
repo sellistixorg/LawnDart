@@ -78,6 +78,18 @@ public abstract class CheckpointStoreContractTests : BackendContractSuite
     }
 
     [ContractFact]
+    public async Task Delete_ThenSave_StartsAgainFromTheNewPosition()
+    {
+        SkipUnless(Cap.HasProjectionStores, "This backend does not have view and checkpoint stores yet.");
+        var checkpoints = (await Backend.OpenProjectionStoresAsync(ContractStores.Isolated())).Checkpoints;
+        await checkpoints.SaveCheckpointAsync(Checkpoint("Cart:v1", 0, 8));
+        await checkpoints.DeleteCheckpointAsync("Cart:v1", nodeId: 0);
+        Assert.Null(await checkpoints.GetCheckpointAsync("Cart:v1", 0));
+        await checkpoints.SaveCheckpointAsync(Checkpoint("Cart:v1", 0, 2));
+        Assert.Equal(2, (await checkpoints.GetCheckpointAsync("Cart:v1", 0))!.LastSequencePosition);
+    }
+
+    [ContractFact]
     public async Task Delete_WithoutNode_RemovesEveryNode()
     {
         SkipUnless(Cap.HasProjectionStores, "This backend does not have view and checkpoint stores yet.");

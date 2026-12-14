@@ -3,7 +3,7 @@
 Register event stores and Lightweight projections through a **named bounded context**.
 
 ```csharp
-services.AddLawnDart(o => { o.RequireTenantId = false; });
+services.AddLawnDart(o => { o.Tenancy = Tenancy.Single; });
 services.AddInMemoryProjectionStores("default"); // before WithProjections (dev/test)
 
 var ctx = services.AddBoundedContext("default")
@@ -41,7 +41,7 @@ A context name matches `LawnDartNames.Pattern`. It starts with a letter or digit
 
 `LawnDartOptions.ValidateNames` defaults to true. Set it to false before `AddBoundedContext` to keep a name that does not match, or to keep a tenant id of `default` in any casing. Call `AddLawnDart` first so the option is visible at registration. A colon in a tenant id is still rejected. An empty tenant id is still rejected.
 
-`AddSqlProjectionStores(contextName, connectionString)` is in `LawnDart.Projections.Lightweight.SqlServer`. It uses `contextName` as the SQL Server schema when you pass no schema. Pass `schemaName: "dbo"` to keep the `dbo` schema. `AddPostgresProjectionStores(contextName, connectionString)` is in `LawnDart.Projections.Lightweight.Postgres`. The `default` context uses schema `lawndart`. Any other context uses its own name. Pass `schemaName` to choose a different schema. The `public` schema is rejected. `AddInMemoryProjectionStores`, `AddTagProvider`, `AddTagFormat`, `MapProjectionQueries`, and `AddProjectionDebugServices` check the same name.
+`AddSqlProjectionStores(contextName, connectionString)` is in `LawnDart.Projections.Lightweight.SqlServer`. The `default` context uses schema `lawndart`. Any other context uses its own name. Pass `schemaName` to choose a different schema, including `dbo`. The single-runner lock is on unless `EnableSingleRunnerLock` is false. `AddPostgresProjectionStores(contextName, connectionString)` is in `LawnDart.Projections.Lightweight.Postgres`. The `default` context uses schema `lawndart`. Any other context uses its own name. Pass `schemaName` to choose a different schema. The `public` schema is rejected. `AddInMemoryProjectionStores`, `AddTagProvider`, `AddTagFormat`, `MapProjectionQueries`, and `AddProjectionDebugServices` check the same name.
 
 Academy is the copy-paste host: `demos/LawnDart.Demo.Academy` (console) and
 `demos/LawnDart.Demo.Academy.WebApi`.
@@ -50,6 +50,6 @@ Academy is the copy-paste host: `demos/LawnDart.Demo.Academy` (console) and
 
 1. **App-facing dispatch** is `ICommandHandler<T>` (HTTP, jobs). The handler's `HandleAsync` loads the entity and calls the repository.
 2. **Aggregates / DCB** declare closed `Handle(TCommand)`. `HandleCommandAsync` is persistence + authorization. The obsolete entity `HandleAsync<TCommand>` switch is not the authoring form.
-3. **Load** with `GetOrCreateAsync<T>(id)` when the stream is `{type}:{guid}` (or `{tenant}:{type}:{guid}`). Use `GetAsync` / `CreateAsync` / `GetOrCreateAsync` with `string streamId` otherwise.
+3. **Load** with `GetOrCreateAsync<T>(id)` when the stream is `{type}:{guid}` (or `{tenant}:{type}:{guid}`). Use `GetAsync` / `CreateAsync` / `GetOrCreateAsync` with a `StreamId` otherwise.
 4. **Projections:** `ProjectionBase<TView>` plus attributes. Multi-stream views implement `IMultiStreamEntityResolver`.
 5. **Stores:** `AddBoundedContext(name).UseInMemory()` / `UseSqlServer(...)` / `UsePostgres(...)`. When `EnableOutbox` is true, call `PublishEvents` after `WithEventTypes`.

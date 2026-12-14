@@ -26,7 +26,7 @@ public class AuthorizationIntegrationTests
         var options = Options.Create(new LawnDartOptions
         {
             EnableAuthorization = true,
-            RequireTenantId = false
+            Tenancy = Tenancy.Single
         });
 
         var authContext = new AuthorizationContext
@@ -56,7 +56,7 @@ public class AuthorizationIntegrationTests
 
         // Assert - events should be flushed to store
         Assert.Empty(aggregate.PendingEvents); // Already flushed
-        var events = await eventStore.ReadStreamAsync(aggregate.StreamId);
+        var events = await eventStore.ReadStreamAsync(StreamId.Parse(aggregate.StreamId));
         Assert.Single(events);
     }
 
@@ -70,7 +70,7 @@ public class AuthorizationIntegrationTests
         var options = Options.Create(new LawnDartOptions
         {
             EnableAuthorization = true,
-            RequireTenantId = false
+            Tenancy = Tenancy.Single
         });
 
         var authContext = new AuthorizationContext
@@ -110,7 +110,7 @@ public class AuthorizationIntegrationTests
         var options = Options.Create(new LawnDartOptions
         {
             EnableAuthorization = false, // Disabled
-            RequireTenantId = false
+            Tenancy = Tenancy.Single
         });
 
         // Auth service registered but disabled via options
@@ -141,7 +141,7 @@ public class AuthorizationIntegrationTests
 
         // Assert - events should be flushed to store
         Assert.Empty(aggregate.PendingEvents); // Already flushed
-        var events = await eventStore.ReadStreamAsync(aggregate.StreamId);
+        var events = await eventStore.ReadStreamAsync(StreamId.Parse(aggregate.StreamId));
         Assert.Single(events);
     }
 
@@ -155,7 +155,7 @@ public class AuthorizationIntegrationTests
         var options = Options.Create(new LawnDartOptions
         {
             EnableAuthorization = true,
-            RequireTenantId = false
+            Tenancy = Tenancy.Single
         });
 
         var authContext = new AuthorizationContext
@@ -185,7 +185,7 @@ public class AuthorizationIntegrationTests
 
         // Assert - events should be flushed to store
         Assert.Empty(aggregate.PendingEvents); // Already flushed
-        var events = await eventStore.ReadStreamAsync(aggregate.StreamId);
+        var events = await eventStore.ReadStreamAsync(StreamId.Parse(aggregate.StreamId));
         Assert.Single(events);
     }
 
@@ -199,7 +199,7 @@ public class AuthorizationIntegrationTests
         var options = Options.Create(new LawnDartOptions
         {
             EnableAuthorization = true,
-            RequireTenantId = false
+            Tenancy = Tenancy.Single
         });
 
         var authContext = new AuthorizationContext
@@ -239,7 +239,7 @@ public class AuthorizationIntegrationTests
         var options = Options.Create(new LawnDartOptions
         {
             EnableAuthorization = true,
-            RequireTenantId = false
+            Tenancy = Tenancy.Single
         });
 
         var authContext = new AuthorizationContext
@@ -270,7 +270,7 @@ public class AuthorizationIntegrationTests
 
         // Assert - Metadata should be captured and events flushed
         Assert.Empty(aggregate.PendingEvents); // Already flushed
-        var events = await eventStore.ReadStreamAsync(aggregate.StreamId);
+        var events = await eventStore.ReadStreamAsync(StreamId.Parse(aggregate.StreamId));
         Assert.Single(events);
         Assert.Equal("user-123", events[0].Metadata.UserId);
     }

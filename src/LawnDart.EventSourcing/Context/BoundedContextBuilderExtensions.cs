@@ -55,9 +55,9 @@ public static class BoundedContextBuilderExtensions
     /// <c>"default"</c> context also gets unkeyed aliases (same instances, <c>TryAdd</c>)
     /// so single-context HTTP handlers can inject <see cref="IEventStore"/> without a
     /// hand-written bridge. Named contexts stay keyed-only.
-    /// The store copies <see cref="LawnDartOptions.RequireTenantId"/> and
-    /// <see cref="LawnDartOptions.ValidateNames"/> when it is created.
-    /// A direct append then uses the same tenant id check as a SQL Server append.
+    /// The store copies <see cref="LawnDartOptions.Tenancy"/>,
+    /// <see cref="LawnDartOptions.SingleTenantId"/>, and <see cref="LawnDartOptions.ValidateNames"/>
+    /// when it is created. A direct append then uses the same tenant id check as a SQL Server append.
     /// </remarks>
     /// <returns>The builder for further chaining.</returns>
     public static BoundedContextBuilder UseInMemory(
@@ -68,9 +68,12 @@ public static class BoundedContextBuilderExtensions
 
         var options = new EventSourcingOptions();
         configure?.Invoke(options);
+        options.EnsureOutboxSentRetention();
 
         var services     = builder.Services;
         var contextName  = builder.ContextName;
+        var registeredOptions = LawnDartNames.ReadOptions(services);
+        registeredOptions.EnsureValid();
 
         // The outbox writer reads the local object. Repositories read
         // IOptions<EventSourcingOptions>, so the same callback is registered there.
@@ -98,7 +101,8 @@ public static class BoundedContextBuilderExtensions
             var hostOptions = sp.GetService<IOptions<LawnDartOptions>>()?.Value;
             var storeOptions = new InMemoryEventStoreOptions
             {
-                RequireTenantId = hostOptions?.RequireTenantId ?? true,
+                Tenancy = hostOptions?.Tenancy ?? Tenancy.Shared,
+                SingleTenantId = hostOptions?.SingleTenantId,
                 ValidateNames = hostOptions?.ValidateNames ?? true
             };
             var outbox = options.EnableOutbox
@@ -126,7 +130,7 @@ public static class BoundedContextBuilderExtensions
         services.AddKeyedSingleton<ISnapshotAdmin>(contextName,
             (sp, key) => sp.GetRequiredKeyedService<InMemorySnapshotStore>((string)key!));
 
-        services.AddKeyedSingleton<IOutboxWriter>(contextName, (_, _) => new InMemoryOutboxWriter(options.OutboxClaimLease));
+        services.AddKeyedSingleton<IOutboxWriter>(contextName, (_, _) => new InMemoryOutboxWriter(options.OutboxClaimLease, options.OutboxSentRetention));
 
         // Keyed repositories — transient (scoped not supported for keyed in all scenarios)
         services.AddKeyedTransient<IAggregateRepository>(contextName,
@@ -151,7 +155,7 @@ public static class BoundedContextBuilderExtensions
                 // with the context's event types, before any publisher error.
                 var store = sp.GetRequiredKeyedService<IEventStore>(contextName);
                 var writer = sp.GetRequiredKeyedService<IOutboxWriter>(contextName);
-                return OutboxHost.Create(sp, contextName, writer, (store as ISignalsNewEvents)?.NewEvents);
+                return OutboxHost.Create(sp, contextName, writer, (store as ISignalsNewEvents)?.NewEvents, options.OutboxSentRetention);
             });
         }
 

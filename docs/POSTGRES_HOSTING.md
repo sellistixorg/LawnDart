@@ -42,14 +42,14 @@ One connection string is enough. Leave `ListenConnectionString` unset.
 The same host accepts `LISTEN`.
 
 ```csharp
-services.AddLawnDart(o => o.RequireTenantId = false);
+services.AddLawnDart(o => o.Tenancy = Tenancy.Single);
 services.AddPostgresProjectionStores("default", connectionString);
 services.AddPostgresInboxStore(connectionString);
 services.AddBoundedContext("default")
     .UsePostgres(o =>
     {
         o.ConnectionString = connectionString;
-        o.RequireTenantId = false;
+        o.Tenancy = Tenancy.Single;
     });
 ```
 
@@ -73,7 +73,15 @@ Checked against the PgBouncer feature map on 22 October 2026:
 
 Put the app on the transaction-mode pooler. Set `ConnectionString` to that
 pooler. Appends, reads, and inbox claims use it. An inbox claim is one
-statement.
+statement. Stream reads and tag reads are prepared on a direct connection
+or a session-mode pooler. They are not prepared when the app connection
+looks like a transaction pooler, because a transaction pooler cannot keep
+a prepared statement. Leave `PrepareReadCommands` unset to keep that
+detection. Set it to `false` when the app connection goes through a pooler
+that shares a connection between transactions, including one the detection
+misses, such as a different host name or port. Set it to `true` when the
+connection is direct, or a session pooler that keeps the connection, and
+the detection would skip the prepared statement.
 
 Put the listener on Postgres, or on a session-mode pooler. Set
 `ListenConnectionString` to that connection. The projection lock uses the
@@ -100,7 +108,7 @@ services.AddBoundedContext("default")
         o.ConnectionString = pooledConnectionString;
         o.ListenConnectionString = directConnectionString;
         o.MigrationConnectionString = adminConnectionString;
-        o.RequireTenantId = false;
+        o.Tenancy = Tenancy.Single;
     });
 
 services.AddPostgresProjectionStores("default", pooledConnectionString, configure: o =>
@@ -141,7 +149,7 @@ queue is. The package page has the marks:
 
 ## Related
 
-- [Postgres partitions and tenants](POSTGRES_PARTITIONS.md)
+- [Position ranges](POSITION_RANGES.md)
 - [Backend differences](BACKEND_DIFFERENCES.md)
 - [Schema initialization](SCHEMA_INITIALIZATION.md)
 - [Postgres event store](packages/eventsourcing-postgres.md)

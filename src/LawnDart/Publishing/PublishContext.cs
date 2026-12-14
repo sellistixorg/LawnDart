@@ -13,7 +13,7 @@ namespace LawnDart.Publishing;
 /// <param name="TenantId">Tenant of the append, when set.</param>
 /// <param name="CorrelationId">Correlation id of the append, when set.</param>
 /// <param name="CausationId">Causation id of the append, when set.</param>
-/// <param name="Timestamp">Business time of the internal event (<see cref="IEvent.Timestamp"/>).</param>
+/// <param name="Timestamp">The internal event's own time (<see cref="IEvent.Timestamp"/>). Put the business time on the event. This is not the store commit time.</param>
 public readonly record struct PublishContext(
     Guid SourceEventId,
     string SourceEventType,

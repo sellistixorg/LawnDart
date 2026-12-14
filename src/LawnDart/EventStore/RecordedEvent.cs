@@ -35,12 +35,16 @@ public sealed class RecordedEvent
     public ReadOnlyMemory<byte> Metadata { get; }
 
     /// <summary>Tags as stored.</summary>
-    public IReadOnlyList<string> Tags { get; }
+    public IReadOnlyList<Tag> Tags { get; }
 
     /// <summary>Stream this record belongs to.</summary>
-    public string StreamId { get; }
+    public StreamId StreamId { get; }
 
-    /// <summary>Stream-local version. <c>0</c> when the write was a DCB append.</summary>
+    /// <summary>
+    /// Stream-local version. For an event in the dynamic consistency boundary stream
+    /// (<see cref="StreamId.IsDcb"/>), versions only increase. They are not a count and they have gaps.
+    /// Rely on <see cref="SequencePosition"/>.
+    /// </summary>
     public long StreamVersion { get; }
 
     /// <summary>Store-assigned global sequence.</summary>
@@ -50,12 +54,21 @@ public sealed class RecordedEvent
     /// Store-assigned commit time (UTC). First-class. Not required to appear in
     /// <see cref="Metadata"/>.
     /// </summary>
+    /// <remarks>
+    /// The store assigns this when the event is committed. The in-memory store
+    /// sets it to <see cref="DateTime.UtcNow"/> when it stores the record.
+    /// SQL Server and Postgres store it in <c>recorded_at</c> and copy that
+    /// column here on read. Postgres cuts the instant to whole microseconds
+    /// and reuses it for every retry of the same append. The typed session
+    /// copies it to <c>EventMetadata.CommitTimestamp</c>. It does not copy it
+    /// to <c>EventMetadata.Timestamp</c>.
+    /// </remarks>
     public DateTime CommitTimestamp { get; }
 
     /// <param name="eventType">Event name.</param>
     /// <param name="payload">Serialized payload. Copied on construct.</param>
     /// <param name="streamId">Stream identifier assigned or chosen by the store.</param>
-    /// <param name="streamVersion">Stream-local version. <c>0</c> for DCB.</param>
+    /// <param name="streamVersion">Stream-local version. For a dynamic consistency boundary event, versions only increase. They are not a count and they have gaps.</param>
     /// <param name="sequencePosition">Global sequence assigned by the store.</param>
     /// <param name="commitTimestamp">Store-assigned commit time.</param>
     /// <param name="metadata">UTF-8 JSON metadata bytes. Copied on construct.</param>
@@ -65,14 +78,14 @@ public sealed class RecordedEvent
     public RecordedEvent(
         string eventType,
         ReadOnlyMemory<byte> payload,
-        string streamId,
+        StreamId streamId,
         long streamVersion,
         long sequencePosition,
         DateTime commitTimestamp,
         ReadOnlyMemory<byte> metadata = default,
         int schemaVersion = 1,
         byte codecId = EventCodec.Json,
-        IEnumerable<string>? tags = null)
+        IEnumerable<Tag>? tags = null)
     {
         EventType = EventLogBuffers.RequireEventType(eventType);
         SchemaVersion = EventLogBuffers.NormalizeSchemaVersion(schemaVersion);

@@ -36,7 +36,8 @@ internal sealed class OutboxHost : BackgroundService, IHostedLifecycleService
         IServiceProvider services,
         string contextName,
         IOutboxWriter writer,
-        NewEventsSignal? newEvents)
+        NewEventsSignal? newEvents,
+        TimeSpan sentRetention)
     {
         var publishers = services.GetServices<IOutboxPublisher>().ToArray();
         if (publishers.Length == 0)
@@ -58,7 +59,8 @@ internal sealed class OutboxHost : BackgroundService, IHostedLifecycleService
                 publishers,
                 services.GetService<ILogger<OutboxProcessor>>() ?? NullLogger<OutboxProcessor>.Instance,
                 services.GetService<IHostApplicationLifetime>(),
-                newEvents: newEvents),
+                newEvents: newEvents,
+                sentRetention: sentRetention),
             services.GetService<ILogger<OutboxHost>>() ?? NullLogger<OutboxHost>.Instance);
     }
 

@@ -38,12 +38,15 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
     private readonly PostgresNames _names;
     private readonly ILogger<PostgresEventStore>? _logger;
     private readonly EventTypeIdCache _eventTypes = new();
+    private readonly TenantKeyCache _tenants = new();
+    private readonly TagIdCache _tagIds = new();
+    private readonly TagTextIdCache _tagTextIds = new();
     private readonly SemaphoreSlim _typeCacheRefresh = new(1, 1);
     private readonly PostgresReadHorizon _horizon;
     private readonly NewEventsSignal _newEvents = new();
     private readonly ConcurrentDictionary<PostgresSubscriptionHandle, byte> _subscriptions = new();
     private readonly PostgresNotificationListener _listener;
-    private readonly bool _enableRegistry;
+    private readonly bool _prepareReadCommands;
     private long _signaledPosition = -1;
 
     /// <summary>Creates a store. Call <see cref="InitializeSchemaAsync"/> from a deploy or admin step before the first append.</summary>
@@ -59,6 +62,7 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
         if (string.IsNullOrWhiteSpace(_options.ConnectionString))
             _options.ConnectionString = connectionString;
         _options.EnsureValid();
+        _prepareReadCommands = PostgresPoolerHost.ShouldPrepareReadCommands(_options);
         _names = new PostgresNames(_options);
         _session = session ?? new EventSession(serializer ?? new JsonEventSerializer(), new WriteThroughEventTypeCatalog());
         _adapter = new EventStoreAdapter(this, _session, this, _options.SubscriptionChannelCapacity, publishedEvents);
@@ -69,7 +73,6 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
         _logger = logger;
         _horizon = new PostgresReadHorizon(_names, _options, logger);
         _listener = new PostgresNotificationListener(this, _options, _names.NotifyChannel, _dataSource, logger);
-        _enableRegistry = _options.EnableStreamRegistry;
         ContextName = string.IsNullOrWhiteSpace(_options.ContextName) ? "default" : _options.ContextName;
     }
 
@@ -127,8 +130,17 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
     /// <summary>Quoted stream table.</summary>
     internal string QualifiedStreamsTable => _names.Streams;
 
-    /// <summary>Quoted tag table.</summary>
-    internal string QualifiedTagsTable => _names.Tags;
+    /// <summary>Quoted event tag table.</summary>
+    internal string QualifiedEventTagsTable => _names.EventTags;
+
+    /// <summary>Quoted tag registry table.</summary>
+    internal string QualifiedTagRegistryTable => _names.TagRegistry;
+
+    /// <summary>Test seam. The tag id cache of this store.</summary>
+    internal TagIdCache TagIds => _tagIds;
+
+    /// <summary>Test seam. The cache of every tenant's ids for a tag text, used by reads across tenants.</summary>
+    internal TagTextIdCache TagTextIds => _tagTextIds;
 
     /// <summary>Quoted stream tag table.</summary>
     internal string QualifiedStreamTagsTable => _names.StreamTags;
@@ -144,12 +156,12 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
 
     /// <inheritdoc />
     public Task<IReadOnlyList<SequencedEvent>> ReadStreamAsync(
-        string streamId, long fromVersion = 0, long? toVersion = null, DateTime? toTimestamp = null, CancellationToken cancellationToken = default)
+        StreamId streamId, long fromVersion = 0, long? toVersion = null, DateTime? toTimestamp = null, CancellationToken cancellationToken = default)
         => _adapter.ReadStreamAsync(streamId, fromVersion, toVersion, toTimestamp, cancellationToken);
 
     /// <inheritdoc />
     public IAsyncEnumerable<SequencedEvent> ReadStreamEnumerableAsync(
-        string streamId, long fromVersion = 0, long? toVersion = null, DateTime? toTimestamp = null, CancellationToken cancellationToken = default)
+        StreamId streamId, long fromVersion = 0, long? toVersion = null, DateTime? toTimestamp = null, CancellationToken cancellationToken = default)
         => _adapter.ReadStreamEnumerableAsync(streamId, fromVersion, toVersion, toTimestamp, cancellationToken);
 
     /// <inheritdoc />
@@ -164,7 +176,7 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
 
     /// <inheritdoc />
     public Task<AppendResult> AppendAsync(
-        string streamId, IEnumerable<TaggedEvent> events, long? expectedVersion = null, LawnDart.Metadata.EventMetadata? metadata = null, CancellationToken cancellationToken = default)
+        StreamId streamId, IEnumerable<TaggedEvent> events, long? expectedVersion = null, LawnDart.Metadata.EventMetadata? metadata = null, CancellationToken cancellationToken = default)
         => _adapter.AppendAsync(streamId, events, expectedVersion, metadata, cancellationToken);
 
     /// <inheritdoc />
@@ -181,7 +193,10 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
     public ISubscriptionHandle Subscribe(string subscriberId, long fromSequence, EventSubscriptionFilter? filter = null, CancellationToken cancellationToken = default)
         => _adapter.Subscribe(subscriberId, fromSequence, filter, cancellationToken);
 
-    /// <summary>Creates the schema when it is missing. A second call with the same bucket count succeeds.</summary>
+    /// <summary>
+    /// Creates the schema when it is missing. A second call with the same position range setting succeeds.
+    /// With position ranges on, it also creates the range that holds the newest position and two empty ranges above it.
+    /// </summary>
     /// <remarks>
     /// Run this from a deploy job, a migration step, or an admin tool, once per deploy.
     /// Normal app startup should not call it. An older copy that restarts and runs it
@@ -217,13 +232,14 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
             {
                 throw new IncompatibleEventStoreSchemaException(_names.Schema, stamp.Format, CurrentSchemaFormat);
             }
-            else if (stamp.PartitionCount != _options.PartitionCount || stamp.Partitioning != _options.Partitioning)
+            else if (stamp.Partitioning != _options.UsesPositionPartitions
+                || (stamp.Partitioning && stamp.PartitionSize != _options.PartitionSize))
             {
                 throw new InvalidOperationException(
-                    $"This schema was created with {stamp.PartitionCount} hash buckets " +
-                    $"and partitioning {(stamp.Partitioning ? "on" : "off")}. " +
-                    $"PartitionCount is {_options.PartitionCount} and partitioning is {(_options.Partitioning ? "on" : "off")}. " +
-                    "Drop and recreate the schema to change the bucket layout.");
+                    $"This schema was created with position ranges {(stamp.Partitioning ? "on, " + RangeSizeText(stamp.PartitionSize) : "off")}. " +
+                    $"This store has position ranges {(_options.UsesPositionPartitions ? "on, " + RangeSizeText(_options.PartitionSize) : "off")}. " +
+                    "Set PositionPartitioning and PartitionSize to the stamped values. " +
+                    "See docs/POSITION_RANGES.md, Changing the layout of an existing store.");
             }
         }
         else if (eventsExist)
@@ -231,12 +247,12 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
             throw new IncompatibleEventStoreSchemaException(_names.Schema, null, CurrentSchemaFormat);
         }
 
+        if (eventsExist)
+            await RefuseEarlierFormat7LayoutAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+
         foreach (var statement in PostgresSchema.CreateStatements(_names, _options))
             await ExecuteAsync(connection, transaction, statement, cancellationToken).ConfigureAwait(false);
         await ExecuteAsync(connection, transaction, PostgresSchema.StreamIndexes(_names), cancellationToken).ConfigureAwait(false);
-        await ExecuteAsync(connection, transaction, PostgresSchema.EnsureAggregateIndex(_names), cancellationToken).ConfigureAwait(false);
-        await ExecuteAsync(connection, transaction, PostgresSchema.StreamTagTriggerFunction(_names), cancellationToken).ConfigureAwait(false);
-        await ExecuteAsync(connection, transaction, PostgresSchema.EnsureStreamTagTrigger(_names), cancellationToken).ConfigureAwait(false);
         await Snapshots.PostgresSnapshotSchema.EnsureAsync(
             connection, transaction, _options, cancellationToken).ConfigureAwait(false);
         await PostgresOutboxSchema.EnsureAsync(
@@ -248,94 +264,43 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
         await GrantAppRoleAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
         await RecordRegisteredEventNamesAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
-        await FillStreamTagsIfNeededAsync(connection, cancellationToken).ConfigureAwait(false);
         await ReloadEventTypeCacheAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    /// <summary>
-    /// Copies tags from existing stream rows once. Later starts see the marker and leave the table alone.
-    /// </summary>
-    private async Task FillStreamTagsIfNeededAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
-    {
-        if (await StreamTagsMarkerExistsAsync(connection, cancellationToken).ConfigureAwait(false))
-            return;
-
-        var acquire = new NpgsqlCommand(
-            "SELECT pg_advisory_lock(hashtextextended(@key, 0))", connection);
-        await using (acquire.ConfigureAwait(false))
-        {
-            acquire.Parameters.AddWithValue("key", _names.Schema + ":stream_tags");
-            await acquire.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        }
-
-        try
-        {
-            if (await StreamTagsMarkerExistsAsync(connection, cancellationToken).ConfigureAwait(false))
-                return;
-
-            var tenant = "";
-            var streamId = "";
-            while (true)
-            {
-                var batch = new NpgsqlCommand(PostgresSchema.BackfillStreamTagsBatch(_names), connection);
-                await using var batchDisposal = batch.ConfigureAwait(false);
-                batch.Parameters.Add(new NpgsqlParameter("tenant", NpgsqlDbType.Text) { Value = tenant });
-                batch.Parameters.Add(new NpgsqlParameter("stream", NpgsqlDbType.Text) { Value = streamId });
-                var reader = await batch.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-                await using var readerDisposal = reader.ConfigureAwait(false);
-                if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-                    break;
-                tenant = reader.GetString(0);
-                streamId = reader.GetString(1);
-            }
-
-            var marker = new NpgsqlCommand(
-                PostgresSchema.InsertStreamTagsMarker(_names, _options), connection);
-            await using var markerDisposal = marker.ConfigureAwait(false);
-            await marker.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            var release = new NpgsqlCommand(
-                "SELECT pg_advisory_unlock(hashtextextended(@key, 0))", connection);
-            await using var releaseDisposal = release.ConfigureAwait(false);
-            release.Parameters.AddWithValue("key", _names.Schema + ":stream_tags");
-            await release.ExecuteNonQueryAsync(CancellationToken.None).ConfigureAwait(false);
-        }
-    }
-
-    private async Task<bool> StreamTagsMarkerExistsAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
-    {
-        var command = new NpgsqlCommand(PostgresSchema.StreamTagsMarkerExists(_names), connection);
-        await using var commandDisposal = command.ConfigureAwait(false);
-        var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return result is not null and not DBNull;
+        await ReloadTenantCacheAsync(cancellationToken).ConfigureAwait(false);
+        await EnsureRangesAsync(_migration, position: null, cancellationToken).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
     public async Task<AppendResult> AppendAsync(
-        string streamId,
+        StreamId streamId,
         IEnumerable<AppendEvent> events,
         long? expectedVersion = null,
         CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(streamId))
-            throw new ArgumentException("Stream ID cannot be null or empty", nameof(streamId));
-        EnsureStreamLength(streamId, nameof(streamId));
+        EventLogBuffers.RequireStreamId(streamId);
+        EnsureStreamLength(streamId.ToString(), nameof(streamId));
         var envelopes = events?.ToList() ?? throw new ArgumentNullException(nameof(events));
         if (envelopes.Count == 0)
             throw new ArgumentException("At least one event is required", nameof(events));
 
+        if (streamId.IsDcb)
+        {
+            var dcbTenant = AppendTenantRules.ValidateDcbStreamAppend(
+                streamId, envelopes, expectedVersion, _options.Tenancy, _options.SingleTenantId, _options.ValidateNames);
+            return await AppendDcbAsync(envelopes, condition: null, dcbTenant, conditionTenant: null, cancellationToken).ConfigureAwait(false);
+        }
+
         AppendTenantRules.ValidateStreamAppend(
-            streamId, envelopes, _options.RequireTenantId, _options.ValidateNames);
+            streamId, envelopes, _options.Tenancy, _options.SingleTenantId, _options.ValidateNames);
         var eventIds = EventIdResolver.ResolveBatch(envelopes.Select(e => e.Metadata).ToList());
         var eventTypes = envelopes.Select(static envelope => envelope.EventType).ToArray();
+        var stamp = NewAppendStamp();
         return await AppendWithRetry(
-            ct => AppendCoreAsync(streamId, envelopes, eventIds, expectedVersion, condition: null, isDcb: false, ct),
-            streamId,
+            ct => AppendCoreAsync(streamId.ToString(), envelopes, eventIds, expectedVersion, condition: null, conditionTenant: null, isDcb: false, stamp, ct),
+            streamId.ToString(),
             eventIds,
             eventTypes,
             isDcb: false,
+            stamp,
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -350,21 +315,36 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
             throw new ArgumentException("At least one event is required", nameof(events));
         ArgumentNullException.ThrowIfNull(condition);
 
-        var tenantId = AppendTenantRules.TryReadTenantId(envelopes);
-        AppendTenantRules.ValidateDcbAppend(tenantId, _options.RequireTenantId, _options.ValidateNames);
+        var metadataTenantId = AppendTenantRules.TryReadTenantId(envelopes);
+        var (storageTenant, conditionTenant) = AppendTenantRules.ValidateDcbAppend(
+            metadataTenantId, condition, _options.Tenancy, _options.SingleTenantId, _options.ValidateNames);
+        return await AppendDcbAsync(envelopes, condition, storageTenant, conditionTenant, cancellationToken).ConfigureAwait(false);
+    }
 
-        var streamId = !string.IsNullOrWhiteSpace(tenantId)
-            ? $"{tenantId}:dcb:{Guid.NewGuid()}"
-            : $"dcb:{Guid.NewGuid()}";
+    /// <summary>
+    /// Writes a dynamic consistency boundary append to the tenant's fixed stream
+    /// (<c>dcb</c> or <c>{tenant}:dcb</c>). Each event's version is its global position.
+    /// The streams table is not touched.
+    /// </summary>
+    private async Task<AppendResult> AppendDcbAsync(
+        IReadOnlyList<AppendEvent> envelopes,
+        AppendCondition? condition,
+        string? storageTenant,
+        string? conditionTenant,
+        CancellationToken cancellationToken)
+    {
+        var streamId = StreamId.Dcb(storageTenant).ToString();
         EnsureStreamLength(streamId, "streamId");
         var eventIds = EventIdResolver.ResolveBatch(envelopes.Select(e => e.Metadata).ToList());
         var eventTypes = envelopes.Select(static envelope => envelope.EventType).ToArray();
+        var stamp = NewAppendStamp();
         return await AppendWithRetry(
-            ct => AppendCoreAsync(streamId, envelopes, eventIds, expectedVersion: null, condition, isDcb: true, ct),
+            ct => AppendCoreAsync(streamId, envelopes, eventIds, expectedVersion: null, condition, conditionTenant, isDcb: true, stamp, ct),
             streamId,
             eventIds,
             eventTypes,
             isDcb: true,
+            stamp,
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -383,7 +363,7 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
         await using var connectionDisposal = connection.ConfigureAwait(false);
         var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
         await using var transactionDisposal = transaction.ConfigureAwait(false);
-        await ExecuteAppendAsync(connection, transaction, streamId, events, ids, null, null, false, cancellationToken).ConfigureAwait(false);
+        await ExecuteAppendAsync(connection, transaction, streamId, events, ids, null, null, null, false, NewAppendStamp(), cancellationToken).ConfigureAwait(false);
         await transaction.RollbackAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -393,7 +373,9 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
         IReadOnlyList<Guid> eventIds,
         long? expectedVersion,
         AppendCondition? condition,
+        string? conditionTenant,
         bool isDcb,
+        AppendStamp stamp,
         CancellationToken cancellationToken)
     {
         var eventTypes = envelopes.Select(static envelope => envelope.EventType).ToArray();
@@ -410,14 +392,16 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
             try
             {
                 written = await ExecuteAppendAsync(
-                    connection, transaction: null, streamId, envelopes, eventIds, expectedVersion, condition, isDcb, cancellationToken)
+                    connection, transaction: null, streamId, envelopes, eventIds, expectedVersion, condition, conditionTenant, isDcb, stamp, cancellationToken)
                     .ConfigureAwait(false);
             }
             catch (AppendStatementSentException ex)
             {
-                return await RecoverSentAppendAsync(streamId, eventIds, eventTypes, isDcb, ex, cancellationToken).ConfigureAwait(false);
+                return await RecoverSentAppendAsync(streamId, eventIds, eventTypes, isDcb, stamp, ex, cancellationToken).ConfigureAwait(false);
             }
 
+            // The reader is closed without an error, so the autocommit statement is committed.
+            RememberCommittedKeys(written);
             var committed = new AppendResult(written.Positions, null, isDcb ? -1 : written.LastVersion);
             Signal(committed);
             return committed;
@@ -443,13 +427,13 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
             try
             {
                 writtenRows = await ExecuteAppendAsync(
-                    connection, transaction, streamId, envelopes, eventIds, expectedVersion, condition, isDcb, cancellationToken)
+                    connection, transaction, streamId, envelopes, eventIds, expectedVersion, condition, conditionTenant, isDcb, stamp, cancellationToken)
                     .ConfigureAwait(false);
             }
             catch (AppendStatementSentException ex)
             {
                 await RollbackQuietlyAsync(transaction, CancellationToken.None).ConfigureAwait(false);
-                return await RecoverSentAppendAsync(streamId, eventIds, eventTypes, isDcb, ex, cancellationToken).ConfigureAwait(false);
+                return await RecoverSentAppendAsync(streamId, eventIds, eventTypes, isDcb, stamp, ex, cancellationToken).ConfigureAwait(false);
             }
             catch
             {
@@ -465,7 +449,7 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
                 }
                 catch (OperationCanceledException ex)
                 {
-                    return await FinishSentAppendAsync(transaction, streamId, eventIds, eventTypes, isDcb, ex).ConfigureAwait(false);
+                    return await FinishSentAppendAsync(transaction, streamId, eventIds, eventTypes, isDcb, stamp, ex).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (PostgresConnectionClosure.HasRetryableClosureSqlState(ex)
                     || PostgresConnectionClosure.HasTransportBreak(ex)
@@ -487,9 +471,9 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
                 // Commit was attempted. Never retry, including when the connection is already closed.
                 if (ex is OperationCanceledException or NpgsqlException
                     || PostgresConnectionClosure.IsClosedConnection(ex, connection))
-                    return await FinishSentAppendAsync(transaction, streamId, eventIds, eventTypes, isDcb, ex).ConfigureAwait(false);
+                    return await FinishSentAppendAsync(transaction, streamId, eventIds, eventTypes, isDcb, stamp, ex).ConfigureAwait(false);
 
-                var read = await ReadBackOrUnknownAsync(streamId, eventIds, eventTypes, cancellationToken).ConfigureAwait(false);
+                var read = await ReadBackOrUnknownAsync(streamId, eventIds, eventTypes, stamp, cancellationToken).ConfigureAwait(false);
                 if (read.Kind == AppendReadKind.None)
                 {
                     await RollbackQuietlyAsync(transaction, cancellationToken).ConfigureAwait(false);
@@ -499,6 +483,7 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
                 return ResolveReadBack(read, isDcb, ex, missingIsUnknown: true);
             }
 
+            RememberCommittedKeys(writtenRows);
             var result = new AppendResult(writtenRows.Positions, null, isDcb ? -1 : writtenRows.LastVersion);
             Signal(result);
             return result;
@@ -510,11 +495,12 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
         IReadOnlyList<Guid> eventIds,
         IReadOnlyList<string> eventTypes,
         bool isDcb,
+        AppendStamp stamp,
         AppendStatementSentException exception,
         CancellationToken cancellationToken)
     {
         var read = await ReadBackOrUnknownAsync(
-            streamId, eventIds, eventTypes, ReadBackToken(cancellationToken)).ConfigureAwait(false);
+            streamId, eventIds, eventTypes, stamp, ReadBackToken(cancellationToken)).ConfigureAwait(false);
         return ResolveReadBack(read, isDcb, exception.InnerException ?? exception, missingIsUnknown: true);
     }
 
@@ -524,9 +510,10 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
         IReadOnlyList<Guid> eventIds,
         IReadOnlyList<string> eventTypes,
         bool isDcb,
+        AppendStamp stamp,
         Exception exception)
     {
-        var read = await ReadBackOrUnknownAsync(streamId, eventIds, eventTypes, CancellationToken.None).ConfigureAwait(false);
+        var read = await ReadBackOrUnknownAsync(streamId, eventIds, eventTypes, stamp, CancellationToken.None).ConfigureAwait(false);
         if (read.Kind == AppendReadKind.None)
         {
             await RollbackQuietlyAsync(transaction, CancellationToken.None).ConfigureAwait(false);
@@ -548,17 +535,6 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
         if (read.Kind == AppendReadKind.Partial)
             throw UnknownOutcome(original);
 
-        if (read.Kind == AppendReadKind.Elsewhere)
-        {
-            if (original is ConcurrencyException or EventAlreadyAppendedException)
-            {
-                ExceptionDispatchInfo.Capture(original).Throw();
-                throw original;
-            }
-
-            throw new EventAlreadyAppendedException(read.ForeignEventId);
-        }
-
         if (missingIsUnknown)
             throw UnknownOutcome(original);
 
@@ -573,11 +549,12 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
         string streamId,
         IReadOnlyList<Guid> eventIds,
         IReadOnlyList<string> eventTypes,
+        AppendStamp stamp,
         CancellationToken cancellationToken)
     {
         try
         {
-            return await ReadCommittedAppendAsync(streamId, eventIds, eventTypes, cancellationToken).ConfigureAwait(false);
+            return await ReadCommittedAppendAsync(streamId, eventIds, eventTypes, stamp, cancellationToken).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not AppendOutcomeUnknownException)
         {
@@ -586,10 +563,78 @@ public sealed partial class PostgresEventStore : IEventStore, IEventStoreSubscri
     }
 
     private static AppendOutcomeUnknownException UnknownOutcome(Exception inner)
-        => new(
-            "The append was sent and the store could not tell whether it was saved. " +
-            "Read the stream before sending it again.",
-            inner);
+        => new(inner);
+
+    /// <summary>
+    /// Refuses a format 7 schema made by an earlier build of this branch. The stamp
+    /// alone cannot tell those layouts apart, so the tables are checked: text stream
+    /// and tenant columns with no tenants table, or tag text on <c>event_tags</c> and
+    /// <c>stream_tags</c> with no tag registry. This process cannot open either
+    /// layout. Recreate the database.
+    /// </summary>
+    private async Task RefuseEarlierFormat7LayoutAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        CancellationToken cancellationToken)
+    {
+        if (await HasCurrentFormat7LayoutAsync(connection, transaction, cancellationToken).ConfigureAwait(false))
+            return;
+
+        throw new InvalidOperationException(EarlierLayoutMessage(_names.Schema));
+    }
+
+    internal static string EarlierLayoutMessage(string schema)
+        => $"Postgres event store schema '{schema}' is format {CurrentSchemaFormat} with an earlier table layout. Recreate the database.";
+
+    private async Task<bool> HasCurrentFormat7LayoutAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction? transaction,
+        CancellationToken cancellationToken)
+    {
+        var sql = """
+            SELECT
+                to_regclass(@tenants) IS NOT NULL
+                AND to_regclass(@events) IS NOT NULL
+                AND to_regclass(@streams) IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = to_regclass(@events) AND attname = 'stream_key' AND NOT attisdropped)
+                AND NOT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = to_regclass(@events) AND attname = 'stream_id' AND NOT attisdropped)
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = to_regclass(@streams) AND attname = 'stream_key' AND NOT attisdropped)
+                AND NOT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = to_regclass(@streams) AND attname = 'tags' AND NOT attisdropped)
+                AND to_regclass(@tag_registry) IS NOT NULL
+                AND to_regclass(@event_tags) IS NOT NULL
+                AND to_regclass(@stream_tags) IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = to_regclass(@event_tags) AND attname = 'tag_id' AND NOT attisdropped)
+                AND NOT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = to_regclass(@event_tags) AND attname IN ('tag', 'tenant_key') AND NOT attisdropped)
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = to_regclass(@stream_tags) AND attname = 'tag_id' AND NOT attisdropped)
+                AND NOT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = to_regclass(@stream_tags) AND attname IN ('tag', 'tenant_key') AND NOT attisdropped)
+            """;
+        var command = new NpgsqlCommand(sql, connection, transaction);
+        await using var commandDisposal = command.ConfigureAwait(false);
+        command.Parameters.AddWithValue("tenants", _names.Tenants);
+        command.Parameters.AddWithValue("events", _names.Events);
+        command.Parameters.AddWithValue("streams", _names.Streams);
+        command.Parameters.AddWithValue("tag_registry", _names.TagRegistry);
+        command.Parameters.AddWithValue("event_tags", _names.EventTags);
+        command.Parameters.AddWithValue("stream_tags", _names.StreamTags);
+        var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        return result is true;
+    }
 
     private Task GrantAppRoleAsync(
         NpgsqlConnection connection,

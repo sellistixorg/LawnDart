@@ -8,8 +8,7 @@ namespace LawnDart.Projections.Lightweight.SqlServer.Tests.Integration;
 
 /// <summary>
 /// Verifies projection SQL store indexes match query patterns and that
-/// <see cref="SqlViewStore.InitializeSchemaAsync"/> / <see cref="SqlCheckpointStore.InitializeSchemaAsync"/>
-/// upgrade legacy index sets.
+/// an older PascalCase table is left in place.
 /// </summary>
 [Trait("Category", "Integration")]
 public class SqlProjectionStoreIndexTests : IAsyncLifetime
@@ -20,7 +19,7 @@ public class SqlProjectionStoreIndexTests : IAsyncLifetime
     public async Task InitializeAsync()
     {
         _container = await MsSqlContainerStartup.StartAsync(() =>
-            new MsSqlBuilder(MsSqlTestImage.Server2025)
+            new MsSqlBuilder(MsSqlTestImage.Current)
                 .WithPassword("Test123!")
                 .Build());
         _connectionString = _container.GetConnectionString();
@@ -38,10 +37,10 @@ public class SqlProjectionStoreIndexTests : IAsyncLifetime
         var store = new SqlViewStore(_connectionString, schemaName: "idxviews");
         await store.InitializeSchemaAsync();
 
-        Assert.True(await IndexExistsAsync("idxviews", "ProjectionViews", "IX_ProjectionType_LastUpdated"));
-        Assert.False(await IndexExistsAsync("idxviews", "ProjectionViews", "IX_Checkpoint"));
-        Assert.False(await IndexExistsAsync("idxviews", "ProjectionViews", "IX_ProjectionType"));
-        Assert.False(await IndexExistsAsync("idxviews", "ProjectionViews", "IX_LastUpdated"));
+        Assert.True(await IndexExistsAsync("idxviews", "projection_views", "ix_projection_views_type_updated"));
+        Assert.False(await IndexExistsAsync("idxviews", "projection_views", "IX_Checkpoint"));
+        Assert.False(await IndexExistsAsync("idxviews", "projection_views", "IX_ProjectionType"));
+        Assert.False(await IndexExistsAsync("idxviews", "projection_views", "IX_LastUpdated"));
     }
 
     [Fact]
@@ -51,9 +50,9 @@ public class SqlProjectionStoreIndexTests : IAsyncLifetime
         var store = new SqlCheckpointStore(_connectionString, viewStore, null, "idxckpt");
         await store.InitializeSchemaAsync();
 
-        Assert.True(await TableExistsAsync("idxckpt", "ProjectionCheckpoints"));
-        Assert.False(await IndexExistsAsync("idxckpt", "ProjectionCheckpoints", "IX_LastUpdated"));
-        Assert.False(await IndexExistsAsync("idxckpt", "ProjectionCheckpoints", "IX_ProjectionType_NodeId"));
+        Assert.True(await TableExistsAsync("idxckpt", "projection_checkpoints"));
+        Assert.False(await IndexExistsAsync("idxckpt", "projection_checkpoints", "IX_LastUpdated"));
+        Assert.False(await IndexExistsAsync("idxckpt", "projection_checkpoints", "IX_ProjectionType_NodeId"));
     }
 
     [Fact]
@@ -81,12 +80,12 @@ public class SqlProjectionStoreIndexTests : IAsyncLifetime
         }
 
         var store = new SqlViewStore(_connectionString, schemaName: "legacyviews");
-        await store.InitializeSchemaAsync();
+        await Assert.ThrowsAsync<IncompatibleProjectionSchemaException>(() => store.InitializeSchemaAsync());
 
-        Assert.True(await IndexExistsAsync("legacyviews", "ProjectionViews", "IX_ProjectionType_LastUpdated"));
-        Assert.False(await IndexExistsAsync("legacyviews", "ProjectionViews", "IX_Checkpoint"));
-        Assert.False(await IndexExistsAsync("legacyviews", "ProjectionViews", "IX_ProjectionType"));
-        Assert.False(await IndexExistsAsync("legacyviews", "ProjectionViews", "IX_LastUpdated"));
+        Assert.True(await IndexExistsAsync("legacyviews", "ProjectionViews", "IX_Checkpoint"));
+        Assert.True(await IndexExistsAsync("legacyviews", "ProjectionViews", "IX_ProjectionType"));
+        Assert.True(await IndexExistsAsync("legacyviews", "ProjectionViews", "IX_LastUpdated"));
+        Assert.False(await IndexExistsAsync("legacyviews", "ProjectionViews", "ix_projection_views_type_updated"));
     }
 
     [Fact]
@@ -114,10 +113,10 @@ public class SqlProjectionStoreIndexTests : IAsyncLifetime
 
         var viewStore = Substitute.For<IViewStore>();
         var store = new SqlCheckpointStore(_connectionString, viewStore, null, "legacyckpt");
-        await store.InitializeSchemaAsync();
+        await Assert.ThrowsAsync<IncompatibleProjectionSchemaException>(() => store.InitializeSchemaAsync());
 
-        Assert.False(await IndexExistsAsync("legacyckpt", "ProjectionCheckpoints", "IX_LastUpdated"));
-        Assert.False(await IndexExistsAsync("legacyckpt", "ProjectionCheckpoints", "IX_ProjectionType_NodeId"));
+        Assert.True(await IndexExistsAsync("legacyckpt", "ProjectionCheckpoints", "IX_LastUpdated"));
+        Assert.True(await IndexExistsAsync("legacyckpt", "ProjectionCheckpoints", "IX_ProjectionType_NodeId"));
     }
 
     private async Task<bool> TableExistsAsync(string schemaName, string tableName)

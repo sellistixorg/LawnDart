@@ -25,6 +25,29 @@ public sealed class PostgresEventStoreContractTests : EventStoreContractTests
 
 [Collection(InMemoryContractCollection.Name)]
 [Trait("Category", "Contract")]
+public sealed class InMemoryEventIdContractTests : EventIdContractTests
+{
+    public InMemoryEventIdContractTests(InMemoryContractFixture fixture) : base(fixture.Backend) { }
+}
+
+[Collection("SqlServerContract")]
+[Trait("Category", "Integration")]
+[Trait("Category", "Contract")]
+public sealed class SqlServerEventIdContractTests : EventIdContractTests
+{
+    public SqlServerEventIdContractTests(SqlServerContractFixture fixture) : base(fixture.Backend) { }
+}
+
+[Collection("PostgresContract")]
+[Trait("Category", "Integration")]
+[Trait("Category", "Contract")]
+public sealed class PostgresEventIdContractTests : EventIdContractTests
+{
+    public PostgresEventIdContractTests(PostgresContractFixture fixture) : base(fixture.Backend) { }
+}
+
+[Collection(InMemoryContractCollection.Name)]
+[Trait("Category", "Contract")]
 public sealed class InMemoryRepositoryTenantContractTests : RepositoryTenantContractTests
 {
     public InMemoryRepositoryTenantContractTests(InMemoryContractFixture fixture) : base(fixture.Backend) { }
@@ -67,6 +90,29 @@ public sealed class SqlServerDcbContractTests : DcbContractTests
 public sealed class PostgresDcbContractTests : DcbContractTests
 {
     public PostgresDcbContractTests(PostgresContractFixture fixture) : base(fixture.Backend) { }
+}
+
+[Collection(InMemoryContractCollection.Name)]
+[Trait("Category", "Contract")]
+public sealed class InMemoryDcbStreamContractTests : DcbStreamContractTests
+{
+    public InMemoryDcbStreamContractTests(InMemoryContractFixture fixture) : base(fixture.Backend) { }
+}
+
+[Collection("SqlServerContract")]
+[Trait("Category", "Integration")]
+[Trait("Category", "Contract")]
+public sealed class SqlServerDcbStreamContractTests : DcbStreamContractTests
+{
+    public SqlServerDcbStreamContractTests(SqlServerContractFixture fixture) : base(fixture.Backend) { }
+}
+
+[Collection("PostgresContract")]
+[Trait("Category", "Integration")]
+[Trait("Category", "Contract")]
+public sealed class PostgresDcbStreamContractTests : DcbStreamContractTests
+{
+    public PostgresDcbStreamContractTests(PostgresContractFixture fixture) : base(fixture.Backend) { }
 }
 
 [Collection(InMemoryContractCollection.Name)]
@@ -544,4 +590,27 @@ public sealed class SqlServerStreamTagTableContractTests : StreamTagTableContrac
 public sealed class PostgresStreamTagTableContractTests : StreamTagTableContractTests
 {
     public PostgresStreamTagTableContractTests(PostgresContractFixture fixture) : base(fixture.Backend) { }
+}
+
+[Collection(InMemoryContractCollection.Name)]
+[Trait("Category", "Contract")]
+public sealed class InMemoryTenancyContractTests : TenancyContractTests
+{
+    public InMemoryTenancyContractTests(InMemoryContractFixture fixture) : base(fixture.Backend) { }
+}
+
+[Collection("SqlServerContract")]
+[Trait("Category", "Integration")]
+[Trait("Category", "Contract")]
+public sealed class SqlServerTenancyContractTests : TenancyContractTests
+{
+    public SqlServerTenancyContractTests(SqlServerContractFixture fixture) : base(fixture.Backend) { }
+}
+
+[Collection("PostgresContract")]
+[Trait("Category", "Integration")]
+[Trait("Category", "Contract")]
+public sealed class PostgresTenancyContractTests : TenancyContractTests
+{
+    public PostgresTenancyContractTests(PostgresContractFixture fixture) : base(fixture.Backend) { }
 }

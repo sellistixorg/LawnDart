@@ -1,3 +1,4 @@
+using LawnDart.EventSourcing.Postgres;
 using Npgsql;
 
 namespace LawnDart.EventSourcing.Postgres.EventStore;
@@ -29,5 +30,20 @@ internal static class PostgresPoolerHost
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// True when stream and tag reads should call PrepareAsync.
+    /// <see cref="PostgresEventStoreOptions.PrepareReadCommands"/> wins when set;
+    /// otherwise this uses <see cref="LooksLikeTransactionPooler"/>.
+    /// </summary>
+    internal static bool ShouldPrepareReadCommands(PostgresEventStoreOptions options)
+    {
+        if (options.PrepareReadCommands is bool prepare)
+            return prepare;
+
+        var connection = options.ConnectionString;
+        return !string.IsNullOrWhiteSpace(connection)
+            && !LooksLikeTransactionPooler(connection);
     }
 }

@@ -20,7 +20,6 @@ public sealed class InMemoryContractBackend : IFullContractBackend
     public ContractCapabilities Capabilities { get; } = new()
     {
         CanTurnOffNewEventsSignal = true,
-        EnforcesEventIdAcrossTenants = true,
         StreamIdsCaseInsensitive = false,
         AppendWritesOutboxRows = true,
         SecondInstanceSeesCommittedEvents = false,
@@ -33,6 +32,7 @@ public sealed class InMemoryContractBackend : IFullContractBackend
         CanPauseBeforeCommit = false,
         CanDropCommitReply = false,
         CanFailCommit = false,
+        CanFailAppendReadBack = false,
         CanKillConnection = false,
         CanBreakLiveReads = false,
         CanCorruptDcbSnapshot = false,
@@ -46,13 +46,14 @@ public sealed class InMemoryContractBackend : IFullContractBackend
     {
         var published = options.EnableOutbox ? ContractOutboxMaps.For(options) : null;
         var connected = options.EnableOutbox
-            ? _outboxes.GetOrAdd(options.SchemaName, _ => new InMemoryOutboxWriter(options.OutboxClaimLease))
+            ? _outboxes.GetOrAdd(options.SchemaName, _ => new InMemoryOutboxWriter(options.OutboxClaimLease, options.OutboxSentRetention))
             : null;
         var storeOptions = new InMemoryEventStoreOptions
         {
             SubscriptionPollInterval = options.SubscriptionPollInterval ?? TimeSpan.FromMilliseconds(50),
             SubscriptionChannelCapacity = options.SubscriptionChannelCapacity ?? 10_000,
-            RequireTenantId = options.RequireTenantId,
+            Tenancy = options.Tenancy,
+            SingleTenantId = options.SingleTenantId,
             ValidateNames = options.ValidateNames
         };
         var store = new InMemoryEventStore(
@@ -72,7 +73,8 @@ public sealed class InMemoryContractBackend : IFullContractBackend
             Signals = store,
             SignalCounters = new NewEventsSignalCounters(store.NewEvents),
             Hooks = UnavailableHooks.Instance,
-            Outbox = connected ?? new InMemoryOutboxWriter(options.OutboxClaimLease),
+            ReadStoredEventIdsAsync = _ => Task.FromResult(store.StoredEventIds()),
+            Outbox = connected ?? new InMemoryOutboxWriter(options.OutboxClaimLease, options.OutboxSentRetention),
             ReadLogEntries = () => [],
             SetPublishNewEventsSignal = value => store.PublishNewEventsSignal = value,
             MarkStreamArchivedAsync = (streamId, ct) => MarkArchivedAsync(store, streamId, ct)
@@ -85,7 +87,7 @@ public sealed class InMemoryContractBackend : IFullContractBackend
         string streamId,
         CancellationToken cancellationToken)
     {
-        var metadata = await store.GetStreamAsync(streamId, cancellationToken).ConfigureAwait(false);
+        var metadata = await store.GetStreamAsync(StreamId.Parse(streamId), cancellationToken).ConfigureAwait(false);
         Assert.NotNull(metadata);
         metadata!.Status = StreamStatus.Archived;
     }
@@ -94,7 +96,7 @@ public sealed class InMemoryContractBackend : IFullContractBackend
         ContractStoreOptions options,
         CancellationToken cancellationToken = default)
         => Task.FromResult<IOutboxWriter>(
-            _outboxes.GetOrAdd(options.SchemaName, _ => new InMemoryOutboxWriter(options.OutboxClaimLease)));
+            _outboxes.GetOrAdd(options.SchemaName, _ => new InMemoryOutboxWriter(options.OutboxClaimLease, options.OutboxSentRetention)));
 
     public Task<ContractInbox> OpenInboxAsync(
         ContractStoreOptions options,
@@ -116,7 +118,8 @@ public sealed class InMemoryContractBackend : IFullContractBackend
         var store = new InMemoryEventStore(contextName: options.SchemaName, options: new InMemoryEventStoreOptions
         {
             SubscriptionPollInterval = TimeSpan.FromMilliseconds(50),
-            RequireTenantId = options.RequireTenantId,
+            Tenancy = options.Tenancy,
+            SingleTenantId = options.SingleTenantId,
             ValidateNames = options.ValidateNames
         });
         var snapshots = new InMemorySnapshotStore();

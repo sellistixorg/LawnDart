@@ -25,7 +25,7 @@ public class SqlServerSubscriptionTests : IAsyncLifetime
     public async Task InitializeAsync()
     {
         _container = await MsSqlContainerStartup.StartAsync(() =>
-            new MsSqlBuilder(MsSqlTestImage.Server2025)
+            new MsSqlBuilder(MsSqlTestImage.Current)
                 .WithPassword("Test123!")
                 .Build());
         _connectionString = _container.GetConnectionString();
@@ -62,9 +62,9 @@ public class SqlServerSubscriptionTests : IAsyncLifetime
             .UseSqlServer(o =>
             {
                 o.ConnectionString = _connectionString;
-                o.RequireTenantId = false;
+                o.Tenancy = Tenancy.Single;
                 o.SchemaName = "di_default";
-                o.SqlSubscriptionPollInterval = TimeSpan.FromMilliseconds(50);
+                o.SubscriptionPollInterval = TimeSpan.FromMilliseconds(50);
             })
             .WithEventTypes(typeof(CatalogPlaceholderEvent));
 
@@ -85,15 +85,14 @@ public class SqlServerSubscriptionTests : IAsyncLifetime
         var store = new SqlServerEventStore(
             _connectionString,
             null,
-            "Events",
-            "Streams",
-            true,
+            "events",
+            "streams",
             new SqlServerEventStoreOptions
             {
-                RequireTenantId = false,
+                Tenancy = Tenancy.Single,
                 SchemaName = schema,
                 ContextName = schema,
-                SqlSubscriptionPollInterval = TimeSpan.FromSeconds(30),
+                SubscriptionPollInterval = TimeSpan.FromSeconds(30),
                 ReadHorizonGracePeriod = TimeSpan.FromMinutes(5)
             },
             null,
@@ -101,8 +100,8 @@ public class SqlServerSubscriptionTests : IAsyncLifetime
         await store.InitializeSchemaAsync();
 
         var log = (IEventLog)store;
-        var stream = "s-" + Guid.NewGuid().ToString("N");
-        await log.AppendAsync(stream, [new AppendEvent("hidden-probe", new byte[] { 1 })]);
+        var stream = "s:" + Guid.NewGuid().ToString("N");
+        await log.AppendAsync(StreamId.Parse(stream), [new AppendEvent("hidden-probe", new byte[] { 1 })]);
         var head = await log.GetCurrentSequenceAsync();
         await using var handle = ((IEventLogSubscriptions)store).Subscribe("hidden", head + 1);
         await WaitForWaitersAsync(store.NewEvents, 1);
@@ -112,10 +111,10 @@ public class SqlServerSubscriptionTests : IAsyncLifetime
         var transaction = (SqlTransaction)await connection.BeginTransactionAsync();
         await using var transactionDisposal = transaction.ConfigureAwait(false);
         await using (var insert = new SqlCommand(
-            "INSERT INTO [" + schema + "].[AppendFence] DEFAULT VALUES", connection, transaction))
+            "INSERT INTO [" + schema + "].[append_fence] DEFAULT VALUES", connection, transaction))
             await insert.ExecuteNonQueryAsync();
 
-        var appended = await log.AppendAsync(stream, [new AppendEvent("hidden-probe", new byte[] { 2 })]);
+        var appended = await log.AppendAsync(StreamId.Parse(stream), [new AppendEvent("hidden-probe", new byte[] { 2 })]);
         using (var duringHold = new CancellationTokenSource(TimeSpan.FromMilliseconds(400)))
         {
             var sawEarly = false;
@@ -160,16 +159,15 @@ public class SqlServerSubscriptionTests : IAsyncLifetime
         new(
             _connectionString,
             null,
-            "Events",
-            "Streams",
-            true,
+            "events",
+            "streams",
             new SqlServerEventStoreOptions
             {
-                RequireTenantId = false,
+                Tenancy = Tenancy.Single,
                 SchemaName = schema,
                 ContextName = contextName,
-                SqlSubscriptionPollInterval = TimeSpan.FromMilliseconds(pollMs),
-                SqlSubscriptionBatchSize = batchSize,
+                SubscriptionPollInterval = TimeSpan.FromMilliseconds(pollMs),
+                SubscriptionBatchSize = batchSize,
                 SubscriptionChannelCapacity = channelCapacity
             },
             null,

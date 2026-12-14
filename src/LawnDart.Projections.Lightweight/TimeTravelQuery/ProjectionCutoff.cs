@@ -11,7 +11,10 @@ public enum CutoffKind
     /// <summary>Replay events up to and including the specified stream version (SingleStream only).</summary>
     Version,
 
-    /// <summary>Replay events whose <c>EventMetadata.Timestamp</c> is on or before the specified value.</summary>
+    /// <summary>
+    /// Replay events whose <c>EventMetadata.Timestamp</c> is on or before the specified value.
+    /// The stores leave that value as written. It is not the commit time (<c>recorded_at</c>).
+    /// </summary>
     Timestamp
 }
 
@@ -31,7 +34,10 @@ public sealed record ProjectionCutoff
     /// <summary>The stream version upper bound (inclusive). Set when <see cref="Kind"/> is <see cref="CutoffKind.Version"/>.</summary>
     public long? Version { get; private init; }
 
-    /// <summary>The timestamp upper bound (inclusive). Set when <see cref="Kind"/> is <see cref="CutoffKind.Timestamp"/>.</summary>
+    /// <summary>
+    /// Upper bound on <c>EventMetadata.Timestamp</c> (inclusive). Set when <see cref="Kind"/> is <see cref="CutoffKind.Timestamp"/>.
+    /// The stores leave that value as written. It is not the commit time.
+    /// </summary>
     public DateTime? Timestamp { get; private init; }
 
     /// <summary>
@@ -50,6 +56,7 @@ public sealed record ProjectionCutoff
 
     /// <summary>
     /// Replay events whose <c>EventMetadata.Timestamp</c> is on or before the specified UTC timestamp.
+    /// The stores leave that value as written. It is not the commit time.
     /// Supported by all projection kinds.
     /// </summary>
     public static ProjectionCutoff AtTimestamp(DateTime timestamp) =>

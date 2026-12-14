@@ -42,7 +42,7 @@ Host grammar: [DI Grammar](../DI_GRAMMAR.md). Envelope fields:
 Happy-path host:
 
 ```csharp
-services.AddLawnDart(o => o.RequireTenantId = false);
+services.AddLawnDart(o => o.Tenancy = Tenancy.Single);
 services.AddInMemoryProjectionStores("default");
 services.AddBoundedContext("default")
     .UseInMemory()
@@ -74,9 +74,12 @@ you registered stays.
 [BACKEND_SELECTION.md](../BACKEND_SELECTION.md).
 
 Log records store a payload-format number, `CodecId` (`byte`). The media
-type stays on `IEventSerializer.ContentType`. SQL Server uses
-one `EventData` (`VARBINARY`) column. `WithEventTypes` is required. Drop
-and recreate SQL event, outbox, and inbox tables on a pre-1.0 schema change.
+type stays on `IEventSerializer.ContentType`. SQL Server and Postgres store
+the payload in `payload`, with `event_type_id`, `tenant_key`, `stream_key`,
+`recorded_at`, and tag ids. See
+[SQL Server](eventsourcing-sqlserver.md) and
+[Postgres](eventsourcing-postgres.md). `WithEventTypes` is required. Drop
+and recreate event, outbox, and inbox tables on a pre-1.0 schema change.
 There is no in-place migration.
 
 See the [extension method index](../EXTENSION_METHOD_INDEX.md).

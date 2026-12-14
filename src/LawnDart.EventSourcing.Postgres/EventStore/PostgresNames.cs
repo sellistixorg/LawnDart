@@ -11,7 +11,7 @@ internal sealed class PostgresNames
 {
     private readonly string _eventsTable;
     private readonly string _streamsTable;
-    private readonly string _tagsTable;
+    private readonly string _eventTagsTable;
     private readonly string _streamTagsTable;
 
     public PostgresNames(PostgresEventStoreOptions options)
@@ -19,22 +19,22 @@ internal sealed class PostgresNames
         Schema = PgIdentifier.RequireSchema(options.SchemaName);
         _eventsTable = options.EventsTableName;
         _streamsTable = options.StreamsTableName;
-        _tagsTable = options.EventTagsTableName;
+        _eventTagsTable = options.EventTagsTableName;
         _streamTagsTable = StreamTagsName(_streamsTable);
         StreamTagsTable = _streamTagsTable;
+        TagRegistryTable = TagRegistryName(_streamsTable);
         Events = PgIdentifier.Qualify(Schema, _eventsTable);
-        EventsShared = PgIdentifier.Qualify(Schema, _eventsTable + "_shared");
         Streams = PgIdentifier.Qualify(Schema, _streamsTable);
-        StreamsShared = PgIdentifier.Qualify(Schema, _streamsTable + "_shared");
         StreamTags = PgIdentifier.Qualify(Schema, _streamTagsTable);
-        StreamTagsShared = PgIdentifier.Qualify(Schema, _streamTagsTable + "_shared");
-        Tags = PgIdentifier.Qualify(Schema, _tagsTable);
-        TagsShared = PgIdentifier.Qualify(Schema, _tagsTable + "_shared");
+        EventTags = PgIdentifier.Qualify(Schema, _eventTagsTable);
+        TagRegistry = PgIdentifier.Qualify(Schema, TagRegistryTable);
         Types = PgIdentifier.Qualify(Schema, options.EventTypesTableName);
+        Tenants = PgIdentifier.Qualify(Schema, TenantsTableName);
         SchemaInfo = PgIdentifier.Qualify(Schema, options.SchemaInfoTableName);
         Outbox = PgIdentifier.Qualify(Schema, options.OutboxTableName);
         Sequence = PgIdentifier.Qualify(Schema, "event_position");
         Append = PgIdentifier.Qualify(Schema, "append_to_stream");
+        EnsurePartitions = PgIdentifier.Qualify(Schema, EnsurePartitionsFunction);
         ExactText = PgIdentifier.Qualify(Schema, "exact_text");
         NotifyChannel = NotifyChannelFor(Schema);
     }
@@ -80,23 +80,31 @@ internal sealed class PostgresNames
 
     public string Events { get; }
 
-    public string EventsShared { get; }
-
     public string Streams { get; }
 
-    public string StreamsShared { get; }
-
-    /// <summary>One row per stream tag. The primary key is (tenant_id, tag, stream_id).</summary>
+    /// <summary>One row per stream tag. The primary key is (tag_id, stream_key).</summary>
     public string StreamTags { get; }
+
+    /// <summary>
+    /// Tag text to whole-number tag id, one row per tag and tenant. The same text
+    /// in two tenants has two ids. Rows are never deleted.
+    /// </summary>
+    public string TagRegistry { get; }
+
+    /// <summary>Tenant text to whole-number key. Key 0 is the reserved <c>default</c> tenant.</summary>
+    public string Tenants { get; }
 
     /// <summary>Unqualified stream tag table name.</summary>
     internal string StreamTagsTable { get; }
 
-    public string StreamTagsShared { get; }
+    /// <summary>Unqualified tag registry table name.</summary>
+    internal string TagRegistryTable { get; }
 
-    public string Tags { get; }
-
-    public string TagsShared { get; }
+    /// <summary>
+    /// Quoted <c>event_tags</c> table: one row per event tag, keyed by (tag_id, global_position).
+    /// Split into position ranges like the events table.
+    /// </summary>
+    public string EventTags { get; }
 
     public string Types { get; }
 
@@ -109,24 +117,44 @@ internal sealed class PostgresNames
 
     public string Append { get; }
 
+    /// <summary>Function that creates position ranges up to a target.</summary>
+    public string EnsurePartitions { get; }
+
+    /// <summary>Unqualified name of the range function.</summary>
+    internal const string EnsurePartitionsFunction = "ensure_event_partitions";
+
+    /// <summary>Unqualified tenants table name. Key 0 is the reserved default tenant.</summary>
+    internal const string TenantsTableName = "tenants";
+
+    /// <summary>Unquoted events table name. Range tables are this name plus <c>_p</c> and the range number.</summary>
+    internal string EventsTable => _eventsTable;
+
+    /// <summary>Unquoted event tag table name. Range tables are this name plus <c>_p</c> and the range number.</summary>
+    internal string EventTagsTable => _eventTagsTable;
+
+    /// <summary>Quoted range table of the events table for range <paramref name="range"/>.</summary>
+    public string EventsRange(long range) => PgIdentifier.Qualify(Schema, _eventsTable + "_p" + range.ToString(CultureInfo.InvariantCulture));
+
+    /// <summary>Quoted range table of the event tag table for range <paramref name="range"/>.</summary>
+    public string EventTagsRange(long range) => PgIdentifier.Qualify(Schema, _eventTagsTable + "_p" + range.ToString(CultureInfo.InvariantCulture));
+
     public string ExactText { get; }
 
     /// <summary>NOTIFY channel. The payload is the newest position, never an event.</summary>
     public string NotifyChannel { get; }
-
-    public string EventsHash(int remainder) => Hash(_eventsTable, remainder);
-
-    public string StreamsHash(int remainder) => Hash(_streamsTable, remainder);
-
-    public string StreamTagsHash(int remainder) => Hash(_streamTagsTable, remainder);
-
-    public string TagsHash(int remainder) => Hash(_tagsTable, remainder);
 
     private static string StreamTagsName(string streamsTable)
         => string.Equals(streamsTable, "streams", StringComparison.Ordinal)
             ? "stream_tags"
             : streamsTable + "_tags";
 
-    private string Hash(string table, int remainder)
-        => PgIdentifier.Qualify(Schema, table + "_shared_h" + remainder.ToString(CultureInfo.InvariantCulture));
+    /// <summary>
+    /// <c>tags</c> with the default streams table name, otherwise the streams table
+    /// name plus <c>_tag_registry</c>, so two stores with different table names in one
+    /// schema keep separate registries.
+    /// </summary>
+    private static string TagRegistryName(string streamsTable)
+        => string.Equals(streamsTable, "streams", StringComparison.Ordinal)
+            ? "tags"
+            : streamsTable + "_tag_registry";
 }

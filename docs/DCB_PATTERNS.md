@@ -8,6 +8,11 @@ Each new event is stored with only its own tags.
 Use DCB when a rule spans more than one identity (book and member,
 student and section). Use an aggregate when one stream owns the rule.
 
+Every DCB append lands in the tenant's fixed `dcb` stream (`{tenantId}:dcb`).
+Read and subscribe to those events with a query, not with `ReadStreamAsync`
+or a stream subscription. See
+[STREAM_IDS.md](STREAM_IDS.md#dcb).
+
 Academy `EnrollmentEntity` is the runnable host. Its decision is one
 item, so that item requires both the student tag and the section tag.
 
@@ -16,13 +21,13 @@ The Library borrow decision is `BookLoan.ForLoan`. Add book is
 
 ```csharp
 public static Query ForBook(Guid bookId) =>
-    Query.FromItems(QueryItem.ByTags($"book:{bookId}"));
+    Query.FromItems(QueryItem.ByTags(Tag.Create("book", bookId.ToString())));
 
 public static Query ForLoan(Guid bookId, Guid memberId) => Query.FromItems(
-    QueryItem.ByTags($"book:{bookId}"),
+    QueryItem.ByTags(Tag.Create("book", bookId.ToString())),
     QueryItem.ByTypeAndTags(
         ["book-borrowed", "book-returned"],
-        [$"member:{memberId}"]));
+        [Tag.Create("member", memberId.ToString())]));
 ```
 
 `AddBookHandler` loads `ForBook`. `BorrowBookHandler` and
@@ -56,10 +61,10 @@ public class EnrollmentEntity : DcbEntity<EnrollmentState>
         if (State.IsCancelled)
             throw new InvalidOperationException("Enrollment has been cancelled.");
 
-        Emit(new SeatReserved(Guid.NewGuid(), DateTime.UtcNow, _sectionId, _studentId),
+        Emit(new SeatReserved(Guid.CreateVersion7(), DateTime.UtcNow, _sectionId, _studentId),
             $"student:{_studentId}", $"section:{_sectionId}", $"course:{cmd.CourseId}");
 
-        Emit(new StudentEnrolled(Guid.NewGuid(), DateTime.UtcNow, _studentId, cmd.CourseId),
+        Emit(new StudentEnrolled(Guid.CreateVersion7(), DateTime.UtcNow, _studentId, cmd.CourseId),
             $"student:{_studentId}", $"section:{_sectionId}", $"course:{cmd.CourseId}");
     }
 }
@@ -94,6 +99,30 @@ var entity = await _dcbRepository.GetOrCreateEntityAsync<EnrollmentEntity>(query
 
 `enrollmentTags` is `student:{id}` and `section:{id}`. That one item
 requires both tags.
+
+## Versions and position
+
+The version of a dynamic consistency boundary event only increases. It is not a count of events in that stream, and it has gaps. That is the whole promise. The in-memory store, SQL Server, and Postgres currently set that version to the event's global position (`SequencePosition`). An ordinary stream append between two of these appends consumes a position, so the next version skips. `AppendResult.LastStreamVersion` stays -1 for this append.
+
+Order events, fence an append, and resume a read or a subscription with `SequencePosition`. Read the events the decision cares about from `IEventLog`, then pass the last position as `After`:
+
+```csharp
+EventLogQueryResult decision = await log.ReadByQueryAsync(Query.FromItems(QueryItem.ByType("TestEvent")));
+long? after = decision.Events.Count == 0
+    ? null
+    : decision.Events[^1].SequencePosition;
+AppendCondition condition = AppendCondition.FailIfMatches(
+    Query.FromItems(QueryItem.ByType("TestEvent")),
+    after);
+```
+
+`FailIfMatches` stores the query on `FailIfEventsMatch`. The append throws `ConcurrencyException` when an event matches that query. `After` ignores events at that position and earlier. Only a later position can fail the append. A null `After` checks every event. There is no separate condition exception.
+
+`ReadStreamAsync`, `ReadStreamEnumerableAsync`, and `EventSubscriptionFilter.ForStream` throw `ArgumentException` for `StreamId.Dcb` and for `StreamId.Dcb(tenantId)`. Read with `ReadByQueryAsync` or `ReadByQueryStreamAsync`. Subscribe with `EventSubscriptionFilter.ForQuery`. A query subscription delivers the event at the append's sequence position.
+
+`AppendAsync(StreamId.Dcb(tenantId), events)` writes with no condition. An expected version throws `ArgumentException` and writes nothing.
+
+A retried conditional append is stopped by the condition, not by the event id. The second call throws `ConcurrencyException`, and one event is stored. Event ids are stored, not unique. See [Backend differences](BACKEND_DIFFERENCES.md).
 
 ## Versus choreography
 

@@ -17,6 +17,7 @@ using LawnDart.EventStore;
 using LawnDart.Metadata;
 using LawnDart.Outbox;
 using LawnDart.Publishing;
+using LawnDart.Sql;
 using LawnDart.Serialization;
 using LawnDart.EventSourcing.Serialization;
 using LawnDart.Snapshots;
@@ -36,8 +37,9 @@ public static class LawnDartSqlServerExtensions
 
     /// <summary>
     /// Configures this bounded context to use the SQL Server event store.
-    /// Tables and sequences are created in the schema specified by
-    /// <see cref="SqlServerEventStoreOptions.SchemaName"/> (defaults to <c>"dbo"</c>).
+    /// Tables and sequences are created in <see cref="SqlServerEventStoreOptions.SchemaName"/>.
+    /// The <c>default</c> context uses <c>lawndart</c>. Any other context uses its own name.
+    /// Two contexts on one database that resolve to the same schema are refused here.
     /// </summary>
     /// <remarks>
     /// All context-specific services (<see cref="IEventStore"/>,
@@ -69,18 +71,30 @@ public static class LawnDartSqlServerExtensions
         var contextName = builder.ContextName;
 
         // Build options eagerly so we can read SchemaName / ConnectionString at registration time.
-        // Copy the name check first so the callback can still override it.
+        // Copy tenancy and name check first so the callback can still override them.
+        var hostOptions = LawnDartNames.ReadOptions(services);
         var options = new SqlServerEventStoreOptions
         {
             ContextName = contextName,
-            ValidateNames = LawnDartNames.IsFormatCheckEnabled(services),
+            Tenancy = hostOptions.Tenancy,
+            SingleTenantId = hostOptions.SingleTenantId,
+            ValidateNames = hostOptions.ValidateNames,
         };
         configure(options);
+        options.EnsureValid();
 
         if (string.IsNullOrWhiteSpace(options.ConnectionString))
             throw new ArgumentException(
                 $"ConnectionString must be set in the SqlServerEventStoreOptions configure action " +
                 $"for bounded context '{contextName}'.");
+
+        ContextSchemaClaims.Claim(
+            services,
+            "SQL Server",
+            DatabaseKey(options.ConnectionString),
+            options.SchemaName,
+            contextName,
+            ignoreCase: true);
 
         services.AddKeyedSingleton(contextName, LawnDart.EventSourcing.Context.EventStoreContextMarker.Instance);
 
@@ -94,7 +108,9 @@ public static class LawnDartSqlServerExtensions
                 options.OutboxTableName,
                 sp.GetService<ILogger<SqlServerOutboxWriter>>(),
                 options.SchemaName,
-                options.OutboxClaimLease));
+                options.OutboxClaimLease,
+                options.MigrationConnectionString,
+                options.OutboxSentRetention));
 
         // Keyed event store
         services.AddKeyedSingleton<IEventStore>(contextName, (sp, key) =>
@@ -120,9 +136,8 @@ public static class LawnDartSqlServerExtensions
             return new SqlServerEventStore(
                 options.ConnectionString,
                 serializer,
-                options.EventStoreTableName,
-                options.StreamRegistryTableName,
-                true,
+                options.EventsTableName,
+                options.StreamsTableName,
                 options,
                 outbox,
                 logger,
@@ -181,7 +196,7 @@ public static class LawnDartSqlServerExtensions
                 // with the context's event types, before any publisher error.
                 var store = sp.GetRequiredKeyedService<IEventStore>(contextName);
                 var outboxWriter = sp.GetRequiredKeyedService<IOutboxWriter>(contextName);
-                return OutboxHost.Create(sp, contextName, outboxWriter, (store as ISignalsNewEvents)?.NewEvents);
+                return OutboxHost.Create(sp, contextName, outboxWriter, (store as ISignalsNewEvents)?.NewEvents, options.OutboxSentRetention);
             });
         }
 
@@ -199,6 +214,20 @@ public static class LawnDartSqlServerExtensions
         });
 
         return builder;
+    }
+
+    /// <summary>Server and database of a connection string, for the shared-schema check.</summary>
+    private static string DatabaseKey(string? connectionString)
+    {
+        try
+        {
+            var builder = new Microsoft.Data.SqlClient.SqlConnectionStringBuilder(connectionString);
+            return builder.DataSource.Trim().ToUpperInvariant() + "|" + builder.InitialCatalog.Trim().ToUpperInvariant();
+        }
+        catch (ArgumentException)
+        {
+            return connectionString ?? "";
+        }
     }
 
     /// <summary>
@@ -235,7 +264,7 @@ public static class LawnDartSqlServerExtensions
             var options = sp.GetRequiredKeyedService<SqlServerEventStoreOptions>((string)key!);
             return new SqlServerSnapshotStore(
                 options,
-                options.EventStoreTableName,
+                options.EventsTableName,
                 sp.GetService<ILogger<SqlServerSnapshotStore>>());
         });
 

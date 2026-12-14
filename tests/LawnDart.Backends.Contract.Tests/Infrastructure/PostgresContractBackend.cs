@@ -31,7 +31,6 @@ public sealed class PostgresContractBackend : IFullContractBackend
         Capabilities = new ContractCapabilities
         {
             CanTurnOffNewEventsSignal = true,
-            EnforcesEventIdAcrossTenants = false,
             StreamIdsCaseInsensitive = false,
             StreamIdPrefixCaseInsensitive = false,
             AppendWritesOutboxRows = true,
@@ -42,6 +41,7 @@ public sealed class PostgresContractBackend : IFullContractBackend
             AppendLocksPerTag = true,
             CanDropCommitReply = true,
             CanFailCommit = true,
+            CanFailAppendReadBack = true,
             CanKillConnection = true,
             HasReadHorizon = true,
             UnknownEventNameMarksQueryUnresolved = true,
@@ -65,10 +65,26 @@ public sealed class PostgresContractBackend : IFullContractBackend
 
     public string Name => "Postgres";
 
+    /// <summary>
+    /// Events range size for every store this backend opens. <c>LAWNDART_TEST_PG_PARTITION_SIZE</c>
+    /// sets a small size so the whole suite crosses ranges; the default is the store default.
+    /// </summary>
+    internal static long TestPartitionSize { get; } =
+        long.TryParse(Environment.GetEnvironmentVariable("LAWNDART_TEST_PG_PARTITION_SIZE"), out var size) && size > 0
+            ? size
+            : PostgresEventStoreOptions.DefaultPartitionSize;
+
     public ContractCapabilities Capabilities { get; }
 
+    public Task<ContractEventStore> OpenEventStoreAsync(
+        ContractStoreOptions options,
+        CancellationToken cancellationToken = default)
+        => OpenEventStoreAsync(options, configure: null, cancellationToken);
+
+    /// <summary>Opens a store with Postgres options changed by <paramref name="configure"/>.</summary>
     public async Task<ContractEventStore> OpenEventStoreAsync(
         ContractStoreOptions options,
+        Action<PostgresEventStoreOptions>? configure,
         CancellationToken cancellationToken = default)
     {
         var published = options.EnableOutbox ? ContractOutboxMaps.For(options) : null;
@@ -79,20 +95,23 @@ public sealed class PostgresContractBackend : IFullContractBackend
             MigrationConnectionString = _migrationConnectionString,
             SchemaName = options.SchemaName,
             ContextName = options.SchemaName,
-            RequireTenantId = options.RequireTenantId,
+            Tenancy = options.Tenancy,
+            SingleTenantId = options.SingleTenantId,
             ValidateNames = options.ValidateNames,
             EnableOutbox = options.EnableOutbox,
-            EnableStreamRegistry = options.EnableRegistry,
             BackupPollInterval = options.SubscriptionPollInterval
                 ?? (_pollOnly ? TimeSpan.FromMilliseconds(50) : TimeSpan.FromSeconds(30)),
             PollOnlyInterval = options.SubscriptionPollInterval ?? TimeSpan.FromMilliseconds(50),
             SubscriptionBatchSize = options.SubscriptionBatchSize ?? 500,
-            SubscriptionChannelCapacity = options.SubscriptionChannelCapacity ?? 10_000
+            SubscriptionChannelCapacity = options.SubscriptionChannelCapacity ?? 10_000,
+            PartitionSize = TestPartitionSize,
+            AllowTinyPartitionsForTests = true
         };
         if (options.ReadHorizonGracePeriod is { } grace)
             storeOptions.ReadHorizonGracePeriod = grace;
         if (options.OutboxClaimLease is { } lease)
             storeOptions.OutboxClaimLease = lease;
+        configure?.Invoke(storeOptions);
 
         var store = new PostgresEventStore(
             _connectionString,
@@ -116,11 +135,28 @@ public sealed class PostgresContractBackend : IFullContractBackend
             Signals = store,
             SignalCounters = new NewEventsSignalCounters(store.NewEvents),
             Hooks = new PostgresContractHooks(store, _connectionString, _migrationConnectionString ?? _connectionString),
-            Outbox = CreateOutbox(options.SchemaName, options.OutboxClaimLease),
+            ReadStoredEventIdsAsync = ct => ReadStoredEventIdsAsync(store, ct),
+            Outbox = CreateOutbox(options.SchemaName, options.OutboxClaimLease, options.OutboxSentRetention),
             ReadLogEntries = () => logger.Entries,
             SetPublishNewEventsSignal = value => store.PublishNewEventsSignal = value,
             MarkStreamArchivedAsync = (streamId, ct) => MarkArchivedAsync(store, streamId, ct)
         };
+    }
+
+    private static async Task<IReadOnlyList<Guid>> ReadStoredEventIdsAsync(
+        PostgresEventStore store,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(store.ConnectionString);
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = new NpgsqlCommand(
+            $"SELECT event_id FROM {store.QualifiedEventsTable} ORDER BY global_position",
+            connection);
+        var ids = new List<Guid>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            ids.Add(reader.GetGuid(0));
+        return ids;
     }
 
     private static async Task MarkArchivedAsync(
@@ -133,13 +169,13 @@ public sealed class PostgresContractBackend : IFullContractBackend
         await using var command = new NpgsqlCommand(
             $"UPDATE {store.QualifiedStreamsTable} SET status = 'Archived' WHERE stream_id = @stream",
             connection);
-        command.Parameters.AddWithValue("stream", streamId);
+        command.Parameters.AddWithValue("stream", streamId.ToString());
         Assert.Equal(1, await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false));
     }
 
     public async Task<IOutboxWriter> OpenOutboxAsync(ContractStoreOptions options, CancellationToken cancellationToken = default)
     {
-        var writer = CreateOutbox(options.SchemaName, options.OutboxClaimLease);
+        var writer = CreateOutbox(options.SchemaName, options.OutboxClaimLease, options.OutboxSentRetention);
         await _ready.GetOrAdd(
             _connectionString + "|outbox|" + options.SchemaName,
             _ => writer.InitializeSchemaAsync(cancellationToken)).ConfigureAwait(false);
@@ -181,7 +217,8 @@ public sealed class PostgresContractBackend : IFullContractBackend
             ConnectionString = _connectionString,
             MigrationConnectionString = _migrationConnectionString ?? _connectionString,
             SchemaName = options.SchemaName,
-            RequireTenantId = options.RequireTenantId,
+            Tenancy = options.Tenancy,
+            SingleTenantId = options.SingleTenantId,
             ValidateNames = options.ValidateNames
         };
         var snapshots = new PostgresSnapshotStore(snapshotOptions);
@@ -218,12 +255,13 @@ public sealed class PostgresContractBackend : IFullContractBackend
         };
     }
 
-    private PostgresOutboxWriter CreateOutbox(string schema, TimeSpan? claimLease)
+    private PostgresOutboxWriter CreateOutbox(string schema, TimeSpan? claimLease, TimeSpan? sentRetention)
         => new(
             _connectionString,
             schemaName: schema,
             claimLease: claimLease,
-            migrationConnectionString: _migrationConnectionString ?? _connectionString);
+            migrationConnectionString: _migrationConnectionString ?? _connectionString,
+            sentRetention: sentRetention);
 
     private PostgresInboxStore CreateInbox(string schema, MessagingOptions messaging)
         => new(
@@ -291,6 +329,8 @@ sealed class PostgresContractHooks : IContractHooks
 
     public bool CanFailCommit => true;
 
+    public bool CanFailAppendReadBack => true;
+
     public bool CanKillConnection => true;
 
     public bool CanBreakLiveReads => true;
@@ -327,6 +367,8 @@ sealed class PostgresContractHooks : IContractHooks
             throw new InvalidOperationException("commit did not finish");
         };
     }
+
+    public void FailNextReadBack() => _store.FailAppendReadBack = true;
 
     public async Task KillOpenConnectionAsync(CancellationToken cancellationToken = default)
     {

@@ -5,9 +5,9 @@ namespace LawnDart.EventSourcing.SqlServer.EventStore;
 /// </summary>
 /// <remarks>
 /// The predicate does not apply a <c>COLLATE</c> clause. SQL Server then uses the
-/// <c>StreamId</c> column collation, so <c>LIKE 'prefix%'</c> can seek the primary key.
-/// A new database is case-insensitive. The in-memory store uses
-/// <see cref="StringComparison.OrdinalIgnoreCase"/>.
+/// <c>stream_id</c> column collation. That collation is binary, so the match is exact and
+/// case sensitive, as on Postgres, and <c>LIKE 'prefix%'</c> can seek the index.
+/// The in-memory store uses <see cref="StringComparison.OrdinalIgnoreCase"/>.
 /// </remarks>
 internal static class StreamIdPrefixSql
 {

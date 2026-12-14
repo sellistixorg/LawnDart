@@ -40,3 +40,4 @@ Typical first path:
 4. [Learning Path](learning-path/README.md)
 5. [CES matrix](CES_MATRIX.md)
 6. [Eventhesis adapter](EVENTHESIS.md)
+7. [Build kit](BUILD_KIT.md)

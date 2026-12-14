@@ -1,7 +1,6 @@
 using System.Collections.Concurrent;
 using System.Data;
 using System.Runtime.CompilerServices;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading.Channels;
@@ -25,45 +24,61 @@ namespace LawnDart.EventSourcing.SqlServer.EventStore;
 /// </summary>
 public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions, IEventLog, IEventLogSubscriptions, ISignalsNewEvents
 {
+    /// <summary>Columns of an event read, in the order <see cref="ReadEventRow"/> reads them.</summary>
     internal const string StreamEventColumns =
-        "StreamId, Version, SequencePosition, EventTypeId, EventData, SchemaVersion, CodecId, Tags, Metadata, Timestamp";
+        "s.stream_id, e.version, e.global_position, e.event_type_id, e.payload, e.schema_version, e.codec_id, e.tags, e.metadata, e.recorded_at, e.tenant_key, e.stream_key";
 
-    /// <summary>Extended property written on a fresh events table. Mismatch is a wipe.</summary>
-    internal const string SchemaFormatPropertyName = "LawnDart_SchemaFormat";
+    /// <summary>Extended property that earlier releases wrote on the events table. Read only, to name a refused format.</summary>
+    internal const string LegacySchemaFormatPropertyName = "LawnDart_SchemaFormat";
 
     /// <summary>
-    /// Format 6: event tags store a tag id and an event type id. Stream tags
-    /// store a tag id and a stream key. Events stay clustered on global position.
-    /// An older stamp is not opened.
+    /// Format 7: lower case names, whole-number tenant and stream keys, one bigint tag id
+    /// per tag text and tenant, tags kept as text on the event row, and metadata and snapshot
+    /// state kept as bytes. Position ranges and row compression are part of this layout.
+    /// An older stamp is not opened. A format 7 database from before position ranges,
+    /// or whose tag tables still use an int tag id, is not opened.
     /// </summary>
-    internal const string CurrentSchemaFormat = "6";
+    internal const string CurrentSchemaFormat = "7";
 
     /// <summary>Single-use rows that hold a rowversion for the life of an append transaction.</summary>
-    internal const string AppendFenceTableName = "AppendFence";
+    internal const string AppendFenceTableName = "append_fence";
 
     /// <summary>Ordinal tag match. The same rule as <see cref="EventQueryMatcher"/>.</summary>
     internal const string TagCollation = "Latin1_General_100_BIN2";
 
-    internal const string PartitionHashIndexName = "IX_Events_PartitionHash_SequencePosition";
-
     /// <summary>Stream loads seek this index. The key is stream, then version.</summary>
-    internal const string StreamKeyIndexName = "IX_Events_StreamKey_Version";
+    internal const string StreamKeyIndexName = "ix_events_stream";
 
-    /// <summary>One event id per tenant.</summary>
-    internal const string TenantEventIdIndexName = "UX_TenantId_EventId";
+    /// <summary>Reads by event type seek this index.</summary>
+    internal const string TypeIndexName = "ix_events_type";
+
+    /// <summary>Reads by tenant seek this index. Created for shared tenancy only.</summary>
+    internal const string TenantIndexName = "ix_events_tenant";
+
+    internal const string StreamsAggregateTypeIndexName = "ix_streams_aggregate_type";
+
+    internal const string StreamsStreamIdIndexName = "ix_streams_stream_id";
+
+    internal const string StreamTagsByStreamIndexName = "ix_stream_tags_stream";
+
+    /// <summary>Tag and event type reads seek this index. The key is tag, type, then position.</summary>
+    internal const string EventTagsTypeIndexName = "ix_event_tags_type";
 
     internal string EventTypesTableName => _typesTableName;
 
     private readonly EventSession _session;
     private readonly EventStoreAdapter _adapter;
     private readonly string _connectionString;
+    private readonly string _migrationConnectionString;
     private readonly string _tableName;
     private readonly string _registryTableName;
     private readonly string _tagsTableName;
     private readonly string _typesTableName;
-    private readonly bool _enableRegistry;
+    private readonly string _tenantsTableName = TenantsTableName;
     private readonly EventTypeIdCache _eventTypes = new();
+    private readonly TenantKeyCache _tenantKeys = new();
     private readonly TagIdCache _tagIds = new();
+    private readonly ConcurrentDictionary<string, int> _tagFirstIdCounts = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _typeCacheRefresh = new(1, 1);
     private readonly SqlServerEventStoreOptions _options;
     private readonly ILogger<SqlServerEventStore>? _logger;
@@ -80,7 +95,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
     /// In-process wake-up for this store. Raised after a save commits.
     /// Call <see cref="NewEventsSignal.Notify"/> on this same object when events
     /// were committed outside this store. Saves from another process are still
-    /// picked up on <see cref="SqlServerEventStoreOptions.SqlSubscriptionPollInterval"/>.
+    /// picked up on <see cref="SqlServerEventStoreOptions.SubscriptionPollInterval"/>.
     /// </summary>
     public NewEventsSignal NewEvents => _newEvents;
 
@@ -89,7 +104,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
     /// </summary>
     internal bool PublishNewEventsSignal { get; set; } = true;
 
-    // Schema-qualification helpers — pre-computed once in the constructor.
+    // Schema-qualification helpers, computed once in the constructor.
     private readonly string _schemaName;
     private readonly string _qTable;
     private readonly string _qRegistry;
@@ -102,6 +117,8 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
     private readonly string _qSequence;
     private readonly string _qStreamKeySequence;
     private readonly string _qFence;
+    private readonly string _qTenants;
+    private readonly string _qSchemaInfo;
 
     /// <summary>
     /// Test seam. Invoked inside the append transaction after the events are
@@ -115,6 +132,18 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
     /// </summary>
     internal Func<SqlTransaction, CancellationToken, Task>? CommitHook { get; set; }
 
+    /// <summary>
+    /// Test seam. Throws before the append transaction opens, inside the retry loop.
+    /// A transient <see cref="SqlException"/> here is retried. Commit has not been attempted.
+    /// </summary>
+    internal Func<Exception?>? FailAppendBeforeBatch { get; set; }
+
+    /// <summary>
+    /// Test seam. The follow-up read of the reserved positions throws, so the caller sees
+    /// <see cref="AppendOutcomeUnknownException"/> and the append is not sent again.
+    /// </summary>
+    internal bool FailAppendReadBack { get; set; }
+
     internal string QualifiedEventsTable => _qTable;
 
     internal string QualifiedRegistryTable => _qRegistry;
@@ -127,16 +156,25 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
 
     internal string TagRegistryTableName => _tagRegistryTableName;
 
+    /// <summary>Tag ids this process has read from committed rows. A miss is not stored.</summary>
+    internal TagIdCache TagIds => _tagIds;
+
+    /// <summary>Tenant keys this process has read from committed rows.</summary>
+    internal TenantKeyCache TenantKeys => _tenantKeys;
+
     internal string QualifiedTypesTable => _qTypes;
 
     internal string QualifiedSequence => _qSequence;
 
+    internal string QualifiedTenantsTable => _qTenants;
+
+    internal string QualifiedSchemaInfoTable => _qSchemaInfo;
+
     public SqlServerEventStore(
         string connectionString,
         IEventSerializer? serializer = null,
-        string tableName = "Events",
-        string registryTableName = "Streams",
-        bool enableRegistry = true,
+        string tableName = "events",
+        string registryTableName = "streams",
         SqlServerEventStoreOptions? options = null,
         IOutboxWriter? outboxWriter = null,
         ILogger<SqlServerEventStore>? logger = null,
@@ -147,92 +185,63 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
             serializer ?? new JsonEventSerializer(),
             new WriteThroughEventTypeCatalog());
         _options = options ?? new SqlServerEventStoreOptions();
-        if (_options.AppendLockTagThreshold < 1)
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(options),
-                _options.AppendLockTagThreshold,
-                "AppendLockTagThreshold must be at least 1.");
-        }
+        _options.EnsureValid();
         _adapter = new EventStoreAdapter(this, _session, this, _options.SubscriptionChannelCapacity, publishedEvents);
         _tableName = tableName ?? throw new ArgumentNullException(nameof(tableName));
         _registryTableName = registryTableName ?? throw new ArgumentNullException(nameof(registryTableName));
-        // The registry maps stream id text to StreamKey. Events cannot be stored without it.
-        _ = enableRegistry;
-        _enableRegistry = true;
-        // If caller uses a custom events table but leaves tags table at default, derive a per-table
-        // tags table name to avoid cross-table FK coupling in tests or multi-tenant schemas.
+        var defaultEvents = string.Equals(_tableName, "events", StringComparison.Ordinal);
+        // A custom events table gets its own tag, tag registry and type tables, so
+        // several stores can share one schema.
         _tagsTableName =
-            string.Equals(_options.EventTagsTableName, "EventTags", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(_tableName, "Events", StringComparison.OrdinalIgnoreCase)
-                ? $"EventTags_{_tableName}"
+            string.Equals(_options.EventTagsTableName, "event_tags", StringComparison.Ordinal) && !defaultEvents
+                ? $"event_tags_{_tableName}"
                 : _options.EventTagsTableName;
-        _typesTableName =
-            !string.Equals(_tableName, "Events", StringComparison.OrdinalIgnoreCase)
-                ? $"EventTypes_{_tableName}"
-                : "EventTypes";
-        _tagRegistryTableName =
-            !string.Equals(_tableName, "Events", StringComparison.OrdinalIgnoreCase)
-                ? "TagRegistry_" + _tableName
-                : "TagRegistry";
-        _ = outboxWriter;
+        _typesTableName = defaultEvents ? "event_types" : $"event_types_{_tableName}";
+        _tagRegistryTableName = defaultEvents ? "tags" : "tags_" + _tableName;
         _logger = logger;
 
-        // Pre-compute schema-qualified names (SchemaName defaults to "dbo" for backward compat)
-        _schemaName  = string.IsNullOrWhiteSpace(_options.SchemaName) ? "dbo" : _options.SchemaName;
+        _schemaName  = _options.SchemaName;
         ContextName  = string.IsNullOrWhiteSpace(_options.ContextName) ? "default" : _options.ContextName;
         _qTable      = SqlIdentifier.Qualify(_schemaName, _tableName);
         _qRegistry  = SqlIdentifier.Qualify(_schemaName, _registryTableName);
-        _streamTagsTableName = string.Equals(_registryTableName, "Streams", StringComparison.OrdinalIgnoreCase)
-            ? "StreamTags"
-            : "StreamTags_" + _registryTableName;
+        _streamTagsTableName = string.Equals(_registryTableName, "streams", StringComparison.Ordinal)
+            ? "stream_tags"
+            : _registryTableName + "_tags";
         _qStreamTags = SqlIdentifier.Qualify(_schemaName, _streamTagsTableName);
         _qTags      = SqlIdentifier.Qualify(_schemaName, _tagsTableName);
         _qTagRegistry = SqlIdentifier.Qualify(_schemaName, _tagRegistryTableName);
         _qTypes     = SqlIdentifier.Qualify(_schemaName, _typesTableName);
-        _qSequence  = SqlIdentifier.Qualify(_schemaName, "EventSequencePosition");
-        _qStreamKeySequence = SqlIdentifier.Qualify(_schemaName, "StreamKeySequence");
+        _qSequence  = SqlIdentifier.Qualify(_schemaName, EventSequenceName);
+        _qStreamKeySequence = SqlIdentifier.Qualify(_schemaName, StreamKeySequenceName);
         _qFence     = SqlIdentifier.Qualify(_schemaName, AppendFenceTableName);
+        _qTenants   = SqlIdentifier.Qualify(_schemaName, TenantsTableName);
+        _qSchemaInfo = SqlIdentifier.Qualify(_schemaName, SchemaInfoTableName);
         _readHorizon = new ReadHorizonGate(_qTable, _qRegistry, _options, _logger);
+        if (_options.UsesPositionPartitions && PartitionFunctionName.Length > 128)
+        {
+            throw new ArgumentException(
+                "SchemaName and the events table name must be short enough for the partition function name (128 characters).",
+                nameof(tableName));
+        }
 
-        // Optimize connection string for performance
-        // NOTE: If connection string already has pool settings, preserve them
-        // Otherwise, set reasonable defaults
-        var builder = new SqlConnectionStringBuilder(connectionString ?? throw new ArgumentNullException(nameof(connectionString)));
-        
-        // Only override if not already set (allows Program.cs to configure pool size)
-        if (builder.MaxPoolSize <= 0 || builder.MaxPoolSize < 100)
-        {
-            builder.MaxPoolSize = 500;  // Default if not set, but Program.cs should set higher
-        }
-        if (builder.MinPoolSize <= 0)
-        {
-            builder.MinPoolSize = 20;  // Pre-warm connections
-        }
-        if (builder.ConnectTimeout <= 0)
-        {
-            builder.ConnectTimeout = 60;  // Longer timeout for pool exhaustion
-        }
-        builder.Pooling = true;  // Ensure pooling enabled
-        builder.MultipleActiveResultSets = false;  // Not needed, improves performance
-        
-        _connectionString = builder.ConnectionString;
-        
-        // Optimize JSON serialization options
-        // Note: Using default PascalCase naming (not camelCase) because positional records require
-        // JSON property names to match constructor parameter names exactly. camelCase would serialize
-        // as "productId" but constructor expects "ProductId", causing deserialization to fail.
+        // Pool defaults. A pool size set in the connection string is kept.
+        _connectionString = BuildPooledConnectionString(connectionString ?? throw new ArgumentNullException(nameof(connectionString)));
+        _migrationConnectionString = string.IsNullOrWhiteSpace(_options.MigrationConnectionString)
+            ? _connectionString
+            : BuildPooledConnectionString(_options.MigrationConnectionString);
+
+        // Default property names: positional records need names that match their constructor parameters.
         _jsonOptions = new JsonSerializerOptions
         {
-            // PropertyNamingPolicy = JsonNamingPolicy.CamelCase,  // Removed - incompatible with positional records
-            PropertyNameCaseInsensitive = true,  // Still useful for other types
+            PropertyNameCaseInsensitive = true,
             WriteIndented = false,
             DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
         };
     }
 
+
     public Task<IReadOnlyList<SequencedEvent>> ReadStreamAsync(
-        string streamId,
+        StreamId streamId,
         long fromVersion = 0,
         long? toVersion = null,
         DateTime? toTimestamp = null,
@@ -240,7 +249,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
         => _adapter.ReadStreamAsync(streamId, fromVersion, toVersion, toTimestamp, cancellationToken);
 
     public IAsyncEnumerable<SequencedEvent> ReadStreamEnumerableAsync(
-        string streamId,
+        StreamId streamId,
         long fromVersion = 0,
         long? toVersion = null,
         DateTime? toTimestamp = null,
@@ -265,7 +274,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
         => _adapter.ReadByQueryStreamAsync(query, fromSequencePosition, toSequencePosition, toTimestamp, cancellationToken);
 
     public Task<AppendResult> AppendAsync(
-        string streamId,
+        StreamId streamId,
         IEnumerable<TaggedEvent> events,
         long? expectedVersion = null,
         EventMetadata? metadata = null,
@@ -281,7 +290,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
 
 
     private readonly record struct EventRow(
-        string StreamId,
+        string? StreamId,
         long Version,
         long SequencePosition,
         int EventTypeId,
@@ -289,21 +298,26 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
         int SchemaVersion,
         byte CodecId,
         string TagsJson,
-        string MetadataJson,
-        DateTime Timestamp);
+        byte[]? Metadata,
+        DateTime Timestamp,
+        int TenantKey,
+        long StreamKey);
 
+    /// <summary>Reads the columns of <see cref="StreamEventColumns"/> by ordinal. A null stream id is a dynamic consistency boundary event.</summary>
     private static EventRow ReadEventRow(SqlDataReader reader)
         => new(
-            reader.GetString("StreamId"),
-            reader.GetInt64("Version"),
-            reader.GetInt64("SequencePosition"),
-            reader.GetInt32("EventTypeId"),
-            (byte[])reader.GetValue(reader.GetOrdinal("EventData")),
-            reader.GetInt32("SchemaVersion"),
-            reader.GetByte(reader.GetOrdinal("CodecId")),
-            reader.IsDBNull(reader.GetOrdinal("Tags")) ? "[]" : reader.GetString("Tags"),
-            reader.IsDBNull(reader.GetOrdinal("Metadata")) ? string.Empty : reader.GetString("Metadata"),
-            reader.GetDateTime("Timestamp"));
+            reader.IsDBNull(0) ? null : reader.GetString(0),
+            reader.GetInt64(1),
+            reader.GetInt64(2),
+            reader.GetInt32(3),
+            (byte[])reader.GetValue(4),
+            reader.GetInt32(5),
+            reader.GetByte(6),
+            reader.IsDBNull(7) ? "[]" : reader.GetString(7),
+            reader.IsDBNull(8) ? null : (byte[])reader.GetValue(8),
+            reader.GetDateTime(9),
+            reader.GetInt32(10),
+            reader.FieldCount > 11 ? reader.GetInt64(11) : 0);
 
     private async Task<IReadOnlyList<RecordedEvent>> MaterializeAsync(
         IReadOnlyList<EventRow> rows,
@@ -313,11 +327,51 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
             return [];
 
         await EnsureTokensCachedAsync(rows.Select(r => r.EventTypeId), cancellationToken).ConfigureAwait(false);
+        foreach (var row in rows)
+        {
+            if (row.StreamId is null && !_tenantKeys.TryGetId(row.TenantKey, out _))
+            {
+                await ReloadTenantCacheAsync(cancellationToken).ConfigureAwait(false);
+                break;
+            }
+        }
+
+        var unresolved = rows.Where(r => r.StreamId is null && r.StreamKey != 0).Select(r => r.StreamKey).Distinct().ToList();
+        var skipped = unresolved.Count == 0
+            ? null
+            : await ReadStreamIdsAsync(unresolved, cancellationToken).ConfigureAwait(false);
 
         var frames = new List<RecordedEvent>(rows.Count);
         foreach (var row in rows)
-            frames.Add(ToRecordedEvent(row));
+        {
+            var resolved = row;
+            if (skipped is not null && row.StreamId is null && skipped.TryGetValue(row.StreamKey, out var id))
+                resolved = row with { StreamId = id };
+            frames.Add(ToRecordedEvent(resolved));
+        }
+
         return frames;
+    }
+
+    /// <summary>Reads stream ids for events whose stream row was locked when the events were read.</summary>
+    private async Task<Dictionary<long, string>> ReadStreamIdsAsync(List<long> keys, CancellationToken cancellationToken)
+    {
+        var result = new Dictionary<long, string>();
+        var connection = new SqlConnection(_connectionString);
+        await using var connectionDisposal = connection.ConfigureAwait(false);
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        foreach (var chunk in keys.Chunk(1000))
+        {
+            var command = new SqlCommand(
+                $"SELECT stream_key, stream_id FROM {_qRegistry} WHERE stream_key IN ({string.Join(',', chunk)})", connection);
+            await using var commandDisposal = command.ConfigureAwait(false);
+            var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            await using var readerDisposal = reader.ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                result[reader.GetInt64(0)] = reader.GetString(1);
+        }
+
+        return result;
     }
 
     private RecordedEvent ToRecordedEvent(EventRow row)
@@ -330,25 +384,24 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
         }
 
         var tags = JsonSerializer.Deserialize<string[]>(row.TagsJson, _jsonOptions) ?? [];
-        var metadataBytes = string.IsNullOrEmpty(row.MetadataJson)
-            ? ReadOnlyMemory<byte>.Empty
-            : Encoding.UTF8.GetBytes(row.MetadataJson);
+        var metadataBytes = row.Metadata is { Length: > 0 } bytes ? bytes : ReadOnlyMemory<byte>.Empty;
+        var streamText = row.StreamId ?? DcbStreamId(row.TenantKey);
 
         return new RecordedEvent(
             eventType,
             row.Payload,
-            row.StreamId,
+            StreamId.Parse(streamText),
             row.Version,
             row.SequencePosition,
             row.Timestamp,
             metadataBytes,
             row.SchemaVersion,
             row.CodecId,
-            tags);
+            tags.Select(Tag.Parse).ToArray());
     }
 
     private static IReadOnlyList<string> UnionTags(IReadOnlyList<AppendEvent> envelopes)
-        => envelopes.SelectMany(e => e.Tags).Distinct(StringComparer.Ordinal).ToList();
+        => envelopes.SelectMany(e => e.Tags).Select(static t => t.ToString()).Distinct(StringComparer.Ordinal).ToList();
 
 
     private static string? DetermineStreamIdFromTags(IReadOnlyList<string> tags)
@@ -376,7 +429,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
     private async Task<AppendResult> FinishAppendAsync(
         SqlConnection connection,
         SqlTransaction transaction,
-        string? tenantId,
+        int tenantKey,
         IReadOnlyList<Guid> eventIds,
         AppendResult result,
         CancellationToken cancellationToken)
@@ -393,22 +446,50 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
             SignalCommitted(result);
             return result;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex)
         {
-            var landed = await TryReadCommittedAppendAsync(tenantId, eventIds, cancellationToken).ConfigureAwait(false);
-            if (landed is not null)
+            // The commit was attempted, including when the caller cancelled during it.
+            // A cancellation before this try still leaves as OperationCanceledException.
+            // Roll our transaction back before the read. A locking read of rows this
+            // transaction still holds would wait for a rollback that is waiting for the read.
+            // A commit that already finished is left as it is. A commit still arriving on
+            // the server is waited for by the read. The read ignores the caller's token:
+            // that token is already cancelled when the cancel arrived during commit, and
+            // a cancelled read would hide whether the append was saved.
+            await RollbackQuietlyAsync(transaction, CancellationToken.None).ConfigureAwait(false);
+            switch (await TryReadCommittedAppendAsync(tenantKey, eventIds, result).ConfigureAwait(false))
             {
-                SignalCommitted(landed);
-                return landed;
+                case AppendReadBack.Landed:
+                    SignalCommitted(result);
+                    return result;
+                case AppendReadBack.NotLanded:
+                    throw new CommitUncertainException(ex);
+                default:
+                    throw new AppendOutcomeUnknownException(ex);
             }
-            throw new CommitUncertainException(ex);
         }
     }
 
     private void SignalCommitted(AppendResult result)
     {
+        if (result.SequencePositions.Count > 0)
+            KeepRangesAhead(result.SequencePositions.Max());
         if (PublishNewEventsSignal)
             _newEvents.NotifyCommittedPositions(result.SequencePositions);
+    }
+
+    private static string BuildPooledConnectionString(string connectionString)
+    {
+        var builder = new SqlConnectionStringBuilder(connectionString);
+        if (builder.MaxPoolSize <= 0 || builder.MaxPoolSize < 100)
+            builder.MaxPoolSize = 500;
+        if (builder.MinPoolSize <= 0)
+            builder.MinPoolSize = 20;
+        if (builder.ConnectTimeout <= 0)
+            builder.ConnectTimeout = 60;
+        builder.Pooling = true;
+        builder.MultipleActiveResultSets = false;
+        return builder.ConnectionString;
     }
 
     private static async Task RollbackQuietlyAsync(SqlTransaction transaction, CancellationToken cancellationToken)
@@ -425,88 +506,79 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
         }
     }
 
-    private async Task<Guid?> FindExistingEventIdAsync(
-        string? tenantId,
-        IReadOnlyList<Guid> eventIds,
-        CancellationToken cancellationToken)
+    private enum AppendReadBack
     {
-        var rows = await ReadEventIdsAsync(tenantId, eventIds, cancellationToken).ConfigureAwait(false);
-        return rows.Count == 0 ? null : rows[0].EventId;
+        Landed,
+        NotLanded,
+        Unknown
     }
 
-    private async Task<AppendResult?> TryReadCommittedAppendAsync(
-        string? tenantId,
+    /// <summary>
+    /// After a commit was attempted, reads the positions this append reserved.
+    /// Landed means every position holds this append's event id and tenant.
+    /// Not landed means the read completed and a position is missing or holds something else.
+    /// Unknown means the read itself failed, including a lock wait that ended, or the
+    /// positions and event ids could not be compared, so no read was done.
+    /// The read takes shared locks (<c>READCOMMITTEDLOCK</c>) so a commit that is still
+    /// arriving is visible when it finishes. It does not use the caller's cancellation
+    /// token, so a cancelled caller waits for this read. The wait stops at the connection
+    /// timeout, at <c>LOCK_TIMEOUT</c> 30000, or at <c>CommandTimeout</c> 60.
+    /// Event ids are not unique, so the position is the key and the id and tenant
+    /// are compared here.
+    /// </summary>
+    private async Task<AppendReadBack> TryReadCommittedAppendAsync(
+        int tenantKey,
         IReadOnlyList<Guid> eventIds,
-        CancellationToken cancellationToken)
+        AppendResult result)
     {
-        List<LandedEvent> rows;
+        if (eventIds.Count == 0 || result.SequencePositions.Count != eventIds.Count)
+            return AppendReadBack.Unknown;
+
         try
         {
-            rows = await ReadEventIdsAsync(tenantId, eventIds, cancellationToken).ConfigureAwait(false);
+            if (FailAppendReadBack)
+                throw new InvalidOperationException("read-back failed");
+
+            var first = result.SequencePositions.Min();
+            var last = result.SequencePositions.Max();
+            var connection = new SqlConnection(_connectionString);
+            await using var connectionDisposal = connection.ConfigureAwait(false);
+            await connection.OpenAsync(CancellationToken.None).ConfigureAwait(false);
+            var command = new SqlCommand(
+                $"""
+                SET LOCK_TIMEOUT 30000;
+                SELECT global_position, event_id, tenant_key
+                FROM {_qTable} WITH (READCOMMITTEDLOCK)
+                WHERE global_position BETWEEN @First AND @Last
+                """,
+                connection)
+            {
+                CommandTimeout = 60
+            };
+            await using var commandDisposal = command.ConfigureAwait(false);
+            command.Parameters.Add(new SqlParameter("@First", SqlDbType.BigInt) { Value = first });
+            command.Parameters.Add(new SqlParameter("@Last", SqlDbType.BigInt) { Value = last });
+            var found = new Dictionary<long, (Guid Id, int Tenant)>();
+            var reader = await command.ExecuteReaderAsync(CancellationToken.None).ConfigureAwait(false);
+            await using var readerDisposal = reader.ConfigureAwait(false);
+            while (await reader.ReadAsync(CancellationToken.None).ConfigureAwait(false))
+                found[reader.GetInt64(0)] = (reader.GetGuid(1), reader.GetInt32(2));
+
+            for (var i = 0; i < eventIds.Count; i++)
+            {
+                if (!found.TryGetValue(result.SequencePositions[i], out var row)
+                    || row.Id != eventIds[i]
+                    || row.Tenant != tenantKey)
+                    return AppendReadBack.NotLanded;
+            }
+
+            return AppendReadBack.Landed;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception)
         {
-            return null;
+            return AppendReadBack.Unknown;
         }
-
-        if (rows.Count != eventIds.Count)
-            return null;
-
-        var byId = rows.ToDictionary(r => r.EventId);
-        var positions = new List<long>(eventIds.Count);
-        long version = 0;
-        foreach (var id in eventIds)
-        {
-            if (!byId.TryGetValue(id, out var row))
-                return null;
-            positions.Add(row.SequencePosition);
-            version = Math.Max(version, row.Version);
-        }
-
-        return new AppendResult(positions, null, version);
     }
-
-    private async Task<List<LandedEvent>> ReadEventIdsAsync(
-        string? tenantId,
-        IReadOnlyList<Guid> eventIds,
-        CancellationToken cancellationToken)
-    {
-        if (eventIds.Count == 0)
-            return [];
-
-        var names = new string[eventIds.Count];
-        var connection = new SqlConnection(_connectionString);
-        await using var connectionDisposal = connection.ConfigureAwait(false);
-        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-        var command = new SqlCommand { Connection = connection };
-        await using var commandDisposal = command.ConfigureAwait(false);
-        for (var i = 0; i < eventIds.Count; i++)
-        {
-            names[i] = $"@Id{i}";
-            command.Parameters.Add(new SqlParameter(names[i], eventIds[i]));
-        }
-
-        var tenantPredicate = tenantId is null
-            ? "TenantId IS NULL"
-            : "TenantId = @TenantId";
-        if (tenantId is not null)
-            command.Parameters.Add(new SqlParameter("@TenantId", SqlDbType.NVarChar, 100) { Value = tenantId });
-        command.CommandText = $"""
-            SELECT EventId, SequencePosition, Version
-            FROM {_qTable}
-            WHERE {tenantPredicate}
-              AND EventId IN ({string.Join(", ", names)})
-            """;
-
-        var rows = new List<LandedEvent>();
-        var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        await using var readerDisposal = reader.ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            rows.Add(new LandedEvent(reader.GetGuid(0), reader.GetInt64(1), reader.GetInt64(2)));
-        return rows;
-    }
-
-    private readonly record struct LandedEvent(Guid EventId, long SequencePosition, long Version);
 
     private sealed class CommitUncertainException : Exception
     {
@@ -565,403 +637,6 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
         return ex.Number is 1205 or -2 or -1 or 20 or AppendLockNotGrantedError;
     }
 
-    private static bool IsDuplicateKey(SqlException ex)
-    {
-        foreach (SqlError error in ex.Errors)
-        {
-            if (error.Number is 2627 or 2601)
-                return true;
-        }
-
-        return false;
-    }
-
-    /// <summary>
-    /// Stream version after a lost events-table insert. Reads the events table,
-    /// not the registry, and does not skip locked rows.
-    /// </summary>
-    private async Task<long> ReadCommittedStreamVersionAsync(
-        SqlConnection connection,
-        SqlTransaction transaction,
-        string streamId,
-        CancellationToken cancellationToken)
-    {
-        var sql = $@"
-            SELECT TOP 1 Version
-            FROM {_qTable} WITH (INDEX({StreamKeyIndexName}))
-            WHERE StreamKey = (
-                SELECT StreamKey FROM {_qRegistry} WHERE StreamId = @StreamId)
-            ORDER BY Version DESC";
-
-        var command = new SqlCommand(sql, connection, transaction);
-        await using var commandDisposal = command.ConfigureAwait(false);
-        command.Parameters.Add(new SqlParameter("@StreamId", streamId));
-        var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return result is null or DBNull ? -1L : Convert.ToInt64(result);
-    }
-
-    private async Task<ConcurrencyException> EventVersionConflictAsync(
-        SqlConnection connection,
-        SqlTransaction transaction,
-        string streamId,
-        long expected,
-        Exception inner,
-        CancellationToken cancellationToken)
-    {
-        long actual;
-        try
-        {
-            actual = await ReadCommittedStreamVersionAsync(connection, transaction, streamId, cancellationToken)
-                .ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            // The failed insert can leave the transaction unable to read.
-            // Still report a version conflict; the caller reloads and retries.
-            actual = expected;
-        }
-
-        return new ConcurrencyException(
-            $"Expected version {expected} but current version is {actual}",
-            inner,
-            expected,
-            actual);
-    }
-
-
-    /// <summary>
-    /// Creates the events table if it doesn't exist.
-    /// </summary>
-    /// <remarks>
-    /// Run this from a deploy job or an admin tool, once per deploy.
-    /// Normal app startup should not call it. An older copy that accepts the events
-    /// stamp and runs this replaces the stream tag trigger with that copy's body.
-    /// </remarks>
-    public async Task InitializeSchemaAsync(CancellationToken cancellationToken = default)
-    {
-        // Ensure the target schema exists before creating any objects within it.
-        // This is an idempotent guard — safe to call multiple times.
-        var schemaSql = $@"
-            IF NOT EXISTS (SELECT * FROM sys.schemas WHERE name = '{SqlIdentifier.Literal(_schemaName)}')
-            BEGIN
-                EXEC('CREATE SCHEMA {SqlIdentifier.Literal(SqlIdentifier.Quote(_schemaName))} AUTHORIZATION dbo');
-            END";
-
-        var schemaConn = new SqlConnection(_connectionString);
-        await using var schemaConnDisposal = schemaConn.ConfigureAwait(false);
-        await schemaConn.OpenAsync(cancellationToken).ConfigureAwait(false);
-        var schemaCmd = new SqlCommand(schemaSql, schemaConn);
-        await using var schemaCmdDisposal = schemaCmd.ConfigureAwait(false);
-        await schemaCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-
-        var connection = new SqlConnection(_connectionString);
-        await using var connectionDisposal = connection.ConfigureAwait(false);
-        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-
-        await EnsureSequenceAsync(connection, cancellationToken).ConfigureAwait(false);
-        await ThrowIfIncompatibleEventsTableAsync(connection, cancellationToken).ConfigureAwait(false);
-        await EnsureEventTypesTableAsync(connection, cancellationToken).ConfigureAwait(false);
-        await EnsureEventsTableAsync(connection, cancellationToken).ConfigureAwait(false);
-        await EnsureAppendFenceAsync(connection, cancellationToken).ConfigureAwait(false);
-        await WarmEventTypesAsync(connection, cancellationToken).ConfigureAwait(false);
-
-        await EnsureTagRegistryAsync(connection, cancellationToken).ConfigureAwait(false);
-        await EnsureEventTagsAsync(connection, cancellationToken).ConfigureAwait(false);
-        await WarmTagIdsAsync(connection, cancellationToken).ConfigureAwait(false);
-
-        // Create stream registry table if enabled
-        if (_enableRegistry)
-        {
-            var registrySql = $@"
-                IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID(N'{SqlIdentifier.Literal(_qRegistry)}') AND type in (N'U'))
-                BEGIN
-                    CREATE TABLE {_qRegistry} (
-                        [StreamKey] BIGINT NOT NULL,
-                        [StreamId] NVARCHAR(255) NOT NULL,
-                        [TenantId] NVARCHAR(100) NULL,
-                        [AggregateType] NVARCHAR(100) NOT NULL,
-                        [AggregateId] UNIQUEIDENTIFIER NULL,
-                        [CurrentVersion] BIGINT NOT NULL,
-                        [LastSequencePosition] BIGINT NOT NULL,
-                        [CreatedAt] DATETIME2 NOT NULL,
-                        [LastEventAt] DATETIME2 NOT NULL,
-                        [EventCount] BIGINT NOT NULL,
-                        [Tags] NVARCHAR(MAX) NULL,
-                        [Status] NVARCHAR(20) NOT NULL DEFAULT 'Active',
-                        [StreamIdBin] AS ([StreamId] COLLATE {TagCollation}) PERSISTED,
-                        CONSTRAINT {SqlIdentifier.Quote("PK_" + _registryTableName)} PRIMARY KEY CLUSTERED ([StreamId]),
-                        CONSTRAINT {SqlIdentifier.Quote("UX_" + _registryTableName + "_StreamKey")} UNIQUE ([StreamKey])
-                    );
-                    
-                    IF NOT EXISTS (SELECT * FROM sys.indexes WHERE name = 'IX_AggregateType' AND object_id = OBJECT_ID(N'{SqlIdentifier.Literal(_qRegistry)}'))
-                        CREATE INDEX [IX_AggregateType] ON {_qRegistry} ([AggregateType], [StreamIdBin]);
-                    IF NOT EXISTS (SELECT * FROM sys.indexes WHERE name = 'UX_StreamIdBin' AND object_id = OBJECT_ID(N'{SqlIdentifier.Literal(_qRegistry)}'))
-                        CREATE UNIQUE INDEX [UX_StreamIdBin] ON {_qRegistry} ([StreamIdBin]);
-                    IF NOT EXISTS (SELECT * FROM sys.indexes WHERE name = 'IX_TenantId' AND object_id = OBJECT_ID(N'{SqlIdentifier.Literal(_qRegistry)}'))
-                        CREATE INDEX [IX_TenantId] ON {_qRegistry} ([TenantId]);
-                    IF NOT EXISTS (SELECT * FROM sys.indexes WHERE name = 'IX_LastSequencePosition' AND object_id = OBJECT_ID(N'{SqlIdentifier.Literal(_qRegistry)}'))
-                        CREATE INDEX [IX_LastSequencePosition] ON {_qRegistry} ([LastSequencePosition]);
-                    IF NOT EXISTS (SELECT * FROM sys.indexes WHERE name = 'IX_LastEventAt' AND object_id = OBJECT_ID(N'{SqlIdentifier.Literal(_qRegistry)}'))
-                        CREATE INDEX [IX_LastEventAt] ON {_qRegistry} ([LastEventAt]);
-                    IF NOT EXISTS (SELECT * FROM sys.indexes WHERE name = 'IX_Status' AND object_id = OBJECT_ID(N'{SqlIdentifier.Literal(_qRegistry)}'))
-                        CREATE INDEX [IX_Status] ON {_qRegistry} ([Status]);
-                END
-                ELSE
-                BEGIN
-                    -- Add TenantId column if it doesn't exist (for existing tables)
-                    IF NOT EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID(N'{SqlIdentifier.Literal(_qRegistry)}') AND name = 'TenantId')
-                    BEGIN
-                        ALTER TABLE {_qRegistry} ADD [TenantId] NVARCHAR(100) NULL;
-                        IF NOT EXISTS (SELECT * FROM sys.indexes WHERE name = 'IX_TenantId' AND object_id = OBJECT_ID(N'{SqlIdentifier.Literal(_qRegistry)}'))
-                            CREATE INDEX [IX_TenantId] ON {_qRegistry} ([TenantId]);
-                    END
-                END";
-
-            try
-            {
-                var registryCommand = new SqlCommand(registrySql, connection);
-                await using var registryCommandDisposal = registryCommand.ConfigureAwait(false);
-                await registryCommand.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-
-                _logger?.LogInformation("Initialized stream registry schema for table {TableName}", _registryTableName);
-            }
-            catch (Microsoft.Data.SqlClient.SqlException ex) when (ex.Number == 2714 || ex.Number == 1913)
-            {
-                // 2714 = Object already exists, 1913 = Index already exists
-                // This can happen in race conditions with multiple nodes initializing simultaneously
-                _logger?.LogDebug("Stream registry schema already exists (idempotent check): {Message}", ex.Message);
-            }
-
-            await EnsureStreamListingSchemaAsync(connection, cancellationToken).ConfigureAwait(false);
-            await EnsureReadableViewAsync(connection, cancellationToken).ConfigureAwait(false);
-        }
-
-        var dcbSnapTable = SqlServerSnapshotSchema.ResolveTableName(
-            _options.DcbSnapshotsTableName, SqlServerSnapshotSchema.DefaultDcbTable, _tableName);
-        var eventSnapTable = SqlServerSnapshotSchema.ResolveTableName(
-            _options.EventSnapshotsTableName, SqlServerSnapshotSchema.DefaultEventTable, _tableName);
-        await SqlServerSnapshotSchema.EnsureCreatedAsync(
-            connection, _schemaName, dcbSnapTable, eventSnapTable, cancellationToken).ConfigureAwait(false);
-
-        _logger?.LogInformation("Initialized event store schema for table {TableName}", _tableName);
-    }
-
-    private async Task EnsureAppendFenceAsync(SqlConnection connection, CancellationToken cancellationToken)
-    {
-        var pk = SqlIdentifier.Quote("PK_" + AppendFenceTableName);
-        var sql = $"""
-            IF OBJECT_ID(N'{SqlIdentifier.Literal(_qFence)}', 'U') IS NULL
-            BEGIN
-                CREATE TABLE {_qFence} (
-                    [Id] BIGINT IDENTITY(1, 1) NOT NULL,
-                    [FenceVersion] ROWVERSION NOT NULL,
-                    CONSTRAINT {pk} PRIMARY KEY CLUSTERED ([Id])
-                );
-            END
-            """;
-        var command = new SqlCommand(sql, connection);
-        await using var commandDisposal = command.ConfigureAwait(false);
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    private async Task EnsureTagRegistryAsync(SqlConnection connection, CancellationToken cancellationToken)
-    {
-        var pk = SqlIdentifier.Quote("PK_" + _tagRegistryTableName);
-        var unique = SqlIdentifier.Quote("UX_" + _tagRegistryTableName + "_Tag");
-        var sql = $"""
-            IF OBJECT_ID(N'{SqlIdentifier.Literal(_qTagRegistry)}', 'U') IS NULL
-            BEGIN
-                CREATE TABLE {_qTagRegistry} (
-                    [Id] INT IDENTITY(1, 1) NOT NULL,
-                    [Tag] NVARCHAR(256) COLLATE {TagCollation} NOT NULL,
-                    CONSTRAINT {pk} PRIMARY KEY NONCLUSTERED ([Id]),
-                    CONSTRAINT {unique} UNIQUE CLUSTERED ([Tag])
-                );
-            END
-            """;
-        var command = new SqlCommand(sql, connection);
-        await using var commandDisposal = command.ConfigureAwait(false);
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    private async Task EnsureEventTagsAsync(SqlConnection connection, CancellationToken cancellationToken)
-    {
-        var pk = SqlIdentifier.Quote("PK_" + _tagsTableName);
-        var fk = SqlIdentifier.Quote("FK_" + _tagsTableName + "_Events");
-        var position = SqlIdentifier.Quote("IX_" + _tagsTableName + "_GlobalSequencePosition");
-        var sql = $"""
-            IF OBJECT_ID(N'{SqlIdentifier.Literal(_qTags)}', 'U') IS NULL
-            BEGIN
-                CREATE TABLE {_qTags} (
-                    [TagId] INT NOT NULL,
-                    [GlobalSequencePosition] BIGINT NOT NULL,
-                    [EventTypeId] INT NOT NULL,
-                    CONSTRAINT {pk} PRIMARY KEY CLUSTERED ([TagId], [GlobalSequencePosition]),
-                    CONSTRAINT {fk} FOREIGN KEY ([GlobalSequencePosition])
-                        REFERENCES {_qTable}([SequencePosition]) ON DELETE CASCADE
-                );
-                CREATE NONCLUSTERED INDEX {position}
-                    ON {_qTags}([GlobalSequencePosition]);
-            END
-            """;
-        var command = new SqlCommand(sql, connection);
-        await using var commandDisposal = command.ConfigureAwait(false);
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-
-    private async Task EnsureSequenceAsync(SqlConnection connection, CancellationToken cancellationToken)
-    {
-        var sql = $@"
-            IF NOT EXISTS (SELECT * FROM sys.sequences WHERE name = 'EventSequencePosition' AND schema_id = SCHEMA_ID('{SqlIdentifier.Literal(_schemaName)}'))
-            BEGIN
-                CREATE SEQUENCE {_qSequence}
-                    START WITH 1
-                    INCREMENT BY 1
-                    CACHE 1000;
-            END
-            IF NOT EXISTS (SELECT * FROM sys.sequences WHERE name = 'StreamKeySequence' AND schema_id = SCHEMA_ID('{SqlIdentifier.Literal(_schemaName)}'))
-            BEGIN
-                CREATE SEQUENCE {_qStreamKeySequence}
-                    AS BIGINT
-                    START WITH 1
-                    INCREMENT BY 1
-                    CACHE 1000;
-            END";
-        var command = new SqlCommand(sql, connection);
-        await using var commandDisposal = command.ConfigureAwait(false);
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    private async Task ThrowIfIncompatibleEventsTableAsync(SqlConnection connection, CancellationToken cancellationToken)
-    {
-        var existsCmd = new SqlCommand(
-            $"SELECT CASE WHEN OBJECT_ID(N'{SqlIdentifier.Literal(_qTable)}', 'U') IS NULL THEN 0 ELSE 1 END",
-            connection);
-        await using var existsCmdDisposal = existsCmd.ConfigureAwait(false);
-        var exists = Convert.ToInt32(await existsCmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false)) == 1;
-        if (!exists)
-            return;
-
-        var found = await ReadSchemaFormatAsync(connection, cancellationToken).ConfigureAwait(false);
-        if (string.Equals(found, CurrentSchemaFormat, StringComparison.Ordinal))
-            return;
-
-        throw new IncompatibleEventStoreSchemaException(_qTable, found, CurrentSchemaFormat);
-    }
-
-    private async Task EnsureEventsTableAsync(SqlConnection connection, CancellationToken cancellationToken)
-    {
-        var existsCmd = new SqlCommand(
-            $"SELECT CASE WHEN OBJECT_ID(N'{SqlIdentifier.Literal(_qTable)}', 'U') IS NULL THEN 0 ELSE 1 END",
-            connection);
-        await using (existsCmd.ConfigureAwait(false))
-        {
-            var exists = Convert.ToInt32(await existsCmd.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false)) == 1;
-            if (exists)
-                return;
-        }
-
-        var pk = SqlIdentifier.Quote("PK_" + _tableName);
-        var sql = $@"
-            CREATE TABLE {_qTable} (
-                [SequencePosition] BIGINT NOT NULL,
-                [StreamKey] BIGINT NOT NULL,
-                [Version] BIGINT NOT NULL,
-                [TenantId] NVARCHAR(100) NULL,
-                [EventTypeId] INT NOT NULL,
-                [EventData] VARBINARY(MAX) NOT NULL,
-                [SchemaVersion] INT NOT NULL,
-                [CodecId] TINYINT NOT NULL,
-                [Tags] NVARCHAR(4000) NULL,
-                [Metadata] NVARCHAR(MAX) NULL,
-                [Timestamp] DATETIME2 NOT NULL,
-                [PartitionHash] INT NOT NULL,
-                [RowVersion] ROWVERSION NOT NULL,
-                [EventId] UNIQUEIDENTIFIER NOT NULL,
-                CONSTRAINT {pk} PRIMARY KEY CLUSTERED ([SequencePosition]),
-                CONSTRAINT {SqlIdentifier.Quote("FK_" + _tableName + "_EventTypes")} FOREIGN KEY ([EventTypeId])
-                    REFERENCES {_qTypes}([Id])
-            );
-            CREATE UNIQUE NONCLUSTERED INDEX [{StreamKeyIndexName}]
-                ON {_qTable} ([StreamKey], [Version])
-                INCLUDE ([SequencePosition], [EventTypeId], [SchemaVersion], [CodecId], [Timestamp]);
-            CREATE UNIQUE NONCLUSTERED INDEX [{TenantEventIdIndexName}]
-                ON {_qTable} ([TenantId], [EventId]);
-            CREATE NONCLUSTERED INDEX [IX_Events_Timestamp]
-                ON {_qTable} ([Timestamp])
-                INCLUDE ([StreamKey], [SequencePosition]);
-            CREATE NONCLUSTERED INDEX [{PartitionHashIndexName}]
-                ON {_qTable}([PartitionHash], [SequencePosition])
-                INCLUDE ([StreamKey], [Version], [EventTypeId], [CodecId], [SchemaVersion], [Timestamp]);
-            EXEC sys.sp_addextendedproperty
-                @name = N'{SchemaFormatPropertyName}',
-                @value = N'{CurrentSchemaFormat}',
-                @level0type = N'SCHEMA', @level0name = N'{SqlIdentifier.Literal(_schemaName)}',
-                @level1type = N'TABLE',  @level1name = N'{SqlIdentifier.Literal(_tableName)}';";
-
-        var command = new SqlCommand(sql, connection);
-        await using var commandDisposal = command.ConfigureAwait(false);
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    private async Task EnsureReadableViewAsync(SqlConnection connection, CancellationToken cancellationToken)
-    {
-        var readable = SqlIdentifier.Qualify(_schemaName, _tableName + "_Readable");
-        var sql = $@"
-            IF OBJECT_ID(N'{SqlIdentifier.Literal(readable)}', 'V') IS NULL
-                EXEC('CREATE VIEW {SqlIdentifier.Literal(readable)} AS
-                    SELECT
-                        s.StreamId,
-                        e.Version,
-                        e.SequencePosition,
-                        e.StreamKey,
-                        e.TenantId,
-                        e.EventTypeId,
-                        t.Token AS EventType,
-                        CAST(e.EventData AS VARCHAR(MAX)) AS EventJson,
-                        e.SchemaVersion,
-                        e.CodecId,
-                        e.Tags,
-                        e.Metadata,
-                        e.[Timestamp],
-                        e.PartitionHash,
-                        e.EventId
-                    FROM {SqlIdentifier.Literal(_qTable)} e
-                    INNER JOIN {SqlIdentifier.Literal(_qRegistry)} s ON s.StreamKey = e.StreamKey
-                    INNER JOIN {SqlIdentifier.Literal(_qTypes)} t ON t.Id = e.EventTypeId');";
-        var command = new SqlCommand(sql, connection);
-        await using var commandDisposal = command.ConfigureAwait(false);
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    private async Task EnsureEventTypesTableAsync(SqlConnection connection, CancellationToken cancellationToken)
-    {
-        var sql = $@"
-            IF OBJECT_ID(N'{SqlIdentifier.Literal(_qTypes)}', 'U') IS NULL
-            BEGIN
-                CREATE TABLE {_qTypes} (
-                    [Id] INT IDENTITY(1, 1) NOT NULL,
-                    [Token] NVARCHAR(500) NOT NULL,
-                    CONSTRAINT {SqlIdentifier.Quote("PK_" + _typesTableName)} PRIMARY KEY ([Id]),
-                    CONSTRAINT {SqlIdentifier.Quote("UX_" + _typesTableName + "_Token")} UNIQUE ([Token])
-                );
-            END";
-        var command = new SqlCommand(sql, connection);
-        await using var commandDisposal = command.ConfigureAwait(false);
-        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    private async Task WarmTagIdsAsync(SqlConnection connection, CancellationToken cancellationToken)
-    {
-        var command = new SqlCommand($"SELECT Id, Tag FROM {_qTagRegistry}", connection);
-        await using var commandDisposal = command.ConfigureAwait(false);
-        var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-        await using var readerDisposal = reader.ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            _tagIds.Add(reader.GetInt32(0), reader.GetString(1));
-    }
-
     private async Task WarmEventTypesAsync(SqlConnection connection, CancellationToken cancellationToken)
     {
         var tokens = CatalogFamilyTokens().Distinct(StringComparer.Ordinal).ToList();
@@ -998,7 +673,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
     private async Task ReloadEventTypeCacheAsync(SqlConnection connection, CancellationToken cancellationToken)
     {
         var rows = new List<(int Id, string Token)>();
-        var command = new SqlCommand($"SELECT Id, Token FROM {_qTypes}", connection);
+        var command = new SqlCommand($"SELECT id, token FROM {_qTypes}", connection);
         await using var commandDisposal = command.ConfigureAwait(false);
         var reader = (await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false));
         await using var readerDisposal = reader.ConfigureAwait(false);
@@ -1068,7 +743,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
         {
             try { await transaction.RollbackAsync(cancellationToken).ConfigureAwait(false); } catch { /* already rolled back */ }
             var select = new SqlCommand(
-                $"SELECT Id FROM {_qTypes} WHERE Token = @Token",
+                $"SELECT id FROM {_qTypes} WHERE token = @Token",
                 connection);
             await using var selectDisposal = select.ConfigureAwait(false);
             select.Parameters.Add(new SqlParameter("@Token", token));
@@ -1090,9 +765,9 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
     {
         var select = new SqlCommand(
             $"""
-            SELECT Id
+            SELECT id
             FROM {_qTypes} WITH (UPDLOCK, HOLDLOCK, ROWLOCK)
-            WHERE Token = @Token
+            WHERE token = @Token
             """,
             connection,
             transaction);
@@ -1106,8 +781,8 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
 
         var insert = new SqlCommand(
             $"""
-            INSERT INTO {_qTypes} (Token)
-            OUTPUT INSERTED.Id
+            INSERT INTO {_qTypes} (token)
+            OUTPUT INSERTED.id
             VALUES (@Token)
             """,
             connection,
@@ -1117,209 +792,167 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
         return Convert.ToInt32(await insert.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false));
     }
 
-    private async Task<string?> ReadSchemaFormatAsync(SqlConnection connection, CancellationToken cancellationToken)
+    // Stream registry
+
+    /// <summary>
+    /// Columns of a stream read, in the order <see cref="ReadStreamMetadata"/> reads them.
+    /// Tags are one JSON array built from <c>stream_tags</c>, in tag order.
+    /// </summary>
+    private string StreamSelectList(string alias)
+        => $"{alias}.stream_id, {alias}.aggregate_type, {alias}.aggregate_id, {alias}.current_version, {alias}.last_global_position, " +
+           $"{alias}.created_at, {alias}.last_event_at, {alias}.event_count, " +
+           $"(SELECT N'[' + STRING_AGG(CONCAT(N'\"', STRING_ESCAPE(g.tag, N'json'), N'\"'), N',') WITHIN GROUP (ORDER BY g.tag) + N']' " +
+           $"FROM {_qStreamTags} AS t INNER JOIN {_qTagRegistry} AS g ON g.tag_id = t.tag_id WHERE t.stream_key = {alias}.stream_key), " +
+           $"{alias}.status";
+
+    private async Task<List<StreamMetadata>> QueryStreamsAsync(
+        string where,
+        string orderBy,
+        Action<SqlCommand> bind,
+        string? top,
+        CancellationToken cancellationToken)
     {
-        const string sql = """
-            SELECT CAST(value AS nvarchar(128))
-            FROM sys.extended_properties
-            WHERE major_id = OBJECT_ID(@Table)
-              AND name = @Name
-              AND minor_id = 0
-            """;
-        var command = new SqlCommand(sql, connection);
-        await using var commandDisposal = command.ConfigureAwait(false);
-        command.Parameters.AddWithValue("@Table", _qTable);
-        command.Parameters.AddWithValue("@Name", SchemaFormatPropertyName);
-        var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        return result is null or DBNull ? null : Convert.ToString(result);
-    }
-
-    // Stream Registry Implementation
-
-    public async Task<StreamMetadata?> GetStreamAsync(
-        string streamId,
-        CancellationToken cancellationToken = default)
-    {
-        if (!_enableRegistry)
-            throw new InvalidOperationException("Stream registry is not enabled");
-
-        if (string.IsNullOrWhiteSpace(streamId))
-            throw new ArgumentException("Stream ID cannot be null or empty", nameof(streamId));
-
         var connection = new SqlConnection(_connectionString);
         await using var connectionDisposal = connection.ConfigureAwait(false);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
 
-        var sql = $@"
-            SELECT StreamId, TenantId, AggregateType, AggregateId, CurrentVersion, LastSequencePosition,
-                   CreatedAt, LastEventAt, EventCount, Tags, Status
-            FROM {_qRegistry}
-            WHERE StreamId = @StreamId";
-
+        var sql = $"SELECT {top}{StreamSelectList("s")} FROM {_qRegistry} AS s WHERE {where} ORDER BY {orderBy}";
         var command = new SqlCommand(sql, connection);
         await using var commandDisposal = command.ConfigureAwait(false);
-        command.Parameters.AddWithValue("@StreamId", streamId);
+        bind(command);
 
-        var reader = (await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false));
+        var streams = new List<StreamMetadata>();
+        var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         await using var readerDisposal = reader.ConfigureAwait(false);
-        if (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            return ReadStreamMetadata(reader);
-        }
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            streams.Add(ReadStreamMetadata(reader));
+        return streams;
+    }
 
-        return null;
+    public async Task<StreamMetadata?> GetStreamAsync(
+        StreamId streamId,
+        CancellationToken cancellationToken = default)
+    {
+        EventLogBuffers.RequireStreamId(streamId);
+
+        // The dynamic consistency boundary stream has no registry row.
+        if (streamId.IsDcb)
+            return null;
+
+        var tenant = TenantKey.ForStream(streamId.ToString(), _options.Tenancy, _options.SingleTenantId);
+        var tenantKey = await ResolveTenantKeyAsync(tenant, cancellationToken).ConfigureAwait(false);
+        if (tenantKey is null)
+            return null;
+
+        var rows = await QueryStreamsAsync(
+            "s.tenant_key = @TenantKey AND s.stream_id = @StreamId",
+            "s.stream_id",
+            command =>
+            {
+                command.Parameters.Add(new SqlParameter("@TenantKey", SqlDbType.Int) { Value = tenantKey.Value });
+                command.Parameters.Add(new SqlParameter("@StreamId", SqlDbType.NVarChar, 255) { Value = streamId.ToString() });
+            },
+            "TOP (1) ",
+            cancellationToken).ConfigureAwait(false);
+        return rows.Count == 0 ? null : rows[0];
     }
 
     public async Task<IReadOnlyList<StreamMetadata>> GetStreamsByAggregateTypeAsync(
         string aggregateType,
         CancellationToken cancellationToken = default)
     {
-        if (!_enableRegistry)
-            throw new InvalidOperationException("Stream registry is not enabled");
-
         if (string.IsNullOrWhiteSpace(aggregateType))
             throw new ArgumentException("Aggregate type cannot be null or empty", nameof(aggregateType));
 
-        var connection = new SqlConnection(_connectionString);
-        await using var connectionDisposal = connection.ConfigureAwait(false);
-        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-
-        var sql = $@"
-            SELECT StreamId, TenantId, AggregateType, AggregateId, CurrentVersion, LastSequencePosition,
-                   CreatedAt, LastEventAt, EventCount, Tags, Status
-            FROM {_qRegistry}
-            WHERE AggregateType = @AggregateType AND Status = 'Active'
-            ORDER BY LastEventAt DESC";
-
-        var command = new SqlCommand(sql, connection);
-        await using var commandDisposal = command.ConfigureAwait(false);
-        command.Parameters.AddWithValue("@AggregateType", aggregateType);
-
-        var streams = new List<StreamMetadata>();
-        var reader = (await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false));
-        await using var readerDisposal = reader.ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            streams.Add(ReadStreamMetadata(reader));
-        }
-
-        return streams.AsReadOnly();
+        return await QueryStreamsAsync(
+            "s.status = N'Active' AND s.aggregate_type = @AggregateType",
+            "s.stream_id",
+            command => command.Parameters.Add(new SqlParameter("@AggregateType", SqlDbType.NVarChar, 100) { Value = aggregateType }),
+            null,
+            cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<IReadOnlyList<StreamMetadata>> GetStreamsByTagAsync(
-        string tag,
+        Tag tag,
         CancellationToken cancellationToken = default)
     {
-        if (!_enableRegistry)
-            throw new InvalidOperationException("Stream registry is not enabled");
+        EventLogBuffers.RequireTag(tag);
 
-        if (string.IsNullOrWhiteSpace(tag))
-            throw new ArgumentException("Tag cannot be null or empty", nameof(tag));
-
-        var connection = new SqlConnection(_connectionString);
-        await using var connectionDisposal = connection.ConfigureAwait(false);
-        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-
-        var sql = $@"
-            SELECT StreamId, TenantId, AggregateType, AggregateId, CurrentVersion, LastSequencePosition,
-                   CreatedAt, LastEventAt, EventCount, Tags, Status
-            FROM {_qRegistry}
-            WHERE EXISTS (SELECT 1 FROM OPENJSON(Tags) WHERE value = @Tag)
-              AND Status = 'Active'
-            ORDER BY LastEventAt DESC";
-
-        var command = new SqlCommand(sql, connection);
-        await using var commandDisposal = command.ConfigureAwait(false);
-        command.Parameters.AddWithValue("@Tag", tag);
-
-        var streams = new List<StreamMetadata>();
-        var reader = (await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false));
-        await using var readerDisposal = reader.ConfigureAwait(false);
-        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            streams.Add(ReadStreamMetadata(reader));
-        }
-
-        return streams.AsReadOnly();
+        return await QueryStreamsAsync(
+            $"s.status = N'Active' AND EXISTS (SELECT 1 FROM {_qStreamTags} AS st INNER JOIN {_qTagRegistry} AS tg ON tg.tag_id = st.tag_id " +
+            $"WHERE st.stream_key = s.stream_key AND tg.tenant_key = s.tenant_key AND tg.tag = @Tag COLLATE {TagCollation})",
+            "s.stream_id",
+            command => command.Parameters.Add(new SqlParameter("@Tag", SqlDbType.NVarChar, 256) { Value = tag.ToString() }),
+            null,
+            cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task<IReadOnlyList<string>> EnumerateStreamIdsAsync(
+    public async Task<IReadOnlyList<StreamId>> EnumerateStreamIdsAsync(
         string? prefix = null,
         CancellationToken cancellationToken = default)
     {
-        if (!_enableRegistry)
-            throw new InvalidOperationException("Stream registry is not enabled");
-
         var connection = new SqlConnection(_connectionString);
         await using var connectionDisposal = connection.ConfigureAwait(false);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
 
-        var sql = $@"
-            SELECT StreamId
-            FROM {_qRegistry}
-            WHERE Status = 'Active'";
-
+        var sql = $"SELECT stream_id FROM {_qRegistry} WHERE status = N'Active'";
         if (!string.IsNullOrWhiteSpace(prefix))
-        {
-            sql += " AND " + StreamIdPrefixSql.Predicate("StreamId");
-        }
-
-        sql += " ORDER BY StreamId";
+            sql += " AND " + StreamIdPrefixSql.Predicate("stream_id");
+        sql += " ORDER BY stream_id";
 
         var command = new SqlCommand(sql, connection);
         await using var commandDisposal = command.ConfigureAwait(false);
         if (!string.IsNullOrWhiteSpace(prefix))
-        {
-            command.Parameters.AddWithValue("@Prefix", StreamIdPrefixSql.LikeParameter(prefix));
-        }
+            command.Parameters.Add(new SqlParameter("@Prefix", SqlDbType.NVarChar, 512) { Value = StreamIdPrefixSql.LikeParameter(prefix) });
 
-        var streamIds = new List<string>();
-        var reader = (await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false));
+        var streamIds = new List<StreamId>();
+        var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         await using var readerDisposal = reader.ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
-            streamIds.Add(reader.GetString("StreamId"));
-        }
+            streamIds.Add(StreamId.Parse(reader.GetString(0)));
 
         return streamIds.AsReadOnly();
     }
 
+    /// <summary>
+    /// Lists active streams whose latest event is after the given position. Reads the events
+    /// table, since there is no last-position index on streams. An older position can scan more
+    /// of the log.
+    /// </summary>
     public async Task<IReadOnlyList<StreamMetadata>> GetStreamsUpdatedAfterAsync(
         long afterSequencePosition,
         int? limit = null,
         CancellationToken cancellationToken = default)
     {
-        if (!_enableRegistry)
-            throw new InvalidOperationException("Stream registry is not enabled");
-
         var connection = new SqlConnection(_connectionString);
         await using var connectionDisposal = connection.ConfigureAwait(false);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
 
-        var sql = $@"
-            SELECT StreamId, TenantId, AggregateType, AggregateId, CurrentVersion, LastSequencePosition,
-                   CreatedAt, LastEventAt, EventCount, Tags, Status
-            FROM {_qRegistry}
-            WHERE LastSequencePosition > @AfterSequencePosition
-              AND Status = 'Active'
-            ORDER BY LastSequencePosition ASC";
-
-        if (limit.HasValue)
-        {
-            sql += $" OFFSET 0 ROWS FETCH NEXT {limit.Value} ROWS ONLY";
-        }
+        var top = limit is > 0 ? "TOP (@Limit) " : "";
+        var sql = $"""
+            SELECT {top}{StreamSelectList("s")}
+            FROM (
+                SELECT e.stream_key, MAX(e.global_position) AS last_seen
+                FROM {_qTable} e
+                WHERE e.global_position > @After AND e.stream_key <> {DcbStreamKey}
+                GROUP BY e.stream_key
+            ) u
+            INNER JOIN {_qRegistry} AS s ON s.stream_key = u.stream_key
+            WHERE s.status = N'Active'
+            ORDER BY u.last_seen
+            """;
 
         var command = new SqlCommand(sql, connection);
         await using var commandDisposal = command.ConfigureAwait(false);
-        command.Parameters.AddWithValue("@AfterSequencePosition", afterSequencePosition);
+        command.Parameters.Add(new SqlParameter("@After", SqlDbType.BigInt) { Value = afterSequencePosition });
+        if (limit is > 0)
+            command.Parameters.Add(new SqlParameter("@Limit", SqlDbType.Int) { Value = limit.Value });
 
         var streams = new List<StreamMetadata>();
-        var reader = (await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false));
+        var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         await using var readerDisposal = reader.ConfigureAwait(false);
         while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-        {
             streams.Add(ReadStreamMetadata(reader));
-        }
 
         return streams.AsReadOnly();
     }
@@ -1327,21 +960,18 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
     /// <inheritdoc />
     public async Task<long> GetStreamCountAsync(string? prefix = null, CancellationToken cancellationToken = default)
     {
-        if (!_enableRegistry)
-            throw new InvalidOperationException("Stream registry is not enabled");
-
         var connection = new SqlConnection(_connectionString);
         await using var connectionDisposal = connection.ConfigureAwait(false);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
 
-        var sql = $"SELECT COUNT_BIG(*) FROM {_qRegistry} WHERE Status = 'Active'";
+        var sql = $"SELECT COUNT_BIG(*) FROM {_qRegistry} WHERE status = N'Active'";
         if (!string.IsNullOrWhiteSpace(prefix))
-            sql += " AND " + StreamIdPrefixSql.Predicate("StreamId");
+            sql += " AND " + StreamIdPrefixSql.Predicate("stream_id");
 
         var command = new SqlCommand(sql, connection);
         await using var commandDisposal = command.ConfigureAwait(false);
         if (!string.IsNullOrWhiteSpace(prefix))
-            command.Parameters.AddWithValue("@Prefix", StreamIdPrefixSql.LikeParameter(prefix));
+            command.Parameters.Add(new SqlParameter("@Prefix", SqlDbType.NVarChar, 512) { Value = StreamIdPrefixSql.LikeParameter(prefix) });
 
         var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
         return result is long l ? l : Convert.ToInt64(result);
@@ -1349,7 +979,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
 
     /// <inheritdoc />
     /// <remarks>
-    /// Highest <c>SequencePosition</c> whose rowversion is below
+    /// Highest <c>global_position</c> whose rowversion is below
     /// <c>MIN_ACTIVE_ROWVERSION()</c>. An append holds a rowversion from before
     /// it reserves a sequence, so a later commit stays behind that open append.
     /// When the same unfinished write holds the horizon longer than
@@ -1373,7 +1003,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
     }
 
     private TimeSpan IdleWait(long head, bool held) =>
-        SubscriptionWake.IdleWait(_options.SqlSubscriptionPollInterval, head, _newEvents.Position, held);
+        SubscriptionWake.IdleWait(_options.SubscriptionPollInterval, head, _newEvents.Position, held);
 
     /// <inheritdoc />
     public Task<long> GetMaxSequencePositionAsync(
@@ -1385,62 +1015,89 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
         => _adapter.GetMaxSequencePositionAsync(
             query, fromSequencePosition, toSequencePosition, toTimestamp, cancellationToken);
 
-
     private StreamMetadata ReadStreamMetadata(SqlDataReader reader)
     {
-        var tagsJson = reader.IsDBNull("Tags") ? "[]" : reader.GetString("Tags");
+        var tagsJson = reader.IsDBNull(8) ? "[]" : reader.GetString(8);
         var tags = JsonSerializer.Deserialize<List<string>>(tagsJson, _jsonOptions) ?? new List<string>();
+        var streamId = reader.GetString(0);
 
-        var streamMetadata = new StreamMetadata
+        return new StreamMetadata
         {
-            StreamId = reader.GetString("StreamId"),
-            AggregateType = reader.GetString("AggregateType"),
-            AggregateId = reader.IsDBNull("AggregateId") ? null : reader.GetGuid("AggregateId"),
-            CurrentVersion = reader.GetInt64("CurrentVersion"),
-            LastSequencePosition = reader.GetInt64("LastSequencePosition"),
-            CreatedAt = reader.GetDateTime("CreatedAt"),
-            LastEventAt = reader.GetDateTime("LastEventAt"),
-            EventCount = reader.GetInt64("EventCount"),
-            Tags = tags,
-            Status = Enum.Parse<StreamStatus>(reader.GetString("Status"))
+            StreamId = StreamId.Parse(streamId),
+            AggregateType = reader.GetString(1),
+            AggregateId = reader.IsDBNull(2) ? null : reader.GetGuid(2),
+            CurrentVersion = reader.GetInt64(3),
+            LastSequencePosition = reader.GetInt64(4),
+            CreatedAt = reader.GetDateTime(5),
+            LastEventAt = reader.GetDateTime(6),
+            EventCount = reader.GetInt64(7),
+            Tags = tags.Select(Tag.Parse).ToArray(),
+            Status = Enum.Parse<StreamStatus>(reader.GetString(9)),
+            // Public metadata derives tenant from the stream id, matching Postgres and in-memory.
+            TenantId = ExtractTenantId(streamId)
         };
-        
-        // TenantId column may not exist in older schemas, handle gracefully
-        try
-        {
-            if (!reader.IsDBNull("TenantId"))
-            {
-                streamMetadata.TenantId = reader.GetString("TenantId");
-            }
-            else
-            {
-                // Extract from stream ID if column is null
-                streamMetadata.TenantId = ExtractTenantId(streamMetadata.StreamId);
-            }
-        }
-        catch
-        {
-            // Column doesn't exist, extract from stream ID
-            streamMetadata.TenantId = ExtractTenantId(streamMetadata.StreamId);
-        }
-        
-        return streamMetadata;
+    }
+
+    // Tenant keys
+
+    /// <summary>Key of <paramref name="tenantId"/>, or null when no row has it. A miss reloads the table once.</summary>
+    private async Task<int?> ResolveTenantKeyAsync(string tenantId, CancellationToken cancellationToken)
+    {
+        var key = _tenantKeys.FindKey(tenantId);
+        if (key is not null)
+            return key;
+        await ReloadTenantCacheAsync(cancellationToken).ConfigureAwait(false);
+        return _tenantKeys.FindKey(tenantId);
+    }
+
+    private async Task ReloadTenantCacheAsync(CancellationToken cancellationToken)
+    {
+        var connection = new SqlConnection(_connectionString);
+        await using var connectionDisposal = connection.ConfigureAwait(false);
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        var command = new SqlCommand($"SELECT tenant_key, tenant_id FROM {_qTenants}", connection);
+        await using var commandDisposal = command.ConfigureAwait(false);
+        var rows = new List<(int Key, string Id)>();
+        var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        await using var readerDisposal = reader.ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            rows.Add((reader.GetInt32(0), reader.GetString(1)));
+        _tenantKeys.ReplaceAll(rows);
+    }
+
+    /// <summary>
+    /// Public stream id of a dynamic consistency boundary event: <c>dcb</c> for the reserved
+    /// default tenant in single tenancy, otherwise <c>{tenant}:dcb</c>.
+    /// </summary>
+    private string DcbStreamId(int tenantKey)
+    {
+        // Materialize loads the tenant map before this runs, so a miss here means the tenant row is gone.
+        _tenantKeys.TryGetId(tenantKey, out var tenantId);
+        if (tenantId is null)
+            return StreamId.Dcb().ToString();
+        if (tenantId != TenantKey.DefaultTenant)
+            return StreamId.Dcb(tenantId).ToString();
+
+        return _options.Tenancy == Tenancy.Shared
+            ? StreamId.Dcb(TenantKey.DefaultTenant).ToString()
+            : StreamId.Dcb().ToString();
     }
 
     private static string ExtractAggregateType(string streamId)
-        => StreamIdParser.ExtractAggregateType(streamId);
+        => StreamIdText.AggregateType(streamId);
 
     private static Guid? ExtractAggregateId(string streamId)
-        => StreamIdParser.ExtractAggregateId(streamId);
+        => StreamIdText.AggregateId(streamId);
     
     private static string? ExtractTenantId(string streamId)
-        => StreamIdParser.ExtractTenantId(streamId);
+        => StreamIdText.TenantId(streamId);
 
     private void ValidateStreamTenant(string streamId, IReadOnlyList<AppendEvent> envelopes)
         => AppendTenantRules.ValidateStreamAppend(
-            streamId,
+            StreamId.Parse(streamId),
             envelopes,
-            _options.RequireTenantId,
+            _options.Tenancy,
+            _options.SingleTenantId,
             _options.ValidateNames);
 
     private void LogConnectionOnce()
@@ -1490,12 +1147,14 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
 
         if (_options.SubscriptionChannelCapacity < 1)
             throw new InvalidOperationException("SubscriptionChannelCapacity must be at least 1.");
-        if (_options.SqlSubscriptionBatchSize < 1)
-            throw new InvalidOperationException("SqlSubscriptionBatchSize must be at least 1.");
-        if (_options.SqlSubscriptionPollInterval < TimeSpan.Zero)
-            throw new InvalidOperationException("SqlSubscriptionPollInterval cannot be negative.");
+        if (_options.SubscriptionBatchSize < 1)
+            throw new InvalidOperationException("SubscriptionBatchSize must be at least 1.");
+        if (_options.SubscriptionPollInterval < TimeSpan.Zero)
+            throw new InvalidOperationException("SubscriptionPollInterval cannot be negative.");
 
         filter ??= EventSubscriptionFilter.All();
+        if (filter.Kind == EventSubscriptionScope.Query)
+            AppendTenantRules.ValidateQuery(filter.Query!, _options.Tenancy, _options.SingleTenantId, _options.ValidateNames);
 
         var handle = new SqlServerSubscriptionHandle(
             subscriberId,
@@ -1516,8 +1175,13 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
     {
         var ct = handle.CancellationToken;
         long lastDelivered = handle.FromSequence - 1;
-        var batchSize = _options.SqlSubscriptionBatchSize;
+        var batchSize = _options.SubscriptionBatchSize;
         var readQuery = ResolveSubscriptionQuery(handle.Filter);
+        var matchFilter = _options.Tenancy == Tenancy.Single
+            && handle.Filter.Kind == EventSubscriptionScope.Query
+            && handle.Filter.Query?.TenantId is not null
+            ? EventSubscriptionFilter.ForQuery(StripTenantForSingle(handle.Filter.Query))
+            : handle.Filter;
 
         try
         {
@@ -1544,7 +1208,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
                     if (frame.SequencePosition <= lastDelivered)
                         continue;
 
-                    if (handle.Filter.Matches(frame))
+                    if (matchFilter.Matches(frame))
                     {
                         await handle.WriteAsync(frame, ct).ConfigureAwait(false);
                         delivered++;
@@ -1612,48 +1276,49 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
         }
     }
 
+    private static Query StripTenantForSingle(Query query)
+        => query.Items.Count == 0 ? Query.All() : Query.FromItems(query.Items);
+
     private static Query ResolveSubscriptionQuery(EventSubscriptionFilter filter) =>
         filter.Kind switch
         {
-            EventSubscriptionScope.Query => filter.Query ?? Query.All(),
+            EventSubscriptionScope.Query => filter.Query ?? Query.ForAllTenants(),
             // Stream / All: scan by global sequence; Stream filter applied via Filter.Matches.
-            _ => Query.All()
+            _ => Query.ForAllTenants()
         };
 
     async Task<IReadOnlyList<RecordedEvent>> IEventLog.ReadStreamAsync(
-        string streamId,
+        StreamId streamId,
         long fromVersion,
         long? toVersion,
         DateTime? toCommitTimestamp,
         CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(streamId))
-            throw new ArgumentException("Stream ID cannot be null or empty", nameof(streamId));
+        EventLogBuffers.RequireReadableStreamId(streamId);
 
         var connection = new SqlConnection(_connectionString);
         await using var connectionDisposal = connection.ConfigureAwait(false);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
         return await ReadRecordedStreamCoreAsync(
-            connection, streamId, fromVersion, toVersion, toCommitTimestamp, cancellationToken)
+            connection, streamId.ToString(), fromVersion, toVersion, toCommitTimestamp, cancellationToken)
             .ConfigureAwait(false);
     }
 
     async IAsyncEnumerable<RecordedEvent> IEventLog.ReadStreamEnumerableAsync(
-        string streamId,
+        StreamId streamId,
         long fromVersion,
         long? toVersion,
         DateTime? toCommitTimestamp,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(streamId))
-            throw new ArgumentException("Stream ID cannot be null or empty", nameof(streamId));
+        EventLogBuffers.RequireReadableStreamId(streamId);
 
         var connection = new SqlConnection(_connectionString);
         await using var connectionDisposal = connection.ConfigureAwait(false);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
 
         foreach (var frame in await ReadRecordedStreamCoreAsync(
-            connection, streamId, fromVersion, toVersion, toCommitTimestamp, cancellationToken)
+            connection, streamId.ToString(), fromVersion, toVersion, toCommitTimestamp, cancellationToken)
             .ConfigureAwait(false))
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -1683,7 +1348,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
         DateTime? toCommitTimestamp,
         CancellationToken cancellationToken)
     {
-        ArgumentNullException.ThrowIfNull(query);
+        AppendTenantRules.ValidateQuery(query, _options.Tenancy, _options.SingleTenantId, _options.ValidateNames);
         return ReadRecordedQueryStreamAsync(
             query, fromSequencePosition, toSequencePosition, toCommitTimestamp, cancellationToken);
     }
@@ -1701,21 +1366,28 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
     }
 
     public async Task<AppendResult> AppendAsync(
-        string streamId,
+        StreamId streamId,
         IEnumerable<AppendEvent> events,
         long? expectedVersion = null,
         CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(streamId))
-            throw new ArgumentException("Stream ID cannot be null or empty", nameof(streamId));
+        EventLogBuffers.RequireStreamId(streamId);
 
-        SqlServerColumnLimits.EnsureStreamId(streamId, nameof(streamId));
+        SqlServerColumnLimits.EnsureStreamId(streamId.ToString(), nameof(streamId));
 
         var envelopes = events?.ToList() ?? throw new ArgumentNullException(nameof(events));
         if (envelopes.Count == 0)
             throw new ArgumentException("At least one event is required", nameof(events));
 
-        ValidateStreamTenant(streamId, envelopes);
+        if (streamId.IsDcb)
+        {
+            var dcbTenant = AppendTenantRules.ValidateDcbStreamAppend(
+                streamId, envelopes, expectedVersion, _options.Tenancy, _options.SingleTenantId, _options.ValidateNames);
+            return await AppendDcbAsync(envelopes, condition: null, dcbTenant, conditionTenant: null, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        ValidateStreamTenant(streamId.ToString(), envelopes);
         LogConnectionOnce();
         var eventIds = ResolveEventIds(envelopes);
 
@@ -1723,7 +1395,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
         {
             await EnsureEventTypeIdsAsync(envelopes, ct).ConfigureAwait(false);
             return await AppendInTransactionAsync(
-                streamId, envelopes, eventIds, expectedVersion, condition: null, isDcb: false, ct)
+                streamId.ToString(), envelopes, eventIds, expectedVersion, condition: null, conditionTenant: null, isDcb: false, ct)
                 .ConfigureAwait(false);
         }, cancellationToken).ConfigureAwait(false);
     }
@@ -1738,26 +1410,41 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
             throw new ArgumentException("At least one event is required", nameof(events));
         ArgumentNullException.ThrowIfNull(condition);
 
+        var metadataTenantId = AppendTenantRules.TryReadTenantId(envelopes);
+        var (storageTenant, conditionTenant) = AppendTenantRules.ValidateDcbAppend(
+            metadataTenantId, condition, _options.Tenancy, _options.SingleTenantId, _options.ValidateNames);
+        return await AppendDcbAsync(envelopes, condition, storageTenant, conditionTenant, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Writes a dynamic consistency boundary append to the tenant's fixed stream
+    /// (<c>dcb</c> or <c>{tenant}:dcb</c>). Its events use stream key 0 and have no
+    /// <c>streams</c> row. Each event's version is its global position.
+    /// </summary>
+    private async Task<AppendResult> AppendDcbAsync(
+        IReadOnlyList<AppendEvent> envelopes,
+        AppendCondition? condition,
+        string? storageTenant,
+        string? conditionTenant,
+        CancellationToken cancellationToken)
+    {
+        var streamId = StreamId.Dcb(storageTenant).ToString();
+        SqlServerColumnLimits.EnsureStreamId(streamId, "streamId");
+
         LogConnectionOnce();
         var eventIds = ResolveEventIds(envelopes);
 
         return await AppendWithRetryAsync(async ct =>
         {
-            var tenantId = AppendTenantRules.TryReadTenantId(envelopes);
-            AppendTenantRules.ValidateDcbAppend(tenantId, _options.RequireTenantId, _options.ValidateNames);
-
-            var streamId = !string.IsNullOrWhiteSpace(tenantId)
-                ? $"{tenantId}:dcb:{Guid.NewGuid()}"
-                : $"dcb:{Guid.NewGuid()}";
-            SqlServerColumnLimits.EnsureStreamId(streamId, "streamId");
-
             await EnsureEventTypeIdsAsync(envelopes, ct).ConfigureAwait(false);
-            await EnsureQueryTypesResolvedAsync(condition.FailIfEventsMatch, ct).ConfigureAwait(false);
+            if (condition is not null)
+                await EnsureQueryTypesResolvedAsync(condition.FailIfEventsMatch, ct).ConfigureAwait(false);
             if (BeforeAppendLocks is { } beforeLocks)
                 await beforeLocks(ct).ConfigureAwait(false);
 
             return await AppendInTransactionAsync(
-                streamId, envelopes, eventIds, expectedVersion: null, condition, isDcb: true, ct)
+                streamId, envelopes, eventIds, expectedVersion: null, condition, conditionTenant, isDcb: true, ct)
                 .ConfigureAwait(false);
         }, cancellationToken).ConfigureAwait(false);
     }
@@ -1768,9 +1455,13 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
         IReadOnlyList<Guid> eventIds,
         long? expectedVersion,
         AppendCondition? condition,
+        string? conditionTenant,
         bool isDcb,
         CancellationToken cancellationToken)
     {
+        if (FailAppendBeforeBatch?.Invoke() is { } batchFailure)
+            throw batchFailure;
+
         var connection = new SqlConnection(_connectionString);
         await using var connectionDisposal = connection.ConfigureAwait(false);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
@@ -1787,6 +1478,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
                 eventIds,
                 expectedVersion,
                 condition,
+                conditionTenant,
                 isDcb,
                 cancellationToken).ConfigureAwait(false);
 
@@ -1806,11 +1498,12 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
             var result = await FinishAppendAsync(
                 connection,
                 transaction,
-                outcome.TenantId,
+                outcome.TenantKey,
                 eventIds,
                 outcome.Result,
                 cancellationToken).ConfigureAwait(false);
-            RememberTags(outcome.LearnedTags);
+            RememberTags(outcome.TenantKey, outcome.LearnedTags);
+            _tenantKeys.Add(outcome.TenantKey, outcome.TenantText);
             return result;
         }
         catch (SqlException ex) when (HasError(ex, AppendVersionConflictError))
@@ -1825,18 +1518,6 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
                 "Append condition failed: matching events exist",
                 condition?.After);
         }
-        catch (SqlException ex) when (IsDuplicateKey(ex))
-        {
-            await RollbackQuietlyAsync(transaction, cancellationToken).ConfigureAwait(false);
-            await ClearStreamTagSkipAsync(connection, cancellationToken).ConfigureAwait(false);
-            var duplicate = await FindExistingEventIdAsync(ExtractTenantId(streamId), eventIds, cancellationToken)
-                .ConfigureAwait(false);
-            if (duplicate is { } eventId)
-                throw new EventAlreadyAppendedException(eventId);
-            var expected = expectedVersion ?? -1;
-            throw await EventVersionConflictAsync(
-                connection, transaction, streamId, expected, ex, cancellationToken).ConfigureAwait(false);
-        }
         catch
         {
             if (transaction.Connection != null)
@@ -1845,30 +1526,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
                 catch { /* already rolled back */ }
             }
 
-            await ClearStreamTagSkipAsync(connection, cancellationToken).ConfigureAwait(false);
             throw;
-        }
-    }
-
-    /// <summary>
-    /// A failed batch stops before it clears the skip flag. The flag is not undone by rollback.
-    /// </summary>
-    private static async Task ClearStreamTagSkipAsync(SqlConnection connection, CancellationToken cancellationToken)
-    {
-        if (connection.State != System.Data.ConnectionState.Open)
-            return;
-
-        try
-        {
-            var command = new SqlCommand(
-                "EXEC sp_set_session_context @key = N'LawnDart.SkipStreamTags', @value = NULL;",
-                connection);
-            await using var commandDisposal = command.ConfigureAwait(false);
-            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            // The connection is already unusable. Reset on return to the pool drops the flag.
         }
     }
 
@@ -1880,36 +1538,35 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
         DateTime? toCommitTimestamp,
         CancellationToken cancellationToken)
     {
-        var keyCommand = new SqlCommand(
-            $"SELECT StreamKey FROM {_qRegistry} WHERE StreamId = @StreamId",
-            connection);
-        await using var keyDisposal = keyCommand.ConfigureAwait(false);
-        keyCommand.Parameters.Add(new SqlParameter("@StreamId", streamId));
-        var keyResult = await keyCommand.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
-        if (keyResult is null or DBNull)
+        var tenant = TenantKey.ForStream(streamId, _options.Tenancy, _options.SingleTenantId);
+        var tenantKey = await ResolveTenantKeyAsync(tenant, cancellationToken).ConfigureAwait(false);
+        if (tenantKey is null)
             return [];
 
+        // One statement: the stream row gives the key, and the events seek (stream key, version).
         var sql = $@"
-            SELECT @StreamId AS StreamId, e.Version, e.SequencePosition, e.EventTypeId, e.EventData, e.SchemaVersion, e.CodecId, e.Tags, e.Metadata, e.Timestamp
-            FROM {_qTable} e WITH (INDEX({StreamKeyIndexName}))
-            WHERE e.StreamKey = @StreamKey AND e.Version >= @FromVersion";
+            SELECT s.stream_id, e.version, e.global_position, e.event_type_id, e.payload, e.schema_version, e.codec_id, e.tags, e.metadata, e.recorded_at, e.tenant_key
+            FROM {_qRegistry} s
+            INNER LOOP JOIN {_qTable} e WITH (INDEX({StreamKeyIndexName}))
+                ON e.stream_key = s.stream_key AND e.version >= @FromVersion
+            WHERE s.tenant_key = @TenantKey AND s.stream_id = @StreamId";
 
         if (toVersion.HasValue)
-            sql += " AND e.Version <= @ToVersion";
+            sql += " AND e.version <= @ToVersion";
         if (toCommitTimestamp.HasValue)
-            sql += " AND e.Timestamp <= @ToTimestamp";
+            sql += " AND e.recorded_at <= @ToTimestamp";
 
-        sql += " ORDER BY e.Version";
+        sql += " ORDER BY e.version";
 
         var command = new SqlCommand(sql, connection);
         await using var commandDisposal = command.ConfigureAwait(false);
-        command.Parameters.Add(new SqlParameter("@StreamId", streamId));
-        command.Parameters.Add(new SqlParameter("@StreamKey", Convert.ToInt64(keyResult)));
-        command.Parameters.AddWithValue("@FromVersion", fromVersion);
+        command.Parameters.Add(new SqlParameter("@StreamId", SqlDbType.NVarChar, 255) { Value = streamId });
+        command.Parameters.Add(new SqlParameter("@TenantKey", SqlDbType.Int) { Value = tenantKey.Value });
+        command.Parameters.Add(new SqlParameter("@FromVersion", SqlDbType.BigInt) { Value = fromVersion });
         if (toVersion.HasValue)
-            command.Parameters.AddWithValue("@ToVersion", toVersion.Value);
+            command.Parameters.Add(new SqlParameter("@ToVersion", SqlDbType.BigInt) { Value = toVersion.Value });
         if (toCommitTimestamp.HasValue)
-            command.Parameters.AddWithValue("@ToTimestamp", toCommitTimestamp.Value);
+            command.Parameters.Add(new SqlParameter("@ToTimestamp", SqlDbType.DateTime2) { Value = toCommitTimestamp.Value });
 
         var rows = new List<EventRow>();
         var reader = (await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false));
@@ -1932,8 +1589,17 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
         DateTime? toCommitTimestamp,
         CancellationToken cancellationToken)
     {
+        var tenantId = AppendTenantRules.ValidateQuery(query, _options.Tenancy, _options.SingleTenantId, _options.ValidateNames);
+        int? tenantKey = null;
+        if (tenantId is not null)
+        {
+            tenantKey = await ResolveTenantKeyAsync(tenantId, cancellationToken).ConfigureAwait(false);
+            // A tenant with no row has no events.
+            if (tenantKey is null)
+                return new QueryRead([], true);
+        }
+
         var resolution = await EnsureQueryTypesResolvedAsync(query, cancellationToken).ConfigureAwait(false);
-        await EnsureTagIdsAsync(query, cancellationToken).ConfigureAwait(false);
         var to = CapUnresolvedRead(toSequencePosition, resolution);
 
         var connection = new SqlConnection(_connectionString);
@@ -1943,19 +1609,24 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
             connection, LateWatch.Read(fromSequencePosition), to, cancellationToken)
             .ConfigureAwait(false);
 
+        query = await PreferShorterTwoTagDriverAsync(connection, query, tenantKey, limit, cancellationToken)
+            .ConfigureAwait(false);
+
         var built = DcbQuerySql.Build(
             _qTable,
             _qTags,
             _qRegistry,
+            _qTagRegistry,
             query,
             _eventTypes.FindId,
-            _tagIds.FindId,
+            tag => tenantKey is int key ? _tagIds.FindId(key, tag) : null,
             fromSequencePosition,
             window.ToSequencePosition,
             toCommitTimestamp,
             limit,
             DcbQuerySql.Mode.Events,
-            window.ApplyStableHorizon);
+            window.ApplyStableHorizon,
+            tenantKey);
 
         if (built.ShortCircuited)
             return new QueryRead([], resolution.Resolved);
@@ -1972,6 +1643,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
                 rows.Add(ReadEventRow(reader));
         }
 
+        RememberResolvedTags(built);
         return new QueryRead(await MaterializeAsync(rows, cancellationToken).ConfigureAwait(false), resolution.Resolved);
     }
 
@@ -2022,80 +1694,103 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
 
     private readonly record struct TypeResolution(bool Resolved, long? HeadBeforeReload);
 
-    private void RememberTags(IReadOnlyList<(string Tag, int Id)> learned)
-    {
-        foreach (var (tag, id) in learned)
-            _tagIds.Add(id, tag);
-    }
-
-    private async Task EnsureTagIdsAsync(Query query, CancellationToken cancellationToken)
-    {
-        var missing = MissingTags(query);
-        if (missing.Count == 0)
-            return;
-
-        var connection = new SqlConnection(_connectionString);
-        await using var connectionDisposal = connection.ConfigureAwait(false);
-        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
-        await LookupTagIdsAsync(connection, missing, cancellationToken).ConfigureAwait(false);
-    }
-
-    private async Task<int?> FindTagIdAsync(SqlConnection connection, string tag, CancellationToken cancellationToken)
-    {
-        if (_tagIds.TryGetId(tag, out var cached))
-            return cached;
-
-        await LookupTagIdsAsync(connection, [tag], cancellationToken).ConfigureAwait(false);
-        return _tagIds.TryGetId(tag, out var id) ? id : null;
-    }
-
-    private async Task LookupTagIdsAsync(
+    /// <summary>
+    /// For an across-tenant two-tag page, put the shorter text first so
+    /// <see cref="DcbQuerySql"/> drives from that id. The length is a capped
+    /// count of the first id of the text and is cached for later pages.
+    /// </summary>
+    private async Task<Query> PreferShorterTwoTagDriverAsync(
         SqlConnection connection,
-        IReadOnlyList<string> tags,
+        Query query,
+        int? tenantKey,
+        int? limit,
         CancellationToken cancellationToken)
     {
-        const int chunkSize = 100;
-        for (var start = 0; start < tags.Count; start += chunkSize)
-        {
-            var count = Math.Min(chunkSize, tags.Count - start);
-            var sql = new StringBuilder();
-            var command = new SqlCommand { Connection = connection };
-            for (var n = 0; n < count; n++)
-            {
-                if (n > 0)
-                    sql.AppendLine().AppendLine("UNION ALL");
-                var name = "@T" + n.ToString(System.Globalization.CultureInfo.InvariantCulture);
-                sql.Append("SELECT Id, Tag FROM ").Append(_qTagRegistry)
-                    .Append(" WHERE Tag = ").Append(name).Append(" COLLATE ").Append(TagCollation);
-                command.Parameters.Add(name, SqlDbType.NVarChar, 256).Value = tags[start + n];
-            }
+        if (tenantKey is not null || limit is null || query.Items.Count != 1)
+            return query;
+        if (query.Items[0].Tags is not { Count: 2 } tags)
+            return query;
 
-            command.CommandText = sql.ToString();
-            await using var commandDisposal = command.ConfigureAwait(false);
-            var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            await using var readerDisposal = reader.ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-                _tagIds.Add(reader.GetInt32(0), reader.GetString(1));
-        }
+        var first = tags[0].ToString();
+        var second = tags[1].ToString();
+        var firstCount = await FirstIdCountAsync(connection, first, cancellationToken).ConfigureAwait(false);
+        var secondCount = await FirstIdCountAsync(connection, second, cancellationToken).ConfigureAwait(false);
+        if (secondCount >= firstCount)
+            return query;
+
+        var item = query.Items[0];
+        var swapped = new QueryItem
+        {
+            Types = item.Types,
+            Tags = [tags[1], tags[0]],
+            PartitionFilter = item.PartitionFilter
+        };
+        return query.AllTenants ? Query.ForAllTenants(swapped) : Query.FromItems(swapped);
     }
 
-    private List<string> MissingTags(Query query)
-    {
-        var missing = new List<string>();
-        var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var item in query.Items)
-        {
-            if (item.Tags is not { Count: > 0 })
-                continue;
-            foreach (var tag in item.Tags)
-            {
-                if (string.IsNullOrEmpty(tag) || _tagIds.TryGetId(tag, out _) || !seen.Add(tag))
-                    continue;
-                missing.Add(tag);
-            }
-        }
+    /// <summary>
+    /// Cap for the first-id length used to choose a two-tag page driver.
+    /// </summary>
+    private const int TagFirstIdCountCap = 20_000;
 
-        return missing;
+    /// <summary>
+    /// Rows of the first <c>tags</c> id for <paramref name="tag"/>, capped so a long
+    /// text and a shorter long text can be told apart without reading every row.
+    /// </summary>
+    private async Task<int> FirstIdCountAsync(SqlConnection connection, string tag, CancellationToken cancellationToken)
+    {
+        if (_tagFirstIdCounts.TryGetValue(tag, out var cached))
+            return cached;
+
+        var sql = $"""
+            SELECT COUNT(*)
+            FROM (
+                SELECT TOP ({TagFirstIdCountCap}) et.global_position
+                FROM {_qTagRegistry} g
+                INNER LOOP JOIN {_qTags} et WITH (INDEX(1), FORCESEEK) ON et.tag_id = g.tag_id
+                WHERE g.tag_id = (SELECT MIN(m.tag_id) FROM {_qTagRegistry} m WHERE m.tag = @Tag COLLATE {TagCollation})
+            ) c
+            """;
+        var command = new SqlCommand(sql, connection);
+        await using var commandDisposal = command.ConfigureAwait(false);
+        command.Parameters.Add("@Tag", SqlDbType.NVarChar, 256).Value = tag;
+        var value = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        var count = value is int i ? i : Convert.ToInt32(value);
+        _tagFirstIdCounts.TryAdd(tag, count);
+        return _tagFirstIdCounts.TryGetValue(tag, out var stored) ? stored : count;
+    }
+
+    private void RememberTags(int tenantKey, IReadOnlyList<(string Tag, long Id)> learned)
+    {
+        foreach (var (tag, id) in learned)
+            _tagIds.Add(tenantKey, tag, id);
+    }
+
+    /// <summary>
+    /// Caches tag ids a tenant read resolved in the same command. A null id is a miss and is not stored.
+    /// </summary>
+    private void RememberResolvedTags(DcbQuerySql.Result built)
+    {
+        if (built.ResolvedTags is not { Count: > 0 } tags)
+            return;
+
+        foreach (var tag in tags)
+        {
+            SqlParameter? parameter = null;
+            foreach (var candidate in built.Parameters)
+            {
+                if (candidate.ParameterName == tag.ParameterName)
+                {
+                    parameter = candidate;
+                    break;
+                }
+            }
+
+            if (parameter?.Value is long id)
+                _tagIds.Add(tag.TenantKey, tag.Text, id);
+            else if (parameter?.Value is not null and not DBNull)
+                _tagIds.Add(tag.TenantKey, tag.Text, Convert.ToInt64(parameter.Value));
+        }
     }
 
     private static List<string> QueryTypeTokens(Query query)
@@ -2141,8 +1836,17 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
         DateTime? toCommitTimestamp,
         CancellationToken cancellationToken)
     {
+        var tenantId = AppendTenantRules.ValidateQuery(query, _options.Tenancy, _options.SingleTenantId, _options.ValidateNames);
+        int? tenantKey = null;
+        if (tenantId is not null)
+        {
+            tenantKey = await ResolveTenantKeyAsync(tenantId, cancellationToken).ConfigureAwait(false);
+            // A tenant with no row has no events.
+            if (tenantKey is null)
+                return 0L;
+        }
+
         var resolution = await EnsureQueryTypesResolvedAsync(query, cancellationToken).ConfigureAwait(false);
-        await EnsureTagIdsAsync(query, cancellationToken).ConfigureAwait(false);
         var to = CapUnresolvedRead(toSequencePosition, resolution);
 
         var connection = new SqlConnection(_connectionString);
@@ -2156,15 +1860,17 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
             _qTable,
             _qTags,
             _qRegistry,
+            _qTagRegistry,
             query,
             _eventTypes.FindId,
-            _tagIds.FindId,
+            tag => tenantKey is int key ? _tagIds.FindId(key, tag) : null,
             fromSequencePosition,
             window.ToSequencePosition,
             toCommitTimestamp,
             limit: null,
             DcbQuerySql.Mode.MaxSequence,
-            window.ApplyStableHorizon);
+            window.ApplyStableHorizon,
+            tenantKey);
 
         if (built.ShortCircuited)
             return 0L;
@@ -2173,6 +1879,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
         await using var commandDisposal = command.ConfigureAwait(false);
         command.Parameters.AddRange(built.Parameters.ToArray());
         var result = await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
+        RememberResolvedTags(built);
         return result is long l ? l : result is null || result is DBNull ? 0L : Convert.ToInt64(result);
     }
 

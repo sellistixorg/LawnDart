@@ -26,7 +26,7 @@ public static class LibraryHost
 {
     public static IServiceCollection AddInMemoryLibrary(IServiceCollection services)
     {
-        services.AddLawnDart(o => o.RequireTenantId = false);
+        services.AddLawnDart(o => o.Tenancy = Tenancy.Single);
         services.AddInMemoryMessaging();
         services.AddReactor<LoanNoticeReactor, BookBorrowed>();
         services.AddInMemoryProjectionStores("default");
@@ -53,7 +53,7 @@ public static class LibraryHost
     /// <returns>The same service collection.</returns>
     public static IServiceCollection AddSqlLibrary(IServiceCollection services, string connectionString)
     {
-        services.AddLawnDart(o => o.RequireTenantId = false);
+        services.AddLawnDart(o => o.Tenancy = Tenancy.Single);
         services.AddInMemoryMessaging();
         services.AddSqlInboxStore(connectionString);
         services.AddMessageTransportOutboxPublisher();
@@ -63,7 +63,7 @@ public static class LibraryHost
         ctx.UseSqlServer(o =>
         {
             o.ConnectionString = connectionString;
-            o.RequireTenantId = false;
+            o.Tenancy = Tenancy.Single;
             o.EnableOutbox = true;
         });
         ctx.WithCommandHandlers<BorrowBookHandler>();
@@ -76,6 +76,67 @@ public static class LibraryHost
                 opts.PollInterval = TimeSpan.FromMilliseconds(200);
                 opts.CheckpointInterval = 100;
             });
+        return services;
+    }
+
+    /// <summary>
+    /// Registers the Library host on SQL Server and publishes
+    /// <see cref="BookBorrowedNotice"/> in place of <see cref="BookBorrowed"/>.
+    /// Use this when the stored borrow event should stay inside the context.
+    /// <see cref="AddSqlLibrary"/> publishes <see cref="BookBorrowed"/> because
+    /// <see cref="LoanNoticeReactor"/> consumes that event.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <param name="connectionString">SQL Server connection string.</param>
+    /// <returns>The same service collection.</returns>
+    public static IServiceCollection AddSqlLibraryWithTranslatedNotice(
+        IServiceCollection services,
+        string connectionString)
+    {
+        services.AddLawnDart(o => o.Tenancy = Tenancy.Single);
+        services.AddInMemoryMessaging();
+        services.AddSqlInboxStore(connectionString);
+        services.AddMessageTransportOutboxPublisher();
+        services.AddReactor<LoanNoticeReactor, BookBorrowed>();
+        services.AddSqlProjectionStores("default", connectionString);
+        var ctx = services.AddBoundedContext("default");
+        ctx.UseSqlServer(o =>
+        {
+            o.ConnectionString = connectionString;
+            o.Tenancy = Tenancy.Single;
+            o.EnableOutbox = true;
+        });
+        ctx.WithCommandHandlers<BorrowBookHandler>();
+        ctx.WithEventTypes<BookAdded>();
+        ctx.PublishEvents(events => events.Translate<BookBorrowed, BookBorrowedNotice>(
+            (borrowed, publication) => new BookBorrowedNotice(
+                publication.SourceEventId,
+                borrowed.Timestamp,
+                borrowed.BookId,
+                borrowed.MemberName)));
+        ctx.WithProjections(
+            [typeof(LibraryCatalogProjection).Assembly],
+            opts =>
+            {
+                opts.PollInterval = TimeSpan.FromMilliseconds(200);
+                opts.CheckpointInterval = 100;
+            });
+        return services;
+    }
+
+    /// <summary>
+    /// Registers an in-memory Library host in <see cref="Tenancy.Shared"/>.
+    /// An append needs a tenant id on the stream. A query uses <c>Query.All().ForTenant</c>
+    /// or <c>Query.ForAllTenants</c>.
+    /// </summary>
+    /// <param name="services">The service collection.</param>
+    /// <returns>The same service collection.</returns>
+    public static IServiceCollection AddSharedTenancyLibrary(IServiceCollection services)
+    {
+        services.AddLawnDart(o => o.Tenancy = Tenancy.Shared);
+        var ctx = services.AddBoundedContext("default");
+        ctx.UseInMemory();
+        ctx.WithEventTypes<BookAdded>();
         return services;
     }
 
@@ -115,7 +176,7 @@ public static class LibraryHost
     /// <returns>The same service collection.</returns>
     public static IServiceCollection AddPostgresLibrary(IServiceCollection services, string connectionString)
     {
-        services.AddLawnDart(o => o.RequireTenantId = false);
+        services.AddLawnDart(o => o.Tenancy = Tenancy.Single);
         services.AddInMemoryMessaging();
         services.AddPostgresInboxStore(connectionString);
         services.AddMessageTransportOutboxPublisher();
@@ -125,7 +186,7 @@ public static class LibraryHost
         ctx.UsePostgres(o =>
         {
             o.ConnectionString = connectionString;
-            o.RequireTenantId = false;
+            o.Tenancy = Tenancy.Single;
             o.EnableOutbox = true;
         });
         ctx.WithCommandHandlers<BorrowBookHandler>();

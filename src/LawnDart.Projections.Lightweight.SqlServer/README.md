@@ -2,17 +2,26 @@
 
 SQL Server view store and checkpoint store for `LawnDart.Projections.Lightweight`.
 
+SQL Server 2019 or later. CI runs the SQL Server tests on SQL Server 2019 (the oldest supported release) and on the current release. Set `LAWNDART_MSSQL_IMAGE` to point the tests at another image.
+
 ## What this project provides
 
-- `SqlViewStore` (`IViewStore`)
-- `SqlCheckpointStore` (`ICheckpointStore`)
-- `AddSqlProjectionStores` and `InitializeSqlProjectionStoresAsync`
+- `SqlProjectionStore` (`IViewStore`, `ICheckpointStore`, `IAtomicProjectionFlush`, `IProjectionReset`)
+- `SqlViewStore` and `SqlCheckpointStore`
+- `SqlProjectionRunnerLock` (`IProjectionRunnerLock`)
+- `AddSqlProjectionStores`, `InitializeSqlProjectionStoresAsync`, and `VerifySqlProjectionStoresAsync`
 
 ```csharp
 using LawnDart.Projections.Lightweight.SqlServer;
 
 services.AddSqlProjectionStores("default", connectionString);
 ```
+
+The `default` context uses schema `lawndart`. Any other context uses its own name.
+Pass `schemaName` to choose a different schema, including `dbo`.
+
+One copy runs each projection for each node number. Set `EnableSingleRunnerLock`
+to false to let every copy run.
 
 Create the tables from a deploy or admin step, once per deploy:
 
@@ -22,7 +31,9 @@ Create the tables from a deploy or admin step, once per deploy:
 await provider.InitializeSqlProjectionStoresAsync("default");
 ```
 
-See [Schema initialization](https://github.com/sellistixorg/LawnDart/blob/main/docs/SCHEMA_INITIALIZATION.md).
+That call creates `projection_views` and `projection_checkpoints` and stamps
+format 7 in `schema_info` with component `projections`. A later call leaves the
+rows. An older layout throws `IncompatibleProjectionSchemaException` and changes
+nothing.
 
-When you omit the schema, the SQL Server schema is the bounded context name.
-Pass `schemaName: "dbo"` to keep the `dbo` schema.
+See [Schema initialization](https://github.com/sellistixorg/LawnDart/blob/main/docs/SCHEMA_INITIALIZATION.md).

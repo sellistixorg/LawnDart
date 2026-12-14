@@ -58,6 +58,8 @@ store, the SQL Server store, and the Postgres store implement it.
 | `GetCurrentSequenceAsync(ct)` | Store-wide head |
 | `GetMaxSequencePositionAsync(query, fromSequencePosition = null, toSequencePosition = null, toTimestamp = null, ct)` | Filtered max sequence |
 
+`toTimestamp` filters `EventMetadata.Timestamp`. The in-memory, SQL Server, and Postgres stores leave that value as written. Put the business time on the event. The store assigns the commit time when the event is committed. In memory that is `CommitTimestamp`. SQL Server and Postgres write `recorded_at`, and a read copies that column to `CommitTimestamp`.
+
 **`IStreamRegistry`** (inherited)
 
 | Method | Role |
@@ -82,7 +84,7 @@ public Core member without editing that file fails the build.
 ## InMemory
 
 ```csharp
-services.AddLawnDart(o => o.RequireTenantId = false);
+services.AddLawnDart(o => o.Tenancy = Tenancy.Single);
 services.AddBoundedContext("default").UseInMemory();
 ```
 
@@ -97,13 +99,15 @@ SQL Server, so treat routing as backend-specific.
 
 ## SQL Server
 
+SQL Server 2019 or later. CI runs the SQL Server tests on SQL Server 2019 (the oldest supported release) and on the current release. Set `LAWNDART_MSSQL_IMAGE` to point the tests at another image.
+
 ```csharp
-services.AddLawnDart(o => o.RequireTenantId = false);
+services.AddLawnDart(o => o.Tenancy = Tenancy.Single);
 services.AddBoundedContext("default")
     .UseSqlServer(o =>
     {
         o.ConnectionString = connectionString;
-        o.RequireTenantId = false;
+        o.Tenancy = Tenancy.Single;
     });
 ```
 
@@ -158,12 +162,12 @@ projectors, so that profile does not register Lightweight projection stores.
 ## Postgres
 
 ```csharp
-services.AddLawnDart(o => o.RequireTenantId = false);
+services.AddLawnDart(o => o.Tenancy = Tenancy.Single);
 services.AddBoundedContext("default")
     .UsePostgres(o =>
     {
         o.ConnectionString = connectionString;
-        o.RequireTenantId = false;
+        o.Tenancy = Tenancy.Single;
     });
 ```
 
@@ -214,7 +218,7 @@ including case. See [Backend differences](BACKEND_DIFFERENCES.md).
 
 Hosting, including PgBouncer, is in [Postgres hosting](POSTGRES_HOSTING.md).
 Partitions and the tenant key are in
-[Postgres partitions and tenants](POSTGRES_PARTITIONS.md). The Library host
+[Position ranges](POSITION_RANGES.md). The Library host
 can run on Postgres. Schema setup is a separate command. The steps are in
 `samples/Library.Host/README.md`.
 

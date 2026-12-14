@@ -29,7 +29,10 @@ public sealed record AppliedEventEntry
     /// <summary>The version of this event within its stream.</summary>
     public required long Version { get; init; }
 
-    /// <summary>The domain timestamp recorded in the event metadata.</summary>
+    /// <summary>
+    /// Time stored on <c>EventMetadata.Timestamp</c>. The stores leave that value as written.
+    /// Put the business time on the event. The store assigns the commit time separately.
+    /// </summary>
     public required DateTime Timestamp { get; init; }
 
     /// <summary>The fully-qualified or short event type name.</summary>
@@ -59,8 +62,9 @@ public sealed record AppliedEventEntry
     public string? CausationId { get; init; }
 
     /// <summary>
-    /// Wall-clock time the event was committed to the event store (set by the store on append).
-    /// May be <see langword="null"/> for events written by older store versions.
+    /// Commit time the store assigned when the event was committed.
+    /// In memory this is <c>DateTime.UtcNow</c>. SQL Server and Postgres copy
+    /// <c>recorded_at</c>. May be <see langword="null"/> for events written by older store versions.
     /// </summary>
     public DateTime? CommitTimestamp { get; init; }
 
