@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using LawnDart.Cli;
 
 namespace LawnDart.Cli.Tests;
 
@@ -228,8 +229,9 @@ public sealed class KitCommandTests
         var hash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(skill))).ToLowerInvariant();
         var record = ReadManifest(dir.Path).Files.Single(file => file.Path == "lawndart/skills/lawndart-host-setup/SKILL.md");
         Assert.Equal(hash, record.Sha256);
+        var gitRef = KitLinks.GitRef(EmbeddedKit.Version);
         Assert.Contains(
-            "https://github.com/sellistixorg/LawnDart/blob/main/docs/",
+            "https://github.com/sellistixorg/LawnDart/blob/" + gitRef + "/docs/",
             File.ReadAllText(Path.Combine(dir.Path, "lawndart", "skills", "BUILD_KIT.md")),
             StringComparison.Ordinal);
     }

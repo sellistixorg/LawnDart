@@ -95,7 +95,7 @@ Package: `LawnDart.EventSourcing.SqlServer`.
 | `SqlServerOutboxWriter.InitializeSchemaAsync` | Outbox table |
 | `SqlServerSnapshotStore.InitializeSchemaAsync` | `event_snapshots` and `dcb_snapshots` |
 
-Schema format stays 7. `tags` stores each tag text once per tenant with a bigint `tag_id`. `event_tags` and `stream_tags` store that id. `ix_event_tags_type` is on (`tag_id`, `event_type_id`, `global_position`). With position ranges on, `events` and `event_tags` share one `RANGE RIGHT` partition function. A row past the last boundary lands in the last range, so an append does not fail for a missing range. The function and scheme names include the schema and the events table because those objects belong to the database. Row compression is on `events`, `event_tags`, and `stream_tags` unless the matching option is false. A format 7 database whose tag tables still use an int `tag_id` and no `tenant_key`, or a format 7 database created before position ranges, is refused. Recreate the database.
+Schema format stays 7. `tags` stores each tag text once per tenant with a bigint `tag_id`. `event_tags` and `stream_tags` store that id. `ix_event_tags_type` is on (`tag_id`, `event_type_id`, `global_position`). With position ranges on, `events` and `event_tags` share one `RANGE RIGHT` partition function. A row past the last boundary lands in the last range, so an append does not fail for a missing range. The function and scheme names include the schema and the events table because those objects belong to the database. Row compression is on `events`, `event_tags`, and `stream_tags` unless the matching option is false. A 0.7.0-alpha.8 store normally sits in `dbo`. With `SchemaName` unset, `InitializeSchemaAsync` creates schema `lawndart` when it is missing, then throws `InvalidOperationException` before the format check. That schema create is outside the transaction, so an empty `lawndart` schema can remain. The store tables are not changed. With `SchemaName` set to `"dbo"`, format 6 throws `IncompatibleEventStoreSchemaException`. That check rolls back. The store tables are not changed. Recreate the database.
 
 The event store call also creates the snapshot tables and the outbox table.
 The outbox writer can run before or after that call. Both use the setup
@@ -144,7 +144,7 @@ projection tables. Views rebuild from the event log. The default schema is
 
 ### Earlier SQL Server layout
 
-Each SQL Server component refuses a database it cannot open. Nothing is changed. Columns are in [SQL Server tables](SQL_SERVER_TABLES.md#earlier-layout).
+Each SQL Server component refuses a database it cannot open. The store tables are not changed. With `SchemaName` unset on the event store, an empty `lawndart` schema can remain. Columns are in [SQL Server tables](SQL_SERVER_TABLES.md#earlier-layout).
 
 | Component | Exception | What to do |
 |---|---|---|
@@ -237,7 +237,7 @@ database. `IOutboxWriter` includes the same method.
 
 | Call | What it reads |
 |---|---|
-| `PostgresEventStore.VerifySchemaAsync`, `VerifyPostgresEventStoreAsync` | Events stamp and position range settings, tables including `tenants` and `tags`, the range that holds the newest position and that it is attached, keys and indexes, `ix_streams_stream_id`, the position sequence, `append_to_stream`, and `ensure_event_partitions`. A format 7 database with an earlier table layout does not match, including one whose `event_tags` and `stream_tags` still store tag text, and `InitializeSchemaAsync` asks you to recreate the database. |
+| `PostgresEventStore.VerifySchemaAsync`, `VerifyPostgresEventStoreAsync` | Events stamp and position range settings, tables including `tenants` and `tags`, the range that holds the newest position and that it is attached, keys and indexes, `ix_streams_stream_id`, the position sequence, `append_to_stream`, and `ensure_event_partitions`. A stamp other than 7, including format 1 from 0.7.0-alpha.8, does not match. `InitializeSchemaAsync` throws `IncompatibleEventStoreSchemaException` and asks you to recreate the database. |
 | `PostgresOutboxWriter.VerifySchemaAsync` | Outbox stamp 7 in `schema_info`, the outbox table, `ix_outbox_pending`, and `ix_outbox_sent` |
 | `PostgresSnapshotStore.VerifySchemaAsync` | `event_snapshots` and `dcb_snapshots` |
 | `PostgresViewStore.VerifySchemaAsync`, `PostgresCheckpointStore.VerifySchemaAsync`, `PostgresProjectionStore.VerifySchemaAsync`, `VerifyPostgresProjectionStoresAsync` | Projection tables and `save_projection_flush` |
@@ -266,7 +266,7 @@ need `USAGE` on the schema.
 
 | Call | What it reads |
 |---|---|
-| `SqlServerEventStore.VerifySchemaAsync`, `VerifySqlServerEventStoreAsync` | The `schema_info` stamp, position range settings, the tables, the sequences, `pk_events`, `ix_events_stream`, `ix_events_type`, `ix_events_tenant` (shared tenancy), `ix_streams_aggregate_type`, `ix_streams_stream_id`, `ix_stream_tags_stream`, `ix_event_tags_type`, the partition function and scheme when ranges are on, aligned indexes, `ensure_event_partitions` and its marker, and row compression. It reports missing ranges through the one that holds the newest position, and when those newest rows still sit in the last range. When many ranges are missing it names the first ones and how many more. A missing function or scheme is reported as itself. A format 7 database with an earlier table layout does not match, including one created before position ranges, and `InitializeSchemaAsync` asks you to recreate the database. |
+| `SqlServerEventStore.VerifySchemaAsync`, `VerifySqlServerEventStoreAsync` | The `schema_info` stamp, position range settings, the tables, the sequences, `pk_events`, `ix_events_stream`, `ix_events_type`, `ix_events_tenant` (shared tenancy), `ix_streams_aggregate_type`, `ix_streams_stream_id`, `ix_stream_tags_stream`, `ix_event_tags_type`, the partition function and scheme when ranges are on, aligned indexes, `ensure_event_partitions` and its marker, and row compression. It reports missing ranges through the one that holds the newest position, and when those newest rows still sit in the last range. When many ranges are missing it names the first ones and how many more. A missing function or scheme is reported as itself. A stamp other than 7, including format 6 from 0.7.0-alpha.8, does not match. `InitializeSchemaAsync` throws `IncompatibleEventStoreSchemaException` and asks you to recreate the database. |
 | `SqlServerOutboxWriter.VerifySchemaAsync` | Outbox stamp 7 in `schema_info`, the outbox table, `ix_outbox_pending`, and `ix_outbox_sent`. `SqlServerEventStore.VerifySchemaAsync` checks the same outbox objects. |
 | `SqlServerSnapshotStore.VerifySchemaAsync` | `event_snapshots` and `dcb_snapshots` |
 | `SqlViewStore.VerifySchemaAsync`, `SqlCheckpointStore.VerifySchemaAsync`, `SqlProjectionStore.VerifySchemaAsync`, `VerifySqlProjectionStoresAsync` | Format 7 stamp in `schema_info` (component `projections`), `projection_views`, `projection_checkpoints`, `leader_epoch`, and `ix_projection_views_type_updated`. A stamp other than 7 asks you to recreate the projection tables. |

@@ -10,8 +10,8 @@ internal static partial class KitLinks
     internal const string Repository = "https://github.com/sellistixorg/LawnDart";
 
     /// <summary>
-    /// Release tags use the <c>v</c> prefix from the release workflow (<c>v0.7.0-alpha.8</c>).
-    /// A height build such as <c>0.7.0-alpha.8.32</c> is not a tag, so links use <c>main</c>.
+    /// Release tags use the <c>v</c> prefix from the release workflow (<c>v0.8.0-alpha.1</c>).
+    /// A height build such as <c>0.8.0-alpha.1.32</c> is not a tag, so links use <c>main</c>.
     /// </summary>
     internal static string GitRef(string version)
     {
@@ -159,7 +159,7 @@ internal static partial class KitLinks
     [GeneratedRegex(@"^\d+\.\d+\.\d+$")]
     private static partial Regex StableVersion();
 
-    /// <summary>Matches <c>0.7.0-alpha.8</c> and not a height build <c>0.7.0-alpha.8.32</c>.</summary>
+    /// <summary>Matches <c>0.8.0-alpha.1</c> and not a height build <c>0.8.0-alpha.1.32</c>.</summary>
     [GeneratedRegex(@"^\d+\.\d+\.\d+-[A-Za-z0-9]+(\.\d+)?$")]
     private static partial Regex TaggedPreRelease();
 

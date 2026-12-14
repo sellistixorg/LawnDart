@@ -222,10 +222,16 @@ append. The append also writes the stream's tag rows in `stream_tags`. No trigge
 the `tags` column on the event.
 
 Init writes one row to `schema_info` (`component` = the events table name, `format` 7)
-in the same transaction that creates the tables, and writes it last. A schema
-with another stamp is refused. A schema with format 7 and an earlier table layout
-is refused. A schema with store tables and no stamp is refused. The call throws
-`IncompatibleEventStoreSchemaException` and names drop and recreate. Back up first.
+in the same transaction that creates the tables, and writes it last. When
+`SchemaName` is not set and `dbo` holds a store, the call throws
+`InvalidOperationException` before the format check. See
+[Upgrading](#upgrading-from-an-earlier-release). With `SchemaName` set to
+`"dbo"`, a stamp other than 7 is refused. That includes format 6 and the
+extended property `LawnDart_SchemaFormat`. Store tables with no stamp are
+refused. A format 7 stamp on tables that do not match this layout is refused.
+The call throws `IncompatibleEventStoreSchemaException` and names drop and
+recreate. That check rolls back. The store tables are not changed. Back up
+first.
 See [Upgrading](#upgrading-from-an-earlier-release).
 
 `row_version` and `append_fence` are part of a format 7 table.
@@ -386,19 +392,31 @@ The statements, and the Postgres path, are in
 
 ## Upgrading from an earlier release
 
-There is no in-place upgrade to format 7. An earlier format 2, 3, 4, 5 or 6 store,
-a format 7 store whose tag tables still use an int `tag_id` and no `tenant_key`,
-a format 7 store created before position ranges (including one with ranges off
-and no row compression), and any schema with store tables and no stamp, is left
-as it is. `InitializeSchemaAsync` and `VerifySchemaAsync` do not change it.
-Initialize throws and names drop and recreate. Back up the database, drop the
-store tables, and run `InitializeSchemaAsync` again. This process does not copy
-the rows. A format 7 store whose only difference is position ranges, range
-size, or row compression can keep its rows. See
+A store from 0.7.0-alpha.8 normally sits in `dbo`. Events are format 6, the
+outbox is format 2, and the inbox is format 2.
+
+With `SchemaName` unset, `InitializeSchemaAsync` uses schema `lawndart`. It
+creates that schema when it is missing. That statement is not in the later
+transaction, so an empty `lawndart` schema can remain. The call then throws
+`InvalidOperationException` and tells you to set `SchemaName` to `"dbo"` or
+to recreate. That check runs before the format check. The store tables are
+not changed.
+
+With `SchemaName` set to `"dbo"`, a format 6 store throws
+`IncompatibleEventStoreSchemaException`. The format check runs in a
+transaction, and that transaction rolls back. The store tables are not
+changed. The same exception is thrown when store tables exist and have no
+stamp, and when a format 7 stamp sits on tables that do not match this
+layout. Back up the database, drop the store tables, and run
+`InitializeSchemaAsync` again. No rows are copied.
+
+A format 7 store from this release whose position ranges, range size, or row
+compression do not match the options throws `InvalidOperationException`.
+Those rows can stay. See
 [Changing the layout of an existing store](#changing-the-layout-of-an-existing-store).
-A new database created with `PositionPartitioning` set to false is
-still supported: the tables are not split, and row compression is on unless
-you turn it off per table. Format stays 7.
+A new database created with `PositionPartitioning` set to false stays
+supported. The tables are not split. Row compression is on unless you turn
+it off per table. Format stays 7.
 
 The default schema moved from `dbo` to `lawndart`. To keep reading a store in `dbo`
 that was created by an earlier release, set `SchemaName = "dbo"`. Without it the store
