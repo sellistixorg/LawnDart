@@ -521,7 +521,9 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
     /// positions and event ids could not be compared, so no read was done.
     /// The read takes shared locks (<c>READCOMMITTEDLOCK</c>) so a commit that is still
     /// arriving is visible when it finishes. It does not use the caller's cancellation
-    /// token. Event ids are not unique, so the position is the key and the id and tenant
+    /// token, so a cancelled caller waits for this read. The wait stops at the connection
+    /// timeout, at <c>LOCK_TIMEOUT</c> 30000, or at <c>CommandTimeout</c> 60.
+    /// Event ids are not unique, so the position is the key and the id and tenant
     /// are compared here.
     /// </summary>
     private async Task<AppendReadBack> TryReadCommittedAppendAsync(

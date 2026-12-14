@@ -315,7 +315,7 @@ When the read completes and a position is missing, the original exception reache
 
 When the read itself fails, or the positions cannot be compared to the event ids, the call throws `AppendOutcomeUnknownException` in `LawnDart.EventStore`. Before sending the append again, read the stream. For a conditional dynamic consistency boundary append, run the condition's query. A direct read of that stream throws `ArgumentException`.
 
-A cancellation during the commit is read the same way. The call returns the landed append, throws the original error, or throws `AppendOutcomeUnknownException`. It does not throw `OperationCanceledException`. A cancellation before the commit is attempted still throws `OperationCanceledException`.
+A cancellation during the commit is read the same way. The call returns the landed append, throws the original error, or throws `AppendOutcomeUnknownException`. The original error can be `OperationCanceledException` when the read completes and nothing was saved. A cancellation before the commit is attempted still throws `OperationCanceledException`. The read ignores the caller's token, so a cancelled call waits until that read finishes. The wait stops at the connection timeout, at `LOCK_TIMEOUT` 30000, or at `CommandTimeout` 60.
 
 A later send after `AppendOutcomeUnknownException`:
 

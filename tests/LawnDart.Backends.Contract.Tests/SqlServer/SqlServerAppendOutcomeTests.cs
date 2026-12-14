@@ -88,6 +88,52 @@ public sealed class SqlServerAppendOutcomeTests
     }
 
     [Fact]
+    public async Task CancelledDuringCommit_BeforeTheServerCommit_ThrowsOperationCanceled_AndALaterAppendIsStoredOnce()
+    {
+        var store = await OpenAsync();
+        var attempts = 0;
+        using var cts = new CancellationTokenSource();
+        var eventId = Guid.CreateVersion7();
+        var metadata = System.Text.Encoding.UTF8.GetBytes("{\"EventId\":\"" + eventId.ToString("D") + "\"}");
+        var one = new AppendEvent("OrderPlaced", "{}"u8.ToArray(), metadata);
+        store.CommitHook = (_, token) =>
+        {
+            attempts++;
+            cts.Cancel();
+            throw new OperationCanceledException(token);
+        };
+
+        var stream = Stream();
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            store.AppendAsync(stream, [one], cancellationToken: cts.Token));
+        Assert.Equal(1, attempts);
+        Assert.Equal(0, await CountEventsAsync(store));
+
+        store.CommitHook = null;
+        await store.AppendAsync(stream, [one]);
+        Assert.Equal(1, await CountEventsAsync(store));
+        Assert.Equal(1, attempts);
+        Assert.Equal(eventId, Assert.Single(await EventIdsAsync(store)));
+    }
+
+    [Fact]
+    public async Task CancelledBeforeTheCommitIsAttempted_ThrowsOperationCanceled()
+    {
+        var store = await OpenAsync();
+        using var cts = new CancellationTokenSource();
+        store.BeforeAppendCommit = token =>
+        {
+            cts.Cancel();
+            token.ThrowIfCancellationRequested();
+            return Task.CompletedTask;
+        };
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            store.AppendAsync(Stream(), [ContractEvent.Tick()], cancellationToken: cts.Token));
+        Assert.Equal(0, await CountEventsAsync(store));
+    }
+
+    [Fact]
     public async Task LostReply_WithAnOutboxRow_StoresOneOutboxRow()
     {
         var store = await OpenAsync(enableOutbox: true);
