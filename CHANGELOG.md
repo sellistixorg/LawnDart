@@ -51,6 +51,7 @@ changes to the public API.
 - Breaking: the SQL Server event store keeps schema format 7 and changes the tag tables. `tags` stores each text once per tenant with a bigint `tag_id`. The same text in two tenants has two ids. `event_tags` and `stream_tags` store that id. `ix_event_tags_type` is on (`tag_id`, `event_type_id`, `global_position`). Initialize refuses a format 7 database with the earlier tag layout and asks you to recreate the database.
 - An across-tenant SQL Server tag read seeks each tenant's tag id on (`tag_id`, `global_position`).
 - The `events_readable` view columns are `event_json`, `event_type`, `event_type_id`, `schema_version`, and `codec_id`.
+- A SQL Server projection runner that catches `ProjectionLeadershipLostException` drops that term and tries to lead again after `LeadershipRetryDelay` (default 1 second, doubling up to `LeadershipRetryMaxDelay`, default 30 seconds). The checkpoint save rolls back.
 
 ### Added
 

@@ -61,9 +61,10 @@ with another format, a format 7 stamp with another layout, and store tables
 with no stamp all stop that call, and the schema is left as it was. When `SchemaName` is
 not set and the old `dbo` schema holds a store, the call stops too and says to set `SchemaName`.
 
-Projection setup on Postgres and on SQL Server has no stamp. It creates
-objects that are missing. Postgres projection setup also replaces
-`save_projection_flush`.
+Postgres projection setup has no format stamp. It creates objects that are
+missing and replaces `save_projection_flush`. SQL Server projection setup
+stamps `schema_info` with component `projections` at format 7. An earlier
+layout throws `IncompatibleProjectionSchemaException` and changes nothing.
 
 ## Calls
 
@@ -140,6 +141,20 @@ projection tables. Views rebuild from the event log. The default schema is
 
 `IOutboxWriter.InitializeSchemaAsync` is the shared outbox call.
 `InMemoryOutboxWriter.InitializeSchemaAsync` completes without a database.
+
+### Earlier SQL Server layout
+
+Each SQL Server component refuses a database it cannot open. Nothing is changed. Columns are in [SQL Server tables](SQL_SERVER_TABLES.md#earlier-layout).
+
+| Component | Exception | What to do |
+|---|---|---|
+| Event store | `IncompatibleEventStoreSchemaException` | Drop and recreate the store tables. Back up first. |
+| Event store, position ranges or row compression only | `InvalidOperationException` | Keep the rows and follow [Position ranges](POSITION_RANGES.md#changing-the-layout-of-an-existing-store), or recreate the database. |
+| Outbox | `IncompatibleOutboxSchemaException` | Recreate the outbox table. |
+| Inbox | `IncompatibleInboxSchemaException` | Recreate the inbox table. |
+| Projections | `IncompatibleProjectionSchemaException` | Recreate the projection tables. Views rebuild from the event log. |
+
+Snapshot setup creates `dcb_snapshots` and `event_snapshots` when those names are missing. An existing snapshot table is left as it is. There is no snapshot format exception.
 
 ## Deploy command
 

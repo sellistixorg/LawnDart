@@ -27,8 +27,23 @@ the views in one transaction. The checkpoint is cleared first.
 The single-runner lock is on unless `EnableSingleRunnerLock` is false. The
 copy that takes the lead holds a session application lock and stores a higher
 `leader_epoch` on `projection_checkpoints`. A second copy with the same node
-number waits. A save from a copy that started with an older epoch is rejected.
-`LockProbeInterval` defaults to 2 seconds.
+number waits. `LockProbeInterval` defaults to 2 seconds.
+
+A save from a copy that started with an older epoch throws
+`ProjectionLeadershipLostException`. The checkpoint transaction rolls back.
+The row is unchanged by that save. `SaveCheckpointAsync` and
+`SaveViewsAndCheckpointAsync` throw that exception to the caller.
+
+The projection runner catches `ProjectionLeadershipLostException`, drops
+that term, and clears its in-memory view. Stored rows stay. It waits
+`LeadershipRetryDelay` (default 1 second) and tries to lead again. The wait
+doubles after each loss, up to `LeadershipRetryMaxDelay` (default 30 seconds).
+It stops when the host stops.
+
+`DeleteCheckpointAsync` keeps the checkpoint row. It sets `last_position` to
+-1, sets `total_events` to 0, and adds 1 to `leader_epoch`. A later save that
+still has the old epoch throws `ProjectionLeadershipLostException`. Columns
+are in [SQL Server tables](../SQL_SERVER_TABLES.md#projection_checkpoints).
 
 Create the tables from a deploy or admin step, once per deploy. Normal app
 startup does not run it. See
