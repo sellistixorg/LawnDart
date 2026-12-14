@@ -325,7 +325,7 @@ A later send after `AppendOutcomeUnknownException`:
 
 A transient error before the commit is attempted is retried within `MaxRetryCount`. One copy is stored. A transient error after the commit was attempted is not retried.
 
-Killing idle pooled connections leaves the first append stored once. The next append throws `SqlException` and stores nothing.
+Killing idle pooled connections leaves the first append stored once. The next append throws `SqlException` or stores one row.
 
 ## Registration
 

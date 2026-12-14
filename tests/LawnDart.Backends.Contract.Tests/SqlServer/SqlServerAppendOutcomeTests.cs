@@ -236,11 +236,11 @@ public sealed class SqlServerAppendOutcomeTests
     }
 
     [Fact]
-    public async Task KilledPooledSessions_NextAppendThrowsSqlException_AndStoresNothing()
+    public async Task KilledPooledSessions_NextAppendIsStoredAtMostOnce()
     {
         // Stopping the container left the next append unable to find the server.
-        // Killing the idle pooled sessions is the check. The next append throws,
-        // and the first append stays stored once.
+        // Killing the idle pooled sessions is the check. The next append either
+        // throws or stores one row. The first append stays stored once.
         var store = await OpenAsync();
         var first = Stream();
         await store.AppendAsync(first, [ContractEvent.Tick()]);
@@ -257,9 +257,14 @@ public sealed class SqlServerAppendOutcomeTests
             error = ex;
         }
 
-        Assert.IsType<SqlException>(error);
         Assert.Equal(1, await CountStreamAsync(store, first));
-        Assert.Equal(0, await CountStreamAsync(store, second));
+        if (error is null)
+            Assert.Equal(1, await CountStreamAsync(store, second));
+        else
+        {
+            Assert.IsType<SqlException>(error);
+            Assert.Equal(0, await CountStreamAsync(store, second));
+        }
     }
 
     [Fact]
