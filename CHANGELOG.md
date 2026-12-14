@@ -56,7 +56,7 @@ changes to the public API.
 - SQL Server 2019 is the stated minimum. CI runs the SQL Server tests on it and on the current release. `LAWNDART_MSSQL_IMAGE` points the tests at another image.
 - `ContractSkip.Unless` throws `ArgumentException` when the reason is blank, so a custom backend author sees it. The contract testing page lists the tests each store skips and the reason.
 - Breaking: `AppendOutcomeUnknownException` moved from `LawnDart.EventSourcing.Postgres.EventStore` to `LawnDart.EventStore`. The message is unchanged.
-- After a SQL Server commit is attempted, the store does not send the append again. A read of the reserved positions returns the landed append, throws the original error when the rows are absent, or throws `AppendOutcomeUnknownException` when the read cannot tell. The read uses `READCOMMITTEDLOCK`. A transient error before the batch is retried. A transient error after the commit was attempted is not.
+- After a SQL Server commit is attempted, the store does not send the append again. A read of the reserved positions returns the landed append, throws the original error when the rows are absent, or throws `AppendOutcomeUnknownException` when the read cannot tell. The read uses `READCOMMITTEDLOCK` and ignores a cancellation that arrived during the commit, so that call does not surface `OperationCanceledException`. A cancellation before the commit is attempted still throws `OperationCanceledException`. A transient error before the commit is attempted is retried. A transient error after the commit was attempted is not.
 
 ### Added
 

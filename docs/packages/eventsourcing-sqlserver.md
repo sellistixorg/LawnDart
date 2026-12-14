@@ -315,6 +315,8 @@ When the read completes and a position is missing, the original exception reache
 
 When the read itself fails, the call throws `AppendOutcomeUnknownException` in `LawnDart.EventStore`. The message says to read the stream before sending the append again. `LostReply_WhenReadBackFails_ThrowsUnknown_AndDoesNotRetry`.
 
+A cancellation during the commit is read the same way. The call returns the landed append, or throws the original error, or throws `AppendOutcomeUnknownException`. It does not throw `OperationCanceledException`. A cancellation before the commit is attempted still throws `OperationCanceledException`.
+
 A later send after that exception:
 
 - An expected version throws `ConcurrencyException` and leaves one copy. `UnknownThenExpectedVersion_ThrowsConcurrencyException_AndStoresOne`.

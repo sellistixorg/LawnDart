@@ -446,14 +446,18 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
             SignalCommitted(result);
             return result;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex)
         {
+            // The commit was attempted, including when the caller cancelled during it.
+            // A cancellation before this try still leaves as OperationCanceledException.
             // Roll our transaction back before the read. A locking read of rows this
             // transaction still holds would wait for a rollback that is waiting for the read.
             // A commit that already finished is left as it is. A commit still arriving on
-            // the server is waited for by the read.
+            // the server is waited for by the read. The read ignores the caller's token:
+            // that token is already cancelled when the cancel arrived during commit, and
+            // a cancelled read would hide whether the append was saved.
             await RollbackQuietlyAsync(transaction, CancellationToken.None).ConfigureAwait(false);
-            switch (await TryReadCommittedAppendAsync(tenantKey, eventIds, result, cancellationToken).ConfigureAwait(false))
+            switch (await TryReadCommittedAppendAsync(tenantKey, eventIds, result).ConfigureAwait(false))
             {
                 case AppendReadBack.Landed:
                     SignalCommitted(result);
@@ -515,14 +519,14 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
     /// Not landed means the read completed and a position is missing or holds something else.
     /// Unknown means the read itself failed, including a lock wait that ended.
     /// The read takes shared locks (<c>READCOMMITTEDLOCK</c>) so a commit that is still
-    /// arriving is visible when it finishes. Event ids are not unique, so the position
-    /// is the key and the id and tenant are compared here.
+    /// arriving is visible when it finishes. It does not use the caller's cancellation
+    /// token. Event ids are not unique, so the position is the key and the id and tenant
+    /// are compared here.
     /// </summary>
     private async Task<AppendReadBack> TryReadCommittedAppendAsync(
         int tenantKey,
         IReadOnlyList<Guid> eventIds,
-        AppendResult result,
-        CancellationToken cancellationToken)
+        AppendResult result)
     {
         if (eventIds.Count == 0 || result.SequencePositions.Count != eventIds.Count)
             return AppendReadBack.NotLanded;
@@ -536,7 +540,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
             var last = result.SequencePositions.Max();
             var connection = new SqlConnection(_connectionString);
             await using var connectionDisposal = connection.ConfigureAwait(false);
-            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+            await connection.OpenAsync(CancellationToken.None).ConfigureAwait(false);
             var command = new SqlCommand(
                 $"""
                 SET LOCK_TIMEOUT 30000;
@@ -552,9 +556,9 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
             command.Parameters.Add(new SqlParameter("@First", SqlDbType.BigInt) { Value = first });
             command.Parameters.Add(new SqlParameter("@Last", SqlDbType.BigInt) { Value = last });
             var found = new Dictionary<long, (Guid Id, int Tenant)>();
-            var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            var reader = await command.ExecuteReaderAsync(CancellationToken.None).ConfigureAwait(false);
             await using var readerDisposal = reader.ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            while (await reader.ReadAsync(CancellationToken.None).ConfigureAwait(false))
                 found[reader.GetInt64(0)] = (reader.GetGuid(1), reader.GetInt32(2));
 
             for (var i = 0; i < eventIds.Count; i++)
@@ -567,7 +571,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
 
             return AppendReadBack.Landed;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception)
         {
             return AppendReadBack.Unknown;
         }

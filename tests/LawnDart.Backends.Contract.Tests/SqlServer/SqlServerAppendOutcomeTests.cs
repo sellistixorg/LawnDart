@@ -66,6 +66,28 @@ public sealed class SqlServerAppendOutcomeTests
     }
 
     [Fact]
+    public async Task LostReply_WhenCallerCancelsAfterCommit_ReturnsTheLandedAppend()
+    {
+        var store = await OpenAsync();
+        var attempts = 0;
+        using var cts = new CancellationTokenSource();
+        store.CommitHook = async (transaction, token) =>
+        {
+            attempts++;
+            await transaction.CommitAsync(token);
+            cts.Cancel();
+            throw new InvalidOperationException("commit reply lost");
+        };
+
+        var stream = Stream();
+        var result = await store.AppendAsync(stream, [ContractEvent.Tick()], cancellationToken: cts.Token);
+
+        Assert.Equal(1, attempts);
+        Assert.Equal(result.SequencePositions[0], (await store.ReadStreamAsync(stream))[0].SequencePosition);
+        Assert.Equal(1, await CountEventsAsync(store));
+    }
+
+    [Fact]
     public async Task LostReply_WithAnOutboxRow_StoresOneOutboxRow()
     {
         var store = await OpenAsync(enableOutbox: true);
