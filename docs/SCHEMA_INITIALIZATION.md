@@ -95,7 +95,7 @@ Package: `LawnDart.EventSourcing.SqlServer`.
 | `SqlServerOutboxWriter.InitializeSchemaAsync` | Outbox table |
 | `SqlServerSnapshotStore.InitializeSchemaAsync` | `event_snapshots` and `dcb_snapshots` |
 
-Schema format stays 7. `tags` stores each tag text once per tenant with a bigint `tag_id`. `event_tags` and `stream_tags` store that id. `ix_event_tags_type` is on (`tag_id`, `event_type_id`, `global_position`). With position ranges on, `events` and `event_tags` share one `RANGE RIGHT` partition function. A row past the last boundary lands in the last range, so an append does not fail for a missing range. The function and scheme names include the schema and the events table because those objects belong to the database. Row compression is on `events`, `event_tags`, and `stream_tags` unless the matching option is false. A store from 0.7.0-alpha.8 is format 6. `InitializeSchemaAsync` throws `IncompatibleEventStoreSchemaException` and changes nothing. Recreate the database.
+Schema format stays 7. `tags` stores each tag text once per tenant with a bigint `tag_id`. `event_tags` and `stream_tags` store that id. `ix_event_tags_type` is on (`tag_id`, `event_type_id`, `global_position`). With position ranges on, `events` and `event_tags` share one `RANGE RIGHT` partition function. A row past the last boundary lands in the last range, so an append does not fail for a missing range. The function and scheme names include the schema and the events table because those objects belong to the database. Row compression is on `events`, `event_tags`, and `stream_tags` unless the matching option is false. A 0.7.0-alpha.8 store normally sits in `dbo`. With `SchemaName` unset, `InitializeSchemaAsync` creates schema `lawndart` when it is missing, then throws `InvalidOperationException` before the format check. That schema create is outside the transaction, so an empty `lawndart` schema can remain. The store tables are not changed. With `SchemaName` set to `"dbo"`, format 6 throws `IncompatibleEventStoreSchemaException`. That check rolls back. The store tables are not changed. Recreate the database.
 
 The event store call also creates the snapshot tables and the outbox table.
 The outbox writer can run before or after that call. Both use the setup
@@ -144,7 +144,7 @@ projection tables. Views rebuild from the event log. The default schema is
 
 ### Earlier SQL Server layout
 
-Each SQL Server component refuses a database it cannot open. Nothing is changed. Columns are in [SQL Server tables](SQL_SERVER_TABLES.md#earlier-layout).
+Each SQL Server component refuses a database it cannot open. The store tables are not changed. With `SchemaName` unset on the event store, an empty `lawndart` schema can remain. Columns are in [SQL Server tables](SQL_SERVER_TABLES.md#earlier-layout).
 
 | Component | Exception | What to do |
 |---|---|---|

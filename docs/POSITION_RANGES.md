@@ -286,11 +286,16 @@ range needs Enterprise edition. Without it, that rebuild is offline. Parallel
 query on partitioned tables is limited on Standard and Express. Correctness
 does not depend on a parallel plan. The engine allows 15,000 partitions.
 
-A store from 0.7.0-alpha.8 is events format 6. `InitializeSchemaAsync` throws
-`IncompatibleEventStoreSchemaException` and changes nothing. Recreate the
-database. A database created by this version with `PositionPartitioning` set
-to false stays supported: plain tables, row compression, and the procedure.
-Format stays 7.
+A 0.7.0-alpha.8 store normally sits in `dbo` and its events are format 6.
+With `SchemaName` unset, `InitializeSchemaAsync` creates schema `lawndart`
+when it is missing, then throws `InvalidOperationException` before the format
+check. That schema create is outside the transaction, so an empty `lawndart`
+schema can remain. The store tables are not changed. Set `SchemaName` to
+`"dbo"` and initialize throws `IncompatibleEventStoreSchemaException` for
+format 6. That check rolls back. The store tables are not changed. Recreate
+the database to use this layout. A database created by this version with
+`PositionPartitioning` set to false stays supported: plain tables, row
+compression, and the procedure. Format stays 7.
 
 ## Changing the layout of an existing store
 
