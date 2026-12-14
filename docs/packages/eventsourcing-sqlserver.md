@@ -307,25 +307,25 @@ the processor publishes the row again. See
 
 ## Appends with an unknown outcome
 
-After the commit is attempted, the store does not send the append again. It reads the reserved positions with `READCOMMITTEDLOCK`, so a commit that is still arriving is visible when it finishes. Under read committed snapshot, a plain read of an open append sees no row. A locking read waits until that transaction ends. `SqlServerAppendOutcomeTests.ReadCommittedSnapshot_PlainReadMissesAnOpenAppend_LockingReadWaits` shows that difference.
+The store sends an append once. After the commit is attempted, it reads the reserved positions with `READCOMMITTEDLOCK` and does not send the append again. A commit that is still arriving is visible when that read finishes. Under read committed snapshot, a plain read of an open append sees no row. The locking read waits until that transaction ends.
 
-When every reserved position holds this append's event id and tenant, the call returns that append. One copy is stored. The commit ran once. `LostReply_AfterCommit_ReturnsTheLandedAppend_AndDoesNotRetry` covers that, and `LostReply_WithAnOutboxRow_StoresOneOutboxRow` covers one outbox row.
+When every reserved position holds this append's event id and tenant, the call returns that append. One copy is stored, including one outbox row when the append writes an outbox row.
 
-When the read completes and a position is missing, the original exception reaches the caller. The caller may send the append again. `CommitThrowsBeforeCommit_RethrowsOriginal_AndALaterAppendIsStoredOnce` stores that later append once. Killing the session at commit does the same: the original exception, nothing stored, and the append is not sent again. `KillAtCommit_RethrowsOriginal_AndDoesNotRetry`.
+When the read completes and a position is missing, the original exception reaches the caller. The caller may send the append again. That includes a commit that throws before it finishes, and a session killed at commit: nothing is stored, and the same append sent again is stored once.
 
-When the read itself fails, the call throws `AppendOutcomeUnknownException` in `LawnDart.EventStore`. The message says to read the stream, or to run the append condition's query, before sending the append again. `LostReply_WhenReadBackFails_ThrowsUnknown_AndDoesNotRetry`.
+When the read itself fails, or the positions cannot be compared to the event ids, the call throws `AppendOutcomeUnknownException` in `LawnDart.EventStore`. Before sending the append again, read the stream. For a conditional dynamic consistency boundary append, run the condition's query. A direct read of that stream throws `ArgumentException`.
 
-A cancellation during the commit is read the same way. The call returns the landed append, or throws the original error, or throws `AppendOutcomeUnknownException`. It does not throw `OperationCanceledException`. A cancellation before the commit is attempted still throws `OperationCanceledException`.
+A cancellation during the commit is read the same way. The call returns the landed append, throws the original error, or throws `AppendOutcomeUnknownException`. It does not throw `OperationCanceledException`. A cancellation before the commit is attempted still throws `OperationCanceledException`.
 
-A later send after that exception:
+A later send after `AppendOutcomeUnknownException`:
 
-- An expected version throws `ConcurrencyException` and leaves one copy. `UnknownThenExpectedVersion_ThrowsConcurrencyException_AndStoresOne`.
-- A dynamic consistency boundary condition that matches its own tags is refused and leaves one copy. `UnknownThenOwnTagCondition_IsRefusedByTheCondition_AndStoresOne`.
-- No expected version and no condition stores the append again, including the same event id. `UnknownThenNoVersionAndNoCondition_StoresTheSameEventIdAgain`. Event ids are stored, not unique. See [Backend differences](../BACKEND_DIFFERENCES.md).
+- An expected version throws `ConcurrencyException` and leaves one copy.
+- A dynamic consistency boundary condition that matches its own tags throws `ConcurrencyException` and leaves one copy.
+- No expected version and no condition stores the append again, including the same event id. Event ids are stored, not unique. See [Backend differences](../BACKEND_DIFFERENCES.md).
 
-A transient error before the batch is retried within `MaxRetryCount`. One copy is stored. `TransientErrorBeforeTheBatch_RetriesWithinMaxRetryCount_AndStoresOne`. A transient error after the commit was attempted is not retried. `TransientErrorAfterCommitWasAttempted_IsNotRetried`.
+A transient error before the commit is attempted is retried within `MaxRetryCount`. One copy is stored. A transient error after the commit was attempted is not retried.
 
-Killing idle pooled connections leaves the first append stored once. The next append throws `SqlException` or stores one row. `KilledPooledSessions_FirstAppendStaysStoredOnce`.
+Killing idle pooled connections leaves the first append stored once. The next append throws `SqlException` or stores one row.
 
 ## Registration
 

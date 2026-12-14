@@ -48,7 +48,7 @@ SQL Server reads the reserved positions with `READCOMMITTEDLOCK`. A match return
 
 Postgres returns the saved rows when it can read them back. When it can tell the append was not saved, it tries once. When it cannot tell, it throws `AppendOutcomeUnknownException`. See [Postgres](packages/eventsourcing-postgres.md#append).
 
-A retry with an expected version or a condition is safe. A retry with neither is stored again. Event ids are not unique.
+Before sending the append again, read the stream. For a conditional dynamic consistency boundary append, run the condition's query. A retry with an expected version or a condition is safe. A retry with neither is stored again. Event ids are not unique.
 
 ## Related
 

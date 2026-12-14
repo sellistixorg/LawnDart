@@ -102,22 +102,27 @@ requires both tags.
 
 ## Versions and position
 
-The version of a dynamic consistency boundary event only increases. It is not a count of events in that stream, and it has gaps. That is the whole promise. The in-memory store, SQL Server, and Postgres currently set that version to the event's global position (`SequencePosition`). `DcbStreamContractTests.DcbStreamVersions_OnlyIncrease` checks that each later event has a higher version. An ordinary stream append between two DCB appends consumes a position, so the next DCB version skips. `AppendResult.LastStreamVersion` stays -1 for a DCB append. `PostgresAppendClosureTests.ClosureAfterCommit_DcbConditionOnItsOwnTag_ReturnsTheSavedAppendOnce` checks that on a saved DCB event.
+The version of a dynamic consistency boundary event only increases. It is not a count of events in that stream, and it has gaps. That is the whole promise. The in-memory store, SQL Server, and Postgres currently set that version to the event's global position (`SequencePosition`). An ordinary stream append between two of these appends consumes a position, so the next version skips. `AppendResult.LastStreamVersion` stays -1 for this append.
 
-Order events, fence an append, and resume a read or a subscription with `SequencePosition`. This is `AppendCondition.FailIfMatches` from `tests/LawnDart.Tests/EventStore/AppendConditionTests.cs` (`FailIfMatches_CreatesCondition`):
+Order events, fence an append, and resume a read or a subscription with `SequencePosition`. Read the events the decision cares about from `IEventLog`, then pass the last position as `After`:
 
 ```csharp
-var query = Query.FromItems(QueryItem.ByType("TestEvent"));
-var condition = AppendCondition.FailIfMatches(query, 100);
+EventLogQueryResult decision = await log.ReadByQueryAsync(Query.FromItems(QueryItem.ByType("TestEvent")));
+long? after = decision.Events.Count == 0
+    ? null
+    : decision.Events[^1].SequencePosition;
+AppendCondition condition = AppendCondition.FailIfMatches(
+    Query.FromItems(QueryItem.ByType("TestEvent")),
+    after);
 ```
 
-`FailIfMatches` stores the query on `FailIfEventsMatch`. The append throws `ConcurrencyException` when an event matches that query. `After` (here `100`) ignores events at that position and earlier. Only a later position can fail the append. A null `After` checks every event. There is no separate condition exception.
+`FailIfMatches` stores the query on `FailIfEventsMatch`. The append throws `ConcurrencyException` when an event matches that query. `After` ignores events at that position and earlier. Only a later position can fail the append. A null `After` checks every event. There is no separate condition exception.
 
-`ReadStreamAsync`, `ReadStreamEnumerableAsync`, and `EventSubscriptionFilter.ForStream` throw `ArgumentException` for `StreamId.Dcb` and for `StreamId.Dcb(tenantId)`. `DcbStreamContractTests.ReadStream_DcbStream_IsRefused` and `Subscription_ToDcbStream_IsRefused` cover those calls. Read with `ReadByQueryAsync` or `ReadByQueryStreamAsync`. Subscribe with `EventSubscriptionFilter.ForQuery`. `DcbStreamContractTests.QuerySubscription_SeesDcbStreamEvents` delivers the event at the append's sequence position.
+`ReadStreamAsync`, `ReadStreamEnumerableAsync`, and `EventSubscriptionFilter.ForStream` throw `ArgumentException` for `StreamId.Dcb` and for `StreamId.Dcb(tenantId)`. Read with `ReadByQueryAsync` or `ReadByQueryStreamAsync`. Subscribe with `EventSubscriptionFilter.ForQuery`. A query subscription delivers the event at the append's sequence position.
 
-`AppendAsync(StreamId.Dcb(tenantId), events)` writes with no condition. An expected version throws `ArgumentException` and writes nothing (`AppendToDcbStream_WithExpectedVersion_ThrowsAndWritesNothing`).
+`AppendAsync(StreamId.Dcb(tenantId), events)` writes with no condition. An expected version throws `ArgumentException` and writes nothing.
 
-A retried conditional append is stopped by the condition, not by the event id. `DcbStreamContractTests.RetriedAppend_IsCaughtByTheCondition_NotByEventId` sends the same `FailIfMatches` condition again with new events. The second call throws `ConcurrencyException`, and one event is stored. Event ids are stored, not unique. See [Backend differences](BACKEND_DIFFERENCES.md).
+A retried conditional append is stopped by the condition, not by the event id. The second call throws `ConcurrencyException`, and one event is stored. Event ids are stored, not unique. See [Backend differences](BACKEND_DIFFERENCES.md).
 
 ## Versus choreography
 
