@@ -52,6 +52,7 @@ changes to the public API.
 - An across-tenant SQL Server tag read seeks each tenant's tag id on (`tag_id`, `global_position`).
 - The `events_readable` view columns are `event_json`, `event_type`, `event_type_id`, `schema_version`, and `codec_id`.
 - A SQL Server projection runner that catches `ProjectionLeadershipLostException` drops that term and tries to lead again after `LeadershipRetryDelay` (default 1 second, doubling up to `LeadershipRetryMaxDelay`, default 30 seconds). The checkpoint save rolls back.
+- A dynamic consistency boundary event's version only increases. It is not a count and it has gaps. The stores currently set that version to the event's global position. An earlier note that a Postgres dynamic consistency boundary stream starts at version 0 was wrong.
 
 ### Added
 

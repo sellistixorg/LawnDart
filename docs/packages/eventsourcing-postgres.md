@@ -185,8 +185,11 @@ is bytes. See [Snapshots](#snapshots) and [Outbox](#outbox).
 One function call writes the stream row, the events, and the tags. A tag
 the tenant has not used before is added to `tags` in the same call. The
 version check runs before any sequence number is taken. A new stream's first
-event is version 1. A dynamic consistency boundary stream starts at version
-0. Pass `expectedVersion: -1` to require a new stream. After a result row from
+event is version 1. A dynamic consistency boundary event's version is its
+global position. Those versions only increase. They are not a count and they
+have gaps. See [Versions and position](../DCB_PATTERNS.md#versions-and-position).
+Pass `expectedVersion: -1` to require a new ordinary stream. An expected
+version on the dynamic consistency boundary stream throws `ArgumentException`. After a result row from
 that statement has been read, the store does not send it again. A
 cancellation after that point is handled the same way. If a later read
 cannot tell whether the rows were saved, the call throws

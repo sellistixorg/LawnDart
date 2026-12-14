@@ -100,6 +100,25 @@ var entity = await _dcbRepository.GetOrCreateEntityAsync<EnrollmentEntity>(query
 `enrollmentTags` is `student:{id}` and `section:{id}`. That one item
 requires both tags.
 
+## Versions and position
+
+The version of a dynamic consistency boundary event only increases. It is not a count of events in that stream, and it has gaps. That is the whole promise. The in-memory store, SQL Server, and Postgres currently set that version to the event's global position (`SequencePosition`). `DcbStreamContractTests.DcbStreamVersions_OnlyIncrease` checks that each later event has a higher version. An ordinary stream append between two DCB appends consumes a position, so the next DCB version skips. `AppendResult.LastStreamVersion` stays -1 for a DCB append. `PostgresAppendClosureTests.ClosureAfterCommit_DcbConditionOnItsOwnTag_ReturnsTheSavedAppendOnce` checks that on a saved DCB event.
+
+Order events, fence an append, and resume a read or a subscription with `SequencePosition`. This is `AppendCondition.FailIfMatches` from `tests/LawnDart.Tests/EventStore/AppendConditionTests.cs` (`FailIfMatches_CreatesCondition`):
+
+```csharp
+var query = Query.FromItems(QueryItem.ByType("TestEvent"));
+var condition = AppendCondition.FailIfMatches(query, 100);
+```
+
+`FailIfMatches` stores the query on `FailIfEventsMatch`. The append throws `ConcurrencyException` when an event matches that query. `After` (here `100`) ignores events at that position and earlier. Only a later position can fail the append. A null `After` checks every event. There is no separate condition exception.
+
+`ReadStreamAsync`, `ReadStreamEnumerableAsync`, and `EventSubscriptionFilter.ForStream` throw `ArgumentException` for `StreamId.Dcb` and for `StreamId.Dcb(tenantId)`. `DcbStreamContractTests.ReadStream_DcbStream_IsRefused` and `Subscription_ToDcbStream_IsRefused` cover those calls. Read with `ReadByQueryAsync` or `ReadByQueryStreamAsync`. Subscribe with `EventSubscriptionFilter.ForQuery`. `DcbStreamContractTests.QuerySubscription_SeesDcbStreamEvents` delivers the event at the append's sequence position.
+
+`AppendAsync(StreamId.Dcb(tenantId), events)` writes with no condition. An expected version throws `ArgumentException` and writes nothing (`AppendToDcbStream_WithExpectedVersion_ThrowsAndWritesNothing`).
+
+A retried conditional append is stopped by the condition, not by the event id. `DcbStreamContractTests.RetriedAppend_IsCaughtByTheCondition_NotByEventId` sends the same `FailIfMatches` condition again with new events. The second call throws `ConcurrencyException`, and one event is stored. Event ids are stored, not unique. See [Backend differences](BACKEND_DIFFERENCES.md).
+
 ## Versus choreography
 
 Academy Showcase A (aggregate + in-memory broker) is eventually consistent.

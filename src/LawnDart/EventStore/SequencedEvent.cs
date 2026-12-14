@@ -24,8 +24,8 @@ public class SequencedEvent
 
     /// <summary>
     /// Version within the stream. For an event in the dynamic consistency boundary stream
-    /// (<see cref="StreamId.IsDcb"/>), versions only increase and are not contiguous; rely on
-    /// <see cref="SequencePosition"/> instead.
+    /// (<see cref="StreamId.IsDcb"/>), versions only increase. They are not a count and they have gaps.
+    /// Rely on <see cref="SequencePosition"/>.
     /// </summary>
     public long Version { get; init; }
 
@@ -39,6 +39,8 @@ public class SequencedEvent
     /// </summary>
     public IReadOnlyList<Tag> Tags { get; init; } = Array.Empty<Tag>();
 
+    /// <summary>Creates a sequenced event.</summary>
+    /// <param name="version">Version within the stream. For a dynamic consistency boundary event, versions only increase. They are not a count and they have gaps.</param>
     public SequencedEvent(
         IEvent @event,
         long sequencePosition,

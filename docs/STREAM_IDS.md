@@ -65,9 +65,8 @@ Every dynamic consistency boundary append lands in one fixed stream per tenant:
   `ReadStreamEnumerableAsync`, and `EventSubscriptionFilter.ForStream` throw
   `ArgumentException` for the DCB stream. Subscribe with
   `EventSubscriptionFilter.ForQuery` instead.
-- Versions in the DCB stream only increase. They are not a count and have gaps
-  (LawnDart stores use the global position). Use `SequencePosition`, for example
-  as `AppendCondition.After`.
+- Versions in the DCB stream only increase. They are not a count and have gaps.
+  Use `SequencePosition`. See [Versions and position](DCB_PATTERNS.md#versions-and-position).
 - `AppendAsync(StreamId.Dcb(tenantId), events)` is a DCB append with no
   condition. An expected version for it throws `ArgumentException`; use an
   `AppendCondition` for concurrency.
