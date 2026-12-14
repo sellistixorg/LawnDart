@@ -517,7 +517,8 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
     /// After a commit was attempted, reads the positions this append reserved.
     /// Landed means every position holds this append's event id and tenant.
     /// Not landed means the read completed and a position is missing or holds something else.
-    /// Unknown means the read itself failed, including a lock wait that ended.
+    /// Unknown means the read itself failed, including a lock wait that ended, or the
+    /// positions and event ids could not be compared, so no read was done.
     /// The read takes shared locks (<c>READCOMMITTEDLOCK</c>) so a commit that is still
     /// arriving is visible when it finishes. It does not use the caller's cancellation
     /// token. Event ids are not unique, so the position is the key and the id and tenant
@@ -529,7 +530,7 @@ public partial class SqlServerEventStore : IEventStore, IEventStoreSubscriptions
         AppendResult result)
     {
         if (eventIds.Count == 0 || result.SequencePositions.Count != eventIds.Count)
-            return AppendReadBack.NotLanded;
+            return AppendReadBack.Unknown;
 
         try
         {
